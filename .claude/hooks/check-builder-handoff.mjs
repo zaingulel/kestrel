@@ -7,12 +7,6 @@ import { spawnSync } from "node:child_process";
 import { BUILDER_SEATS, checkHandoff, needsRecordedRed, recordedRedProblem } from "../../scripts/lib/handoff-check.mjs";
 import { gitExecutable } from "../../scripts/lib/posix-shell.mjs";
 
-/** @type {(reason: string) => never} */
-const block = (reason) => {
-  console.error(`Blocked: ${reason}.`);
-  process.exit(2);
-};
-
 // The verified job worktree of `cwd` as { worktree, branch }, branch empty on a detached head, or a reason string.
 function verifiedWorktree(cwd) {
   const unreadable = (cause) => `the builder handoff guard could not read the job worktree of ${cwd}: ${cause}`;
@@ -31,25 +25,34 @@ function verifiedWorktree(cwd) {
   return worktree ? { worktree, branch: branch.stdout.trim() } : unreadable("git printed no top level");
 }
 
-let raw = "";
-process.stdin.on("data", (d) => (raw += d));
-process.stdin.on("end", () => {
+// Why the request in the raw envelope is refused, or null.
+/** @type {(raw: string) => string | null} */
+function refusal(raw) {
   let envelope;
   try { envelope = JSON.parse(raw); } catch { envelope = null; }
   if (envelope === null || typeof envelope !== "object" || Array.isArray(envelope)) {
-    block("agent handoff requires a readable calling-seat identity");
+    return "agent handoff requires a readable calling-seat identity";
   }
   const res = checkHandoff(envelope.tool_input, {
     callerType: envelope.agent_type,
     hasCallerId: Object.hasOwn(envelope, "agent_id"),
   });
-  if (!res.ok) block(/** @type {string} */ (res.reason));
+  if (!res.ok) return /** @type {string} */ (res.reason);
   const prompt = envelope.tool_input?.prompt;
   if (BUILDER_SEATS.includes(envelope.tool_input?.subagent_type) && needsRecordedRed(prompt)) {
     const verified = verifiedWorktree(envelope.cwd);
-    if (typeof verified === "string") block(verified);
-    const problem = recordedRedProblem(prompt, verified);
-    if (problem) block(problem);
+    return typeof verified === "string" ? verified : recordedRedProblem(prompt, verified);
   }
-  process.exit(0);
+  return null;
+}
+
+let raw = "";
+process.stdin.on("data", (d) => (raw += d));
+process.stdin.on("end", () => {
+  const reason = refusal(raw);
+  if (reason === null) return;
+  // The exit code is set, never forced with process.exit, which drops whatever of a long reason a full pipe has not
+  // yet taken.
+  console.error(`Blocked: ${reason}.`);
+  process.exitCode = 2;
 });

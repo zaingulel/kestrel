@@ -120,6 +120,15 @@ jobs on Linux only; the coordinators' shared cap on running jobs is held under a
 lock that works on Linux, macOS and Windows, where it relies on the Windows user profile's default permissions and so
 refuses a state folder outside the profile.
 
+Ask the running coordinator, for example, “Start card N in Codex” or “Start card N in Claude Code.” It uses `node
+scripts/coordinator.mjs start <N> --login <login> [--runtime <claude|codex>] [--model <model> --effort <effort>]` and
+opens the job in the same project's `job N` tab. Without a choice, a fresh job uses the live coordinator's runtime. A
+retained job keeps its recorded runtime and refuses a conflicting `--runtime`. Ask it to start a card on a named model and
+effort, such as “Start card N on Fable at medium” or “Start card N in Codex on gpt-6.1-terra at high,” and it starts the
+job requesting them and records the request in the job's Herdr labels; Claude Code lowers an effort the model does not
+support. A job it resumes keeps any model and effort its record shows. The same coordinator handles its questions and
+completion.
+
 In Herdr, open Fabraik Queue's **Decisions** view. The project's tile shows its saved default. Under **Choose for
 this session**, pick an installed runtime once. Close an open Coordinator before choosing again. To change the
 default, set `coordinator.runtime` in `.agents/factory-settings.json` on `main` to `claude` or `codex` from the
@@ -160,18 +169,19 @@ closes that tab at its start, and the opener refuses where a coordinator already
 
 #### Trust Codex hooks
 
-Before starting Codex jobs, the owner opens standalone Codex from the registered project's integration root with
-the same session flags as the coordinator.
+Before starting Codex jobs or using Codex question routing, the owner opens standalone Codex from the registered
+project's integration root with the same session flags as the coordinator.
 
 ```sh
 codex --no-daemon --enable default_mode_request_user_input
 ```
 
-In Codex, open `/hooks`. Review and trust the project's enabled Bash guard from `.codex/hooks.json`, which uses the
-installed `.codex/hooks/block-unsafe-git.mjs` at the integration root. The native trust decision persists for unchanged
-definitions. Review again if Codex reports a changed registration. The coordinator verifies the exact trusted
-definitions before launching a job and reports a cause if preflight refuses. Use a versioned Codex installation
-whose `bin/codex` is the native executable checked at startup. `mise where codex@<version>` must return that
+In Codex, open `/hooks`. Review and trust the project's enabled `PreToolUse` registrations in `.codex/hooks.json` for
+the Bash guard (`Bash`, `.codex/hooks/block-unsafe-git.mjs`) and the native question hook
+(`^request_user_input$`, `.codex/hooks/owner-menu.mjs`). Both use the installed scripts at the integration root.
+Native trust persists for unchanged definitions. Review again if Codex reports a changed registration.
+The coordinator verifies the exact trusted definitions before launching a job and reports a cause if preflight
+refuses. Use a versioned Codex installation whose `bin/codex` is the native executable checked at startup. `mise where codex@<version>` must return that
 installation’s directory. An unversioned path holds startup.
 
 ## 5. Optional: configure notifications

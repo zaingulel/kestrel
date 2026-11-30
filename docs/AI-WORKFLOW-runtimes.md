@@ -63,6 +63,10 @@ Code. The copies are real files, not symlinks, because a symlink reaches a Windo
 The seat files under `.claude/agents/` and `.codex/agents/` carry the same charter in each runtime's format.
 [The seats](AI-WORKFLOW-seats.md#one-charter-on-two-runtimes) explains how a check keeps the two in step.
 
+Codex launches named review seats in a read-only session. Its specialist route uses a matching read-only
+parent or a read-only launcher, with a frozen tracker snapshot and a writer outside that boundary.
+[The Codex reference](../.agents/skills/resume/references/codex.md#4-plan) owns dispatch and result handling.
+
 The safety hooks exist as twins, one set registered by each runtime's file.
 [Enforcement and instruction](AI-WORKFLOW-enforcement.md#runtime-hooks) says which hook runs on which event. It also
 says how Codex finds its hooks from every worktree, and why a registration does not prove that a hook ran.
@@ -93,25 +97,8 @@ Configuration alone proves neither a native compaction nor retained job state or
 
 ### Vendored skills and libraries
 
-Some skills come whole from other repositories. Each upstream repository has its own folder under `.agents/upstream/`,
-a verbatim copy kept with its licence. The canonical repository copies each installed skill whole from that folder. So
-you invoke a vendored skill by the same name, and reach it by the same path, as a first-party one. Seventeen skills
-come from upstream this way.
-
-| Upstream repository | Commit | What it supplies | Kept in |
-|---|---|---|---|
-| mattpocock/skills | 24fe0ef7737efae15c87225755e9f6f5965e4888 | Thirteen skills | `.agents/upstream/mattpocock-skills/` |
-| anthropics/claude-plugins-official | 44490cccaf6d9f82fdeec9416fbf7c9bd72575dc | `frontend-design`, from its `plugins/frontend-design/skills/frontend-design/` folder | `.agents/upstream/anthropics-claude-plugins-official/` |
-| anthropics/knowledge-work-plugins | 2d6f7e22dd25593f0f748010430ef86f19659735 | `accessibility-review`, from its `design/skills/accessibility-review/` folder, with the licence from that repository's root `LICENSE` | `.agents/upstream/anthropics-knowledge-work-plugins/` |
-| `supabase/agent-skills` | c9be0e931b7930f7d02126d04774d904c381e7d7 | `supabase` and `supabase-postgres-best-practices`, from its `skills/` folder, the complete skill trees with the repository's root MIT `LICENSE` | `.agents/upstream/supabase-agent-skills/` |
-| squirrelchat/smol-toml, version 1.9.1 from its npm package | None: taken from the package | The TOML parser's CommonJS build, `dist/index.cjs`, with its BSD-3-Clause `LICENSE`. The closeout cleanup helper loads it to read Codex's settings | `.agents/upstream/squirrelchat-smol-toml/` |
-
-Nobody edits a vendored copy. An upgrade replaces the upstream folder and every copy of it whole.
-
-The accessibility skill links to a `CONNECTORS.md` two folders up from itself. Upstream keeps that file at
-`design/CONNECTORS.md`, to explain the plugin's placeholders for connected tools. It is an optional reference the
-workflow does not carry, so the link resolves to nothing by intent. From each of the skill's three copies it would
-point outside the vendored folder, at a different place each time. The accessibility audit follows no connector note.
+[Vendored skills and libraries](../.agents/skills/shared-files/SKILL.md#vendored-skills-and-libraries)
+records the upstream pins, licences and copy rules.
 
 ### How shared files travel
 
@@ -140,6 +127,7 @@ An adopter's settings file decides which listed files it carries:
   turns each add-on on.
 - **The documentation sweep.** Where the file turns the sweep off, an install leaves out the sweep check's six files
   and the documentation standard.
+- **Workflow guides.** Where the file sets `workflowGuides` to `false`, an install leaves out the seven workflow guides.
 - **Seat values.** A seat setting the file names replaces the default value, and nothing else in the seat file.
 
 The manifest keeps every entry either way. A path the settings leave out must hold nothing, and the contract test
@@ -207,28 +195,8 @@ Claude Code retains its own routes.
 
 ### Native phone notifications
 
-Four facts stay separate: the app supports notifications, a session has a sender tool, the account is set up, and a
-notification reaches a phone.
-
-[Claude Code Remote Control](https://code.claude.com/docs/en/remote-control#mobile-push-notifications) documents mobile
-push while Remote Control is active. It needs the same account and organization, phone notification permission and the
-push categories turned on. A connected terminal that is focused or in active use can suppress pushes. The workflow
-requires Trusted Devices for its Claude Code run, not for every documented push. A session must discover an explicit
-sender tool for itself. A missing sender tool does not show that the app lacks mobile support.
-
-[OpenAI remote connections](https://learn.chatgpt.com/docs/remote-connections) documents mobile access, and task or
-attention notifications, for supported connected hosts and accounts. The documented route pairs the mobile app through
-a supported desktop app host. That host stays awake and online, signed in to the same ChatGPT account and workspace.
-Setup goes through the desktop app, not the command line. Its host requirements do not show that every other context
-or account lacks notifications. [Notification controls](https://learn.chatgpt.com/docs/notifications) vary by surface.
-Command-line notifications and outside programs do not establish a native phone route by themselves.
-
-On either runtime, a terminal child that finishes does not establish a native phone route. A queued update, the
-coordinator presenting it, a native turn completing and a notification arriving are separate observations. None of them
-proves the next, and arrival needs someone to see it on the phone. A session's tools, account and settings can stay
-unverified even where documentation describes support.
-[The run reference](../.agents/skills/resume/references/runs.md#native-notification-capability) owns the capability
-check and what a run requires.
+[Native notification capability](../.agents/skills/resume/references/runs.md#native-notification-capability)
+covers supported routes, official sources and how to verify phone delivery.
 
 ### On native Windows
 
@@ -366,9 +334,9 @@ cloud session control and the release of a cloud claim.
 
 ## Failure modes
 
-- **Codex fires no shell-command hook on Windows.** Two upstream limits stand, and trusting the hooks removes neither.
-  Codex emits no `PreToolUse` event for shell commands on Windows (openai/codex#24453). Its shell payload there also
-  wraps the command in a `powershell.exe -Command` string the git guard does not read.
+- **The Codex shell-command hook is missing on Windows.** The
+  [guard check](../.agents/skills/resume/references/exceptions.md#before-intake-the-git-guard-is-not-running)
+  explains the two upstream limits.
 - **A hook cannot run.** This happens where `node` is missing. It also happens where a Codex that finds no shell
   launches hooks through `cmd.exe /C`, which cannot read these forms. The runtime reports a failed hook and the action
   goes ahead, as a failed hook does on macOS. The failure is visible, not blocking.

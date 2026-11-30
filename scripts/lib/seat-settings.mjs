@@ -26,8 +26,9 @@
 //     else is refused with the recovery.
 //  5. `model`, `effort` and `model_reasoning_effort` are strings matching ^[A-Za-z0-9][\w.-]*$, the value grammar
 //     admitted on a seat line. `maxTurns` is a JSON integer from 1 to Number.MAX_SAFE_INTEGER. In the settings
-//     file a Claude `model` of `inherit` is refused, because it leaves the seat's model to the session, so the seat
-//     policy could not be checked. A seatDefaults record may hold `inherit`: it records what the canonical shipped.
+//     file a Claude `model` of `inherit` is refused, because it leaves the seat's model to the session, so no file
+//     would name the model the seat runs on. A seatDefaults record may hold `inherit`: it records what the canonical
+//     shipped.
 //  6. The seat file must carry that setting exactly once inside its settings block, in the plain form
 //     (`model: value`, `maxTurns: 90`, `model = "value"`). An override changes a value; it cannot add a setting.
 //  7. An override may not introduce a problem. The agent check and the seat policy are run on the shared bytes and
@@ -50,7 +51,8 @@
 //     Anything else is refused. The release update and the manifest check act on the value: runtimes.mjs names the add-on's
 //     paths, which a tree installs only where the value is `true`.
 // 13. `docSweep`, when present, is `true` or `false`; with no key, as with `true`, the documentation sweep is on.
-//     Anything else is refused. The release update and the manifest check act on the value. `docsSite`, when present,
+//     `workflowGuides` has the same default and accepts the same values. Both refuse other values. The release
+//     update and the manifest check act on both settings. `docsSite`, when present,
 //     is `off`, `local` or `online`; with no key it is `off`. Anything else is refused. The release update and the
 //     manifest check act on the value: runtimes.mjs names the docs site's paths.
 // 14. `crossFamilyReview`, when present, is `true`, and only where both runtimes are present; with no key no
@@ -114,7 +116,7 @@ function readSeats(seats, label, fromFile, runtimes) {
         } else if (typeof value !== 'string' || !VALUE.test(value)) {
           throw refusal(label, at, `must be a string matching ${VALUE.source}`, value);
         } else if (fromFile && runtime === 'claude' && name === 'model' && value === 'inherit') {
-          throw refusal(label, at, 'inherit leaves the seat model to the session, so the seat policy could not be checked', value);
+          throw refusal(label, at, 'inherit leaves the seat model to the session, so no file would name the model the seat runs on', value);
         }
       }
       if (Object.keys(settings).length > 0) byPath.set(SEAT_PATHS[runtime].of(seat), { ...settings });
@@ -123,10 +125,10 @@ function readSeats(seats, label, fromFile, runtimes) {
   return byPath;
 }
 
-/** Parse the settings file's text, or undefined for a tree with no settings file, into the runtimes present, whether the Greptile add-on is on, whether the Herdr add-on is on, whether the documentation sweep is on, the docs site level, and a Map from seat path to that seat's values. Throws a refusal naming `label`. */
+/** Parse the settings file's text, or undefined for a tree with no settings file, into the runtimes present, whether the Greptile add-on is on, whether the Herdr add-on is on, whether the documentation sweep and workflow guides are on, the docs site level, and a Map from seat path to that seat's values. Throws a refusal naming `label`. */
 export function parseSettings(text, label) {
-  const { settings, runtimes, greptile, herdr, docSweep, docsSite } = readSettingsHeader(text, label);
-  return { runtimes, greptile, herdr, docSweep, docsSite, seats: readSeats(settings.seats, label, true, runtimes) };
+  const { settings, runtimes, greptile, herdr, docSweep, workflowGuides, docsSite } = readSettingsHeader(text, label);
+  return { runtimes, greptile, herdr, docSweep, workflowGuides, docsSite, seats: readSeats(settings.seats, label, true, runtimes) };
 }
 
 /** The same Map for the nested { claude, codex } form alone, as the manifest's seatDefaults holds it. */

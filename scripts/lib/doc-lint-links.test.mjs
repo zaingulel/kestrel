@@ -183,6 +183,36 @@ test('documentation verdict reports a dead relative Markdown link naming file an
   assert.deepEqual(verdict(), { errors: [], advisories: [] });
 });
 
+test('documentation verdict exempts only the omitted workflow guides', () => {
+  const guides = [
+    'docs/AI-WORKFLOW.md',
+    'docs/AI-WORKFLOW-board.md',
+    'docs/AI-WORKFLOW-enforcement.md',
+    'docs/AI-WORKFLOW-evidence.md',
+    'docs/AI-WORKFLOW-job.md',
+    'docs/AI-WORKFLOW-runtimes.md',
+    'docs/AI-WORKFLOW-seats.md',
+  ];
+  const document = 'docs/A.md';
+  const targets = [...guides, 'docs/AI-WORKFLOW-REFERENCE.md', '.agents/skills/shared-files/SKILL.md']
+    .map((path) => `../${path}`);
+  const contents = targets.map((target) => `[Reference](${target})`).join('\n');
+  const errors = targets.map((target, index) =>
+    `${document}:${index + 1} — dead Markdown link: \`${target}\` does not exist`);
+  const verdict = (workflowGuides) => docLintVerdict({
+    files: [document],
+    read: () => contents,
+    settings: {
+      runtimes: ['claude'], greptile: false, herdr: false, docSweep: false,
+      ...(workflowGuides === undefined ? {} : { workflowGuides }),
+    },
+    allowEmpty: true,
+  });
+  assert.deepEqual(verdict(false), { errors: errors.slice(guides.length), advisories: [] });
+  assert.deepEqual(verdict(undefined), { errors, advisories: [] });
+  assert.deepEqual(verdict(true), { errors, advisories: [] });
+});
+
 test('documentation verdict preserves source-scoped path allowances', async (t) => {
   const fixture = fs.mkdtempSync(path.join(tmpdir(), 'doc-lint-scoped-'));
   t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));

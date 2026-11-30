@@ -5,7 +5,8 @@
 //   node scripts/coordinator.mjs open --runtime <claude|codex>
 //   node scripts/coordinator.mjs cards --login <GitHub login>
 //   node scripts/coordinator.mjs unfinished --login <GitHub login>
-//   node scripts/coordinator.mjs start <card> --login <GitHub login>
+//   node scripts/coordinator.mjs start <card> --login <GitHub login> [--runtime <claude|codex>] [--model <model> --effort <effort>]
+//   node scripts/coordinator.mjs follow-main <local-oid> <fetched-oid>
 //   node scripts/coordinator.mjs bind-job
 //   node scripts/coordinator.mjs forward
 //   node scripts/coordinator.mjs forward-watch --coordinator <address> --space <space id>
@@ -20,12 +21,18 @@
 // `unfinished` prints each job whose card has a local branch job/N, a job worktree or an open draft pull request,
 // one `#N <verdict>: <detail>` line in card order: running, held, elsewhere, stopped or continue. `start` starts card <card>'s job as a
 // kept runtime session running the resume skill, in its own tab `job <card>`, as an hc child of the terminal it runs in.
-// Claude uses the model and effort of fetched main's coordinator setting. Codex requires verified native hooks and a versioned mise install.
+// A fresh job uses the requested runtime, else its named model's runtime, else the live Coordinator's runtime, and
+// runs on a named model and effort, else Claude on fetched main's coordinator model and effort and Codex on its own
+// settings. An existing session or live stopped job keeps its runtime and its recorded model and effort. Codex requires
+// verified native hooks and a versioned mise install.
 // `start` refuses a card whose job session
 // still runs, an unfinished job whose verdict is not continue or stopped, and one that would take more running places than the
 // cap allows: a job waiting on the owner takes none.
 // Where the card's job terminal is kept but its Claude is gone, as after a restart, `start` resumes the recorded session from
 // its transcript under {CLAUDE_CONFIG_DIR or ~/.claude}/projects, or prints why it cannot and starts nothing.
+// `follow-main` takes the cap lock to fast-forward the sole Coordinator's clean, idle project root at the stated full
+// commit IDs. It reports one line and exits 0 when advanced or already current, 1 when unavailable or unauthorized,
+// 2 for invalid arguments (usage on stderr), or 7 for a verified hold.
 // `cards`, `unfinished` and `start` read GitHub through `ghExec`; when GitHub refuses a read for quota they make no further read,
 // print `GitHub refused a coordinator tracker read for quota; repeat it after <ISO>.` and end with exit 6, without waiting or
 // repeating. `bind-job` reads back the host's binding for the current Codex Herdr job. `forward-watch` types into coordinator
@@ -56,18 +63,19 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { configuredTracker } from './lib/board-markdown.mjs';
 import { gitEnvironment, MANIFEST_PATH, readManifest } from './lib/factory-sync.mjs';
 import { isGitHubLogin, readGitHubLogin, runGh } from './lib/gh-exec.mjs';
-import { codexBindingPath, ENVIRONMENT_WORD, forwardNotes, herdrCommand, launchCoordinator, launchJob, listCards, listUnfinished, openCoordinator, readCodexBinding, readLiveCodexBinding, requireVersionedCodex, startForwarder, startJob, wakeCoordinator } from './lib/coordinator.mjs';
+import { codexBindingPath, ENVIRONMENT_WORD, followMain, forwardNotes, FULL_COMMIT, herdrCommand, launchCoordinator, launchJob, listCards, listUnfinished, openCoordinator, readCodexBinding, readLiveCodexBinding, requireVersionedCodex, startForwarder, startJob, wakeCoordinator } from './lib/coordinator.mjs';
 import { capLock, readCap } from './lib/cap-lock.mjs';
 import { isCanonicalLeadFolder } from './lib/pre-approved-run.mjs';
-import { EFFORT_LEVELS, LOCAL_HERDR_TERMINAL, MODEL_NAME, RUNTIMES } from './lib/runtimes.mjs';
+import { EFFORT_LEVELS, LOCAL_HERDR_TERMINAL, MODEL_NAME, readJobChoice, RUNTIMES } from './lib/runtimes.mjs';
 import { repositoryRoot } from './pre-approved-run.mjs';
 
-const USAGE = 'usage: node scripts/coordinator.mjs open --login <GitHub login> [--runtime <claude|codex>] | open --runtime <claude|codex> | cards --login <GitHub login> | unfinished --login <GitHub login> | start <card> --login <GitHub login> | bind-job | forward | forward-watch --coordinator <address> --space <space id> | launch --runtime claude --login <GitHub login> --model <model> --effort <effort> | launch --runtime codex --login <GitHub login> | launch-job [NAME=value...] <program> [argument...] | wake';
+const USAGE = 'usage: node scripts/coordinator.mjs open --login <GitHub login> [--runtime <claude|codex>] | open --runtime <claude|codex> | cards --login <GitHub login> | unfinished --login <GitHub login> | start <card> --login <GitHub login> [--runtime <claude|codex>] [--model <model> --effort <effort>] | follow-main <local-oid> <fetched-oid> (0 advanced/current, 1 unavailable/unauthorized, 2 invalid usage, 7 verified hold) | bind-job | forward | forward-watch --coordinator <address> --space <space id> | launch --runtime claude --login <GitHub login> --model <model> --effort <effort> | launch --runtime codex --login <GitHub login> | launch-job [NAME=value...] <program> [argument...] | wake';
 const LOGIN = /^[A-Za-z0-9-]{1,39}$/;
 const CARD = /^[1-9]\d*$/;
 const SPACE = /^[A-Za-z0-9_-]+$/;
 const CODEX_HOOK_CONFIG = '.codex/hooks.json';
 const CODEX_GIT_GUARD = '.codex/hooks/block-unsafe-git.mjs';
+const CODEX_QUESTION_HOOK = '.codex/hooks/owner-menu.mjs';
 
 function installedFile(root, path) {
   const file = join(root, path);
@@ -174,7 +182,7 @@ async function checkCodexHooks({ root }) {
     if (realpathSync(root) !== root) throw new Error('the integration root is not canonical');
     installedFile(root, MANIFEST_PATH);
     const { entries } = readManifest(root);
-    for (const path of [CODEX_HOOK_CONFIG, CODEX_GIT_GUARD]) {
+    for (const path of [CODEX_HOOK_CONFIG, CODEX_GIT_GUARD, CODEX_QUESTION_HOOK]) {
       const file = installedFile(root, path);
       const entry = entries.find((candidate) => candidate.path === path);
       if (!entry || 'region' in entry) throw new Error(`${path} has no whole-file entry in ${MANIFEST_PATH}`);
@@ -190,6 +198,9 @@ async function checkCodexHooks({ root }) {
     const expected = [
       { label: 'project Bash guard', key: `${projectSource}:pre_tool_use:0:0`, sourcePath: projectSource, source: 'project', eventName: 'preToolUse',
         matcher: 'Bash', command: 'node "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.codex/hooks/block-unsafe-git.mjs"' },
+      { label: 'project Codex question hook', key: `${projectSource}:pre_tool_use:2:0`, sourcePath: projectSource, source: 'project', eventName: 'preToolUse',
+        matcher: '^request_user_input$', timeoutSec: 86_400,
+        command: 'node "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.codex/hooks/owner-menu.mjs"' },
     ];
     for (const hook of hooks) {
       if (typeof hook?.key !== 'string' || !hook.key || typeof hook.enabled !== 'boolean'
@@ -268,9 +279,12 @@ function herdrLines(args, print) {
 }
 
 // The command and its operands, or undefined for any other shape.
-/** @returns {{ command: 'start', card: number, login: string } | { command: 'launch-job', words: string[] } | { command: 'wake' } | { command: 'bind-job' } | { command: 'forward' } | { command: 'forward-watch', coordinator: string, space: string } | { command: 'launch', runtime: string, login: string, model?: string, effort?: string } | { command: 'open', login?: string, runtimeOverride?: string } | { command: 'cards', login: string } | { command: 'unfinished', login: string } | undefined} */
+/** @returns {{ command: 'start', card: number, login: string, runtimeOverride?: 'claude' | 'codex', choice?: { model: string, effort: string } } | { command: 'follow-main', localOid: string, fetchedOid: string } | { command: 'launch-job', words: string[] } | { command: 'wake' } | { command: 'bind-job' } | { command: 'forward' } | { command: 'forward-watch', coordinator: string, space: string } | { command: 'launch', runtime: string, login: string, model?: string, effort?: string } | { command: 'open', login?: string, runtimeOverride?: string } | { command: 'cards', login: string } | { command: 'unfinished', login: string } | undefined} */
 function parse(args) {
   const [command, ...rest] = args;
+  if (command === 'follow-main' && rest.length === 2 && rest.every((oid) => FULL_COMMIT.test(oid))) {
+    return { command, localOid: rest[0], fetchedOid: rest[1] };
+  }
   if (command === 'wake' && rest.length === 0) return { command };
   if (command === 'bind-job' && rest.length === 0) return { command };
   if (command === 'forward' && rest.length === 0) return { command };
@@ -285,8 +299,15 @@ function parse(args) {
       return { command, runtime: rest[1], login: rest[3], model: rest[5], effort: rest[7] };
     }
   }
-  if (command === 'start' && rest.length === 3 && CARD.test(rest[0]) && Number.isSafeInteger(Number(rest[0])) && rest[1] === '--login' && LOGIN.test(rest[2])) {
-    return { command, card: Number(rest[0]), login: rest[2] };
+  if (command === 'start' && CARD.test(rest[0]) && Number.isSafeInteger(Number(rest[0])) && rest[1] === '--login' && LOGIN.test(rest[2])) {
+    const start = { command, card: Number(rest[0]), login: rest[2] };
+    if (rest.length === 3) return start;
+    const override = rest[3] === '--runtime' && RUNTIMES.includes(rest[4]) ? { runtimeOverride: rest[4] } : undefined;
+    if (rest.length === 5 && override) return { ...start, ...override };
+    const choiceAt = override ? 5 : 3;
+    if (rest.length === choiceAt + 4 && rest[choiceAt] === '--model' && rest[choiceAt + 2] === '--effort') {
+      return { ...start, ...override, choice: { model: rest[choiceAt + 1], effort: rest[choiceAt + 3] } };
+    }
   }
   if ((command === 'open' || command === 'cards' || command === 'unfinished') && rest.length === 2 && rest[0] === '--login' && LOGIN.test(rest[1])) {
     return { command, login: rest[1] };
@@ -307,6 +328,15 @@ async function main(args) {
     return 2;
   }
   const print = (line) => console.log(line);
+  let jobChoice;
+  if (options.command === 'start' && options.choice) {
+    try {
+      jobChoice = readJobChoice(options.choice.model, options.choice.effort);
+    } catch (error) {
+      print(`Card ${options.card} not started: ${/** @type {Error} */ (error).message}`);
+      return 2;
+    }
+  }
   try {
     if (options.command === 'bind-job') {
       if (process.platform !== 'linux') throw new Error('Codex Herdr binding requires Linux');
@@ -322,7 +352,7 @@ async function main(args) {
     if (options.command === 'forward-watch') return await forwardNotes({ hc: herdrCommand('hc'), events: (eventArgs) => herdrLines(eventArgs, print), coordinator: options.coordinator, space: options.space, print });
     const chooser = options.command === 'open' && options.login === undefined;
     const repository = repositoryRoot();
-    const root = chooser ? realpathSync(repository) : repository;
+    const root = chooser || options.command === 'follow-main' ? realpathSync(repository) : repository;
     if (chooser && root !== realpathSync(process.cwd())) {
       throw new Error('open with the signed-in GitHub login from the repository root');
     }
@@ -330,13 +360,19 @@ async function main(args) {
     const herdrApp = herdrCommand('herdr-app');
     if (options.command === 'wake') return await wakeCoordinator({ root, herdrApp, hc: herdrCommand('hc'), print });
     if (options.command === 'forward') return await startForwarder({ root, herdrApp, hc: herdrCommand('hc'), parent: process.env.HC_TERMINAL_ID, print });
-    const git = (gitArgs) => execFileSync('git', gitArgs, { cwd: root, env: gitEnvironment(), encoding: 'utf8', stdio: 'pipe', timeout: 60_000, maxBuffer: 64 * 1024 * 1024 });
+    const git = (gitArgs) => execFileSync('git', gitArgs, { cwd: root,
+      env: options.command === 'follow-main' ? { ...gitEnvironment(), GIT_NO_REPLACE_OBJECTS: '1' } : gitEnvironment(),
+      encoding: 'utf8', stdio: 'pipe', timeout: 60_000, maxBuffer: 64 * 1024 * 1024 });
     const state = join(process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'fabraik-lead');
     // This command uses the shared fabraik-lead state folder only for the cap lock, so it makes the folder where the lock is taken.
     const lockCap = async (work) => {
       mkdirSync(state, { recursive: true, mode: 0o700 });
       return await capLock(state, work);
     };
+    if (options.command === 'follow-main') {
+      return await followMain({ ...options, root, herdrApp, hc: herdrCommand('hc'), parent: process.env.HC_TERMINAL_ID,
+        capLock: lockCap, git, print });
+    }
     if (options.command === 'open') {
       if (chooser && configuredTracker() !== 'github') throw new Error('opening from the Herdr chooser requires a GitHub tracker');
       const login = options.login ?? readGitHubLogin(runGh);
@@ -372,12 +408,14 @@ async function main(args) {
       }
       return kind;
     };
-    return await startJob({ root, card: options.card, login: options.login, herdrApp, hc: herdrCommand('hc'), parent: process.env.HC_TERMINAL_ID, hostname: hostname(), transcript, newSessionId: randomUUID,
+    return await startJob({ root, card: options.card, login: options.login, runtimeOverride: options.runtimeOverride, jobChoice, herdrApp, hc: herdrCommand('hc'), parent: process.env.HC_TERMINAL_ID, hostname: hostname(), transcript, newSessionId: randomUUID,
       now: Date.now, cap: () => readCap(join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'fabraik', 'lead.json')),
       capLock: lockCap, git, checkCodexHooks, readCodexBinding: observeCodexBinding, readCodexClaimHistory, ...tracker });
   } catch (error) {
     const command = options.command === 'bind-job' ? 'Codex bind read-back' : 'Coordinator command';
-    print(`${command} stopped: ${/** @type {Error} */ (error).message}`);
+    const reason = /** @type {Error} */ (error).message;
+    print(options.command === 'follow-main' ? `Root update unavailable: ${reason.replace(/\s*[\r\n]+\s*/g, ' ').slice(0, 270)}`
+      : `${command} stopped: ${reason}`);
     return 1;
   }
 }

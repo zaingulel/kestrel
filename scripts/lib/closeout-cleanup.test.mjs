@@ -55,8 +55,8 @@ const present = (fixture) => {
  */
 /** @typedef {{ pid: number, ppid: number, pgid?: number, tpgid?: number, tty?: string, args: string }} ProcessFixture */
 
-const PROOF_HOST = 'unix:///tmp/proof.sock';
-const PROOF_SS = 'u_str LISTEN 0 4096 /tmp/proof.sock 700 * 0 users:(("dockerd",pid=71,fd=3)) <-> ino:90 dev:0/5 peers:\n';
+const PROOF_HOST = 'unix:///fixture/proof.sock';
+const PROOF_SS = 'u_str LISTEN 0 4096 /fixture/proof.sock 700 * 0 users:(("dockerd",pid=71,fd=3)) <-> ino:90 dev:0/5 peers:\n';
 const PROOF_STAT = [
   '100:90:0:5:socket', '10:700:0:10:socket',
   '40:1000:0:40:regular empty file', '40:1000:0:40:regular empty file',
@@ -64,14 +64,14 @@ const PROOF_STAT = [
   '60:80:0:60:regular file', '60:80:0:60:regular file', '',
 ].join('\n');
 const PROOF_VECTORS = {
-  readlink: ['-e', '--', '/tmp/proof.sock'],
+  readlink: ['-e', '--', '/fixture/proof.sock'],
   sh: ['-c', 'command -v dockerd'],
-  ss: ['-H', '-xlnpe', 'src', '/tmp/proof.sock'],
-  stat: ['-L', '-c', '%d:%i:%Hd:%Ld:%F', '--', '/tmp/proof.sock', '/proc/71/fd/3',
+  ss: ['-H', '-xlnpe', 'src', '/fixture/proof.sock'],
+  stat: ['-L', '-c', '%d:%i:%Hd:%Ld:%F', '--', '/fixture/proof.sock', '/proc/71/fd/3',
     '/proc/self/ns/mnt', '/proc/71/ns/mnt', '/', '/proc/71/root', '/usr/bin/dockerd', '/proc/71/exe'],
 };
 const PROOF_REPLIES = {
-  readlink: reply(0, '/tmp/proof.sock\n'), sh: reply(0, '/usr/bin/dockerd\n'),
+  readlink: reply(0, '/fixture/proof.sock\n'), sh: reply(0, '/usr/bin/dockerd\n'),
   ss: reply(0, PROOF_SS), stat: reply(0, PROOF_STAT),
 };
 
@@ -89,9 +89,9 @@ const DAEMON_PROC_STAT = '10:700:0:10:socket\n40:1000:0:40:regular empty file\n5
 const SYSTEMD_PROC_STAT = '10:700:0:10:socket\n40:1000:0:40:regular empty file\n50:2:0:50:directory\n60:81:0:60:regular file\n';
 const ACTIVATED_SS = PROOF_SS.replace('fd=3))', 'fd=3),("systemd",pid=1,fd=9))');
 const OWNERLESS_SS = PROOF_SS.replace('users:(("dockerd",pid=71,fd=3)) ', '');
-const SYSTEMD_VECTOR = ['-L', '-c', '%d:%i:%Hd:%Ld:%F', '--', '/tmp/proof.sock', '/proc/1/fd/9',
+const SYSTEMD_VECTOR = ['-L', '-c', '%d:%i:%Hd:%Ld:%F', '--', '/fixture/proof.sock', '/proc/1/fd/9',
   '/proc/self/ns/mnt', '/proc/1/ns/mnt', '/', '/proc/1/root', '/usr/lib/systemd/systemd', '/proc/1/exe'];
-const CALLER_VECTOR = ['-L', '-c', '%d:%i:%Hd:%Ld:%F', '--', '/tmp/proof.sock', '/proc/self/ns/mnt', '/', '/usr/bin/dockerd'];
+const CALLER_VECTOR = ['-L', '-c', '%d:%i:%Hd:%Ld:%F', '--', '/fixture/proof.sock', '/proc/self/ns/mnt', '/', '/usr/bin/dockerd'];
 const SYSTEMD_CALLER_VECTOR = [...CALLER_VECTOR.slice(0, -1), '/usr/lib/systemd/systemd'];
 const DAEMON_PROC_VECTOR = ['-L', '-c', '%d:%i:%Hd:%Ld:%F', '--', '/proc/71/fd/3', '/proc/71/ns/mnt', '/proc/71/root', '/proc/71/exe'];
 const SYSTEMD_PROC_VECTOR = ['-L', '-c', '%d:%i:%Hd:%Ld:%F', '--', '/proc/1/fd/9', '/proc/1/ns/mnt', '/proc/1/root', '/proc/1/exe'];
@@ -404,8 +404,8 @@ test('each invalid argument exits 2 with usage and no external call', async (t) 
   const s = scenario(t);
   const invalid = [
     [], ['0'], ['023'], ['abc'], ['eng-1'], ['ENG-0'], ['23', '24'], ['23', '--force'], ['23', '--scratch'],
-    ['23', '--scratch', 'relative/path'], ['23', '--scratch', '/tmp/x/'], ['23', '--scratch', '/tmp/../x'],
-    ['23', '--scratch', '/tmp/a\nb'], ['23', '--regenerated', '/abs'], ['23', '--regenerated', '.'],
+    ['23', '--scratch', 'relative/path'], ['23', '--scratch', '/fixture/x/'], ['23', '--scratch', '/fixture/../x'],
+    ['23', '--scratch', '/fixture/a\nb'], ['23', '--regenerated', '/abs'], ['23', '--regenerated', '.'],
     ['23', '--regenerated', '..'], ['23', '--regenerated', '../x'], ['23', '--regenerated', 'a/../b'],
     ['23', '--regenerated', 'a\tb'],
   ];
@@ -1329,7 +1329,7 @@ test('ANTI-REGRESSION: merged PR cleanup rejects invalid proof', { skip: SKIP_PO
   ];
   const invalidArgs = [
     ...invalidUrls.map((url) => ['23', '--pr', url]),
-    ['23', '--pr'], ['23', '--pr', PR_URL, '--pr', PR_URL], ['--check', '/tmp', '--pr', PR_URL],
+    ['23', '--pr'], ['23', '--pr', PR_URL, '--pr', PR_URL], ['--check', '/fixture', '--pr', PR_URL],
   ];
   for (const [index, args] of invalidArgs.entries()) {
     await t.test(`invalid PR argument ${index + 1}`, async (t) => {
@@ -1353,7 +1353,7 @@ test('ANTI-REGRESSION: merged PR cleanup rejects invalid proof', { skip: SKIP_PO
   const cases = /** @type {Array<[string, (s: Scenario & { args: string[], sentinel: string }) => void, boolean?]>} */ ([
     ['absent opt-in', (s) => { s.args = ['23']; s.state.pr = null; }],
     ['wrong origin', (s) => { s.state.origin = reply(0, 'https://github.com/other/workflow.git\n'); }],
-    ['unsupported origin', (s) => { s.state.origin = reply(0, 'file:///tmp/workflow\n'); }],
+    ['unsupported origin', (s) => { s.state.origin = reply(0, 'file:///fixture/workflow\n'); }],
     ['blank origin', (s) => { s.state.origin = reply(0, '\n'); }],
     ['multiple origins', (s) => { s.state.origin = reply(0, 'https://github.com/example/workflow\nhttps://github.com/other/repo\n'); }],
     ['origin unavailable', (s) => { s.state.origin = reply(1); }],
@@ -1809,9 +1809,9 @@ function assertNothingChanged(s) {
 test('each invalid --check argument exits 2 with the check usage and no external call', async (t) => {
   const s = scenario(t);
   const invalid = [
-    ['--check'], ['--check', 'relative/path'], ['--check', '/tmp/x/'], ['--check', '/tmp/../x'], ['--check', '/tmp/a\nb'],
-    ['23', '--check', '/tmp'], ['--check', '/tmp', '23'], ['--check', '/tmp', '--scratch', '/tmp/x'],
-    ['--check', '/tmp', '--regenerated', 'x'],
+    ['--check'], ['--check', 'relative/path'], ['--check', '/fixture/x/'], ['--check', '/fixture/../x'], ['--check', '/fixture/a\nb'],
+    ['23', '--check', '/fixture'], ['--check', '/fixture', '23'], ['--check', '/fixture', '--scratch', '/fixture/x'],
+    ['--check', '/fixture', '--regenerated', 'x'],
   ];
   for (const args of invalid) {
     const { exitCode, out, err } = await s.cleanup(args);
@@ -2178,11 +2178,11 @@ const CLI = fileURLToPath(new URL('../closeout-cleanup.mjs', import.meta.url));
 const DAEMON_DOWN = 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?';
 const DOCKER_LOCAL = `
 if [ "$*" = 'context inspect --format {{json .Endpoints.docker}}' ]; then
-  printf '%s\\n' '{"Host":"unix:///tmp/proof.sock","SkipTLSVerify":false}'
+  printf '%s\\n' '{"Host":"unix:///fixture/proof.sock","SkipTLSVerify":false}'
   exit 0
 fi
 [ -z "\${DOCKER_HOST+x}" ] && [ -z "\${DOCKER_CONTEXT+x}" ] || exit 98
-[ "$1" = '--host' ] && [ "$2" = 'unix:///tmp/proof.sock' ] || exit 97
+[ "$1" = '--host' ] && [ "$2" = 'unix:///fixture/proof.sock' ] || exit 97
 shift 2
 `;
 const DOCKER_EMPTY = `${DOCKER_LOCAL}[ "$*" = "container ls --all --quiet --no-trunc" ] && exit 0\necho "unexpected docker call: $*" >&2\nexit 99\n`;
@@ -2493,7 +2493,7 @@ if [ "$*" = '--host ssh://fixture-remote.invalid context inspect --format {{json
   exit 0
 fi
 if [ "$*" = '--context fixture-local context inspect --format {{json .Endpoints.docker}}' ]; then
-  printf '%s\\n' '{"Host":"unix:///tmp/proof.sock"}'
+  printf '%s\\n' '{"Host":"unix:///fixture/proof.sock"}'
   exit 0
 fi
 if [ "$1" = "--host" ]; then shift 2; fi
@@ -2947,22 +2947,22 @@ test('Docker filesystem proof rejects incomplete, ambiguous or mismatched native
   }
   for (const [name, result, stage] of [
     ['failed context inspection', reply(1), 'endpoint inspection failed'], ['failed context execution', { failed: 'EACCES' }, 'endpoint inspection failed'],
-    ['context stderr', reply(0, '{"Host":"unix:///tmp/proof.sock"}', 'warning'), 'endpoint inspection failed'],
+    ['context stderr', reply(0, '{"Host":"unix:///fixture/proof.sock"}', 'warning'), 'endpoint inspection failed'],
     ['malformed JSON', reply(0, '{'), 'endpoint metadata is unreadable'], ['array metadata', reply(0, '[]'), 'endpoint metadata is unreadable'],
     ['null metadata', reply(0, 'null'), 'endpoint metadata is unreadable'], ['missing Host', reply(0, '{}'), 'endpoint metadata is unreadable'],
     ['non-string Host', reply(0, '{"Host":3}'), 'endpoint metadata is unreadable'], ['empty Host', reply(0, '{"Host":""}'), 'endpoint metadata is unreadable'],
-    ['control-bearing Host', reply(0, JSON.stringify({ Host: 'unix:///tmp/proof.sock\n' })), 'endpoint metadata is unreadable'],
+    ['control-bearing Host', reply(0, JSON.stringify({ Host: 'unix:///fixture/proof.sock\n' })), 'endpoint metadata is unreadable'],
     ['credential-bearing remote endpoint', reply(0, '{"Host":"ssh://user:fixture-secret@remote.invalid"}'), 'unsupported endpoint'],
     ['TCP endpoint', reply(0, '{"Host":"tcp://127.0.0.1:2375"}'), 'unsupported endpoint'],
     ['abstract socket', reply(0, '{"Host":"unix://@abstract"}'), 'unsupported endpoint'],
-    ['unnormalized socket', reply(0, '{"Host":"unix:///tmp/../proof.sock"}'), 'unsupported endpoint'],
-    ['unsupported socket spelling', reply(0, '{"Host":"unix:///tmp/proof socket"}'), 'unsupported endpoint'],
+    ['unnormalized socket', reply(0, '{"Host":"unix:///fixture/../proof.sock"}'), 'unsupported endpoint'],
+    ['unsupported socket spelling', reply(0, '{"Host":"unix:///fixture/proof socket"}'), 'unsupported endpoint'],
   ]) cases.push([name, (s) => { s.state.metadata = result; }, stage]);
   for (const [name, stdout] of [
     ['missing listener', ''], ['duplicate listener', PROOF_SS + PROOF_SS],
     ['duplicate owner', PROOF_SS.replace('fd=3))', 'fd=3),("dockerd",pid=72,fd=4))')],
     ['missing owner', PROOF_SS.replace('users:(("dockerd",pid=71,fd=3)) ', '')],
-    ['wrong local address', PROOF_SS.replace('/tmp/proof.sock', '/tmp/other.sock')],
+    ['wrong local address', PROOF_SS.replace('/fixture/proof.sock', '/fixture/other.sock')],
     ['trailing field', PROOF_SS.replace('peers:', 'peers: extra:1')],
     ['truncated listener', PROOF_SS.slice(0, -1)],
     ['zero kernel inode', PROOF_SS.replace('700 *', '0 *')],
@@ -2988,8 +2988,8 @@ test('Docker filesystem proof rejects incomplete, ambiguous or mismatched native
     ['unknown stat type', PROOF_STAT.replace('regular empty file', 'mystery'), 'filesystem identity observation is unsupported or malformed'],
     ['unsafe stat integer', PROOF_STAT.replace('100:90:', '100:-90:'), 'filesystem identity observation is unsupported or malformed'],
   ]) cases.push([name, (s) => { s.state.native.stat = reply(0, stdout); }, stage]);
-  cases.push(['unresolved canonical path', (s) => { s.state.native.readlink = reply(0, '/tmp/../proof.sock\n'); }, 'socket path observation is unsupported or malformed']);
-  cases.push(['multiple canonical paths', (s) => { s.state.native.readlink = reply(0, '/tmp/proof.sock\n/tmp/other.sock\n'); }, 'socket path observation is unsupported or malformed']);
+  cases.push(['unresolved canonical path', (s) => { s.state.native.readlink = reply(0, '/fixture/../proof.sock\n'); }, 'socket path observation is unsupported or malformed']);
+  cases.push(['multiple canonical paths', (s) => { s.state.native.readlink = reply(0, '/fixture/proof.sock\n/fixture/other.sock\n'); }, 'socket path observation is unsupported or malformed']);
   cases.push(['relative daemon executable', (s) => { s.state.native.sh = reply(0, 'dockerd\n'); }, 'daemon executable observation is unsupported or malformed']);
   cases.push(['Darwin Docker-present refusal', () => {}, 'unsupported endpoint', { platform: 'darwin' }]);
   for (const [name, configure, stage, seams] of cases) {
@@ -3186,8 +3186,8 @@ test('the CLI removes verified-local Docker containers and job targets through r
     'removed branch job/23', 'closeout-cleanup: 4 removed, 0 retained', '',
   ].join('\n'));
   assert.deepEqual(f.dockerCalls().filter((call) => / (?:stop|rm) /.test(call)), [
-    '--host unix:///tmp/proof.sock stop aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-    '--host unix:///tmp/proof.sock rm aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    '--host unix:///fixture/proof.sock stop aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    '--host unix:///fixture/proof.sock rm aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
   ]);
   assert.equal(existsSync(f.scratch), false);
   assert.equal(existsSync(f.worktree), false);
@@ -4095,19 +4095,80 @@ test("macOS Docker Desktop: check mode gives cleanup's answer for the same targe
   });
 });
 
+function desktopSocketFixture(t) {
+  let server;
+  // A long system temporary-directory path can exceed Unix socket limits.
+  const directory = mkdtempSync(join('/var/tmp', 'cds-'));
+  t.after(async () => {
+    const listener = server;
+    try {
+      if (listener?.listening) await new Promise((resolve) => listener.close(resolve));
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+  const base = realpathSync(directory);
+
+  async function listen(socket) {
+    const listener = createServer();
+    server = listener;
+    await /** @type {Promise<void>} */ (new Promise((resolve, reject) => {
+      listener.once('error', reject);
+      listener.listen(socket, resolve);
+    }));
+  }
+
+  return { base, get server() { return server; }, listen };
+}
+
+test('Docker Desktop socket fixture cleans up successful and failed setup', { skip: process.platform === 'win32' && 'requires a Unix filesystem socket' }, async (t) => {
+  /** @type {ReturnType<typeof desktopSocketFixture> | undefined} */
+  let completed;
+  /** @type {ReturnType<typeof desktopSocketFixture> | undefined} */
+  let failed;
+  // Clean up after observing any leak so a regression never leaves resources behind.
+  t.after(async () => {
+    for (const fixture of [completed, failed]) {
+      if (!fixture) continue;
+      const { base, server } = fixture;
+      try {
+        if (server?.listening) await new Promise((resolve) => server.close(resolve));
+      } finally {
+        rmSync(base, { recursive: true, force: true });
+      }
+    }
+  });
+
+  await t.test('successful listen', async (t) => {
+    completed = desktopSocketFixture(t);
+    const socket = join(completed.base, 'socket');
+    await completed.listen(socket);
+    assert.equal(completed.server?.listening, true);
+    assert.equal(existsSync(socket), true);
+  });
+  assert.ok(completed);
+  assert.equal(completed.server?.listening, false, 'successful setup left a listening server');
+  assert.equal(existsSync(completed.base), false, 'successful setup left its temporary directory');
+
+  await t.test('occupied socket path', async (t) => {
+    failed = desktopSocketFixture(t);
+    const socket = join(failed.base, 'socket');
+    writeFileSync(socket, 'occupied');
+    await assert.rejects(failed.listen(socket), { code: 'EADDRINUSE' });
+  });
+  assert.ok(failed);
+  assert.equal(failed.server?.listening, false, 'failed setup left a listening server');
+  assert.equal(existsSync(failed.base), false, 'failed setup left its temporary directory');
+});
+
 test('macOS Docker Desktop: the real stat reads a socket and refuses a link in its place', { skip: process.platform !== 'darwin' && 'the observation is BSD stat on macOS' }, async (t) => {
-  // Under /private/tmp, because a socket path under the macOS temporary folder can exceed the 104-byte limit.
-  const base = realpathSync(mkdtempSync('/private/tmp/closeout-desktop-'));
+  const { base, listen } = desktopSocketFixture(t);
   const runDirectory = (home) => join(home, '.docker', 'run');
   const realHome = join(base, 'real');
   const realSocket = join(runDirectory(realHome), 'docker.sock');
   mkdirSync(runDirectory(realHome), { recursive: true });
-  const server = createServer();
-  await /** @type {Promise<void>} */ (new Promise((resolve, reject) => { server.once('error', reject); server.listen(realSocket, resolve); }));
-  t.after(async () => {
-    await new Promise((resolve) => server.close(resolve));
-    rmSync(base, { recursive: true, force: true });
-  });
+  assert.ok(Buffer.byteLength(realSocket) < 104, 'The socket path must fit the 104-byte macOS limit with its terminator');
+  await listen(realSocket);
   // Only the two observations reach the real system: the daemon, git and the in-use checks stay faked.
   const realObservations = (s) => (command, args, options) => (
     ['/usr/bin/id', '/usr/bin/stat'].includes(command) ? runCommand(command, args, options) : s.run(command, args, options));

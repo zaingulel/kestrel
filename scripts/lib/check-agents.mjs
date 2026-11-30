@@ -19,19 +19,17 @@
 //   Default CLI run: the seat folders of the runtimes the settings file names (runtimes.mjs), both when it names
 //   none; where both run, first-party charter bodies match apart from marked skill invocations.
 //   Runtime metadata is validated separately.
-// Which seat may carry the costliest models, and how many turns the oracle and security-reviewer
-// seats may take, is the bound checkSeatPolicy holds; the default run of this file does not apply it.
+// How many turns the oracle and security-reviewer seats may take is the bound checkSeatPolicy holds; the default
+// run of this file does not apply it.
 //
 // Pure logic exported for scripts/lib/check-agents.test.mjs; CLI at bottom.
 
 import { readdirSync, readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { presentRuntimes, SEATS } from './runtimes.mjs';
+import { CLAUDE_MODELS, CODEX_MODELS, EFFORT_LEVELS, presentRuntimes, SEATS } from './runtimes.mjs';
 
-const KNOWN_MODELS = ['opus', 'sonnet', 'haiku', 'fable', 'inherit'];
-const KNOWN_CODEX_MODELS = ['gpt-6-astra', 'gpt-6-sol', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna', 'gpt-6.2-sol', 'gpt-6.2-astra'];
-const KNOWN_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+const KNOWN_MODELS = [...CLAUDE_MODELS, 'inherit'];
 const KNOWN_SANDBOX_MODES = ['read-only', 'workspace-write'];
 const REQUIRED_KEYS = ['name', 'description'];
 const CODEX_REQUIRED_FIELDS = ['name', 'description', 'model', 'model_reasoning_effort', 'sandbox_mode'];
@@ -88,8 +86,8 @@ export function checkAgentSource(filename, source) {
   if (fields.model && !KNOWN_MODELS.includes(fields.model)) {
     problems.push(`${filename}: unknown model \`${fields.model}\` (known: ${KNOWN_MODELS.join(', ')}) — routing would silently not apply`);
   }
-  if (fields.effort && !KNOWN_EFFORTS.includes(fields.effort)) {
-    problems.push(`${filename}: unknown effort \`${fields.effort}\` (known: ${KNOWN_EFFORTS.join(', ')}) — routing would silently not apply`);
+  if (fields.effort && !EFFORT_LEVELS.includes(fields.effort)) {
+    problems.push(`${filename}: unknown effort \`${fields.effort}\` (known: ${EFFORT_LEVELS.join(', ')}) — routing would silently not apply`);
   }
   if (Object.hasOwn(fields, 'initialPrompt')) {
     problems.push(`${filename}: \`initialPrompt\` is sent only when the agent runs as the main session (\`--agent\`), never to a subagent — put the opening instruction at the top of the body`);
@@ -161,11 +159,11 @@ export function checkCodexAgentSource(filename, source) {
   if (fields.name && fields.name !== expectedName) {
     problems.push(`${filename}: name \`${fields.name}\` != filename \`${expectedName}\` — the agent registers under a name nothing references`);
   }
-  if (fields.model && !KNOWN_CODEX_MODELS.includes(fields.model)) {
-    problems.push(`${filename}: unknown model \`${fields.model}\` (known: ${KNOWN_CODEX_MODELS.join(', ')})`);
+  if (fields.model && !CODEX_MODELS.includes(fields.model)) {
+    problems.push(`${filename}: unknown model \`${fields.model}\` (known: ${CODEX_MODELS.join(', ')})`);
   }
-  if (fields.model_reasoning_effort && !KNOWN_EFFORTS.includes(fields.model_reasoning_effort)) {
-    problems.push(`${filename}: unknown model_reasoning_effort \`${fields.model_reasoning_effort}\` (known: ${KNOWN_EFFORTS.join(', ')})`);
+  if (fields.model_reasoning_effort && !EFFORT_LEVELS.includes(fields.model_reasoning_effort)) {
+    problems.push(`${filename}: unknown model_reasoning_effort \`${fields.model_reasoning_effort}\` (known: ${EFFORT_LEVELS.join(', ')})`);
   }
   if (fields.sandbox_mode && !KNOWN_SANDBOX_MODES.includes(fields.sandbox_mode)) {
     problems.push(`${filename}: unknown sandbox_mode \`${fields.sandbox_mode}\` (known: ${KNOWN_SANDBOX_MODES.join(', ')})`);
@@ -290,15 +288,9 @@ export function checkAgentsDir(dir) {
   return problems;
 }
 
-// The seat policy: the costliest models sit only on their named seats, the oracle seat takes at most 90 turns and the
-// security-reviewer seat at most 150, and an override judged against the shared file it renders may not raise either
-// seat above that file's own limit. Every other model, effort or limit is free, so a cheaper model or a lower limit
-// passes. Each line pattern is tested against every line of the file, so no spelling the agent check accepts slips past
-// (trailing space, quotes, a form feed, a no-break or ideographic space).
-const FABLE_LINE = /^model:[^\S\n]*["']?fable["']?[^\S\n]*$/m;
-const ASTRA_LINE = /^model[^\S\n]*=[^\S\n]*["']gpt-\d+(?:\.\d+)*-astra["'][^\S\n]*$/m;
-const FABLE_SEATS = ['oracle'];
-const ASTRA_SEATS = ['architect', 'oracle', 'security-reviewer'];
+// The seat policy: the oracle seat takes at most 90 turns and the security-reviewer seat at most 150, and an override
+// judged against the shared file it renders may not raise either seat above that file's own limit. Every model,
+// effort or other limit is free.
 const TURN_LIMITS = new Map([['oracle', 90], ['security-reviewer', 150]]);
 // A number too long to read exactly still reads far above any cap.
 const TURN_LIMIT_LINE = /^maxTurns: ([1-9]\d*)$/;
@@ -312,35 +304,21 @@ function turnLimitOf(lines) {
 }
 
 /**
- * Check one seat file against the seat policy. Returns [] when clean; a name that is no seat file is clean. The
- * optional `shared` is the shared seat file's text, whose own turn limit also caps a capped seat.
+ * Check one seat file against the seat policy. Returns [] when clean; only a Claude seat the policy caps can break
+ * it, since a Codex seat file carries no turn limit. The optional `shared` is the shared seat file's text, whose own
+ * turn limit also caps the seat.
  */
 export function checkSeatPolicy(filename, source, shared) {
   const file = basename(filename);
-  const isClaude = file.endsWith('.md');
-  if (!isClaude && !file.endsWith('.toml')) return [];
-  const seat = file.slice(0, file.lastIndexOf('.'));
-  const lines = source.split('\n');
-  const problems = [];
-
-  const costliest = isClaude ? FABLE_LINE : ASTRA_LINE;
-  const costliestSeats = isClaude ? FABLE_SEATS : ASTRA_SEATS;
-  const found = lines.filter((line) => costliest.test(line));
-  if (found.length > 0 && !costliestSeats.includes(seat)) {
-    const [runtime, seatList] = isClaude ? ['Claude', 'oracle seat'] : ['Codex', 'architect, oracle and security-reviewer seats'];
-    problems.push(`${filename}: the costliest ${runtime} model may sit only on the ${seatList}; found ${JSON.stringify(found)}`);
+  const policyCap = file.endsWith('.md') ? TURN_LIMITS.get(file.slice(0, -'.md'.length)) : undefined;
+  if (policyCap === undefined) return [];
+  const sharedLimit = shared === undefined ? undefined : turnLimitOf(shared.split('\n')).number;
+  const cap = sharedLimit === undefined ? policyCap : Math.min(policyCap, sharedLimit);
+  const { limits, number } = turnLimitOf(source.split('\n'));
+  if (number === undefined || number > cap) {
+    return [`${filename}: the turn limit of this seat must be one line maxTurns: N with N a whole number from 1 to ${cap}; found ${JSON.stringify(limits)}`];
   }
-
-  const policyCap = isClaude ? TURN_LIMITS.get(seat) : undefined;
-  if (policyCap !== undefined) {
-    const sharedLimit = shared === undefined ? undefined : turnLimitOf(shared.split('\n')).number;
-    const cap = sharedLimit === undefined ? policyCap : Math.min(policyCap, sharedLimit);
-    const { limits, number } = turnLimitOf(lines);
-    if (number === undefined || number > cap) {
-      problems.push(`${filename}: the turn limit of this seat must be one line maxTurns: N with N a whole number from 1 to ${cap}; found ${JSON.stringify(limits)}`);
-    }
-  }
-  return problems;
+  return [];
 }
 
 // CLI: node scripts/lib/check-agents.mjs [dir ...] — default the seat folder of each runtime the settings file of

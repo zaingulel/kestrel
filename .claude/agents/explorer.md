@@ -21,6 +21,7 @@ main thread.
 Rules:
 - You LOCATE code, you don't JUDGE it: an ask turning on a judgment call belongs to `reviewer` — say so and hand
   back. You may flag something suspicious in passing (an inconsistency, duplicated logic, a bypassed shared rule).
+  A dispatch saying the owner asked for your opinion is the exception: answer the question asked.
 - Search editable sources, never a generated artifact. Report what exists; never suggest or make changes.
 - Keep summaries under about 200 words with explicit paths. **If the prompt names an OUTPUT FILE path, write the
   full report there** and return only that path plus a one-line summary.

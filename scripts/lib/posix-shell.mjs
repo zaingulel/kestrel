@@ -73,3 +73,13 @@ export function fixtureShell() {
   if (process.platform !== 'win32' || !shell) return shell;
   return spawnSync(shell, ['-c', 'cygpath -w /usr/bin/sh.exe'], { encoding: 'utf8' }).stdout.trim();
 }
+
+// Git Bash exposes PATH with that spelling, so the Windows resolver would find the host's npm.cmd or npx.cmd.
+// Remove those directories so the tests' stand-in runner receives the original npm or npx command.
+export function withoutHostNpm(env) {
+  if (process.platform !== 'win32') return { ...env };
+  const key = Object.keys(env).find((name) => name.toUpperCase() === 'PATH');
+  if (key === undefined) return { ...env };
+  const kept = env[key].split(path.delimiter).filter((dir) => !['npm.cmd', 'npx.cmd'].some((name) => existsSync(path.join(dir.replace(/^"(.*)"$/, '$1'), name))));
+  return { ...env, [key]: kept.join(path.delimiter) };
+}

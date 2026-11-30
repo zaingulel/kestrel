@@ -25,7 +25,7 @@ and [The seats](AI-WORKFLOW-seats.md) shows which agent it hands each piece of w
 |---|---|---|---|
 | Start | The owner picks the card; the session confirms it is free and claims it | A worktree on its own branch, a claim comment and the card in In progress | The git guard refuses branching and committing in the root checkout |
 | Plan | The architect or the session, with a plan review where the card needs one | A plan naming each slice's files and claim | The handoff hook refuses an incomplete architect handoff on Claude Code |
-| Build | A builder seat, one slice at a time, or the session for a wording-only change | A commit for every green slice and a receipt for every check | The handoff hook refuses an incomplete builder handoff, and the green check refuses a turn that ends on a lint error |
+| Build | A builder seat, one slice at a time, or the session for a wording-only change or a mechanical change that meets its three conditions | A commit for every green slice and a receipt for every check | The handoff hook refuses an incomplete builder handoff, and the green check refuses a turn that ends on a lint error |
 | Review | The reviewers required by the selected tier, and the security reviewer when the trust perimeter widens | Settled findings and a review line | Nothing: review rests on instruction |
 | Push authorisation | The session's judgement of the saved write-up, then the owner where a wait reason holds | Work that merges on its evidence, or the card in Awaiting push with its wait reasons and one yes to the decision card and its screenshot | In a run session the git guard refuses a ready or merge the judgement holds; elsewhere the judgement and the yes rest on instruction |
 | Delivery | The session, then the platform | A draft pull request, checks on the merge result and a squash merge; or a push straight to `main` | The git guard refuses a pull request that is not a draft, an unsafe force push and every merge form but auto-merge and, for a Herdr job, the pinned squash merge |
@@ -104,9 +104,9 @@ the session claims by hand as [the claim reads](../.agents/skills/resume/referen
 
 ### Planning
 
-Every change has a plan. A card on a `plan-first` surface gets an architect's plan and one read-only plan review before
-any build. Another card with design choices still open gets an architect's plan. Every other card gets the session's
-short plan in the pull request body.
+Every change has a plan. The [planning route](../.agents/skills/resume/SKILL.md#4-plan) determines who writes it
+and when it gets a review. When the design comes from a mockup, you see how the runnable proposal behaves before
+build. [Mockup planning](../.agents/skills/resume/references/visual.md#plan-from-a-mockup) explains that route.
 
 A plan names the files each slice changes and the claim each slice proves, never a line estimate. Size is the owner's
 judgment before work-pick, so no seat splits or replans a job for its size afterwards. A card that holds more than one
@@ -121,8 +121,8 @@ No guard holds this gate.
 
 ### Building
 
-Builder seats build one slice at a time from a filled handoff. The session edits only a wording-only change, which
-[`AGENTS.md`](../AGENTS.md#runtime-notes) defines under "Runtime notes". Two slices with disjoint files may run at once. The second runs in its own worktree cut from the job branch and merged back into it. A runtime's
+Builder seats build one slice at a time from a filled handoff. The session makes only a wording-only change and a mechanical
+change that meets three conditions, both of which [`AGENTS.md`](../AGENTS.md#runtime-notes) defines under "Runtime notes". Two slices with disjoint files may run at once. The second runs in its own worktree cut from the job branch and merged back into it. A runtime's
 own subagent worktree branches from `main` rather than the job branch, so no builder runs in one.
 
 Every check runs through a logger, `scripts/run-log.mjs`, which writes its real exit code to the job's worklog. The pull
@@ -134,7 +134,7 @@ regenerates any artifact the `generated artifacts` row of the Conventions table 
 [`.agents/REPOSITORY.md`](../.agents/REPOSITORY.md) names, and the session commits it with its source. Nobody merges
 such an artifact by hand, and the hooks keep it from landing stale.
 
-The `tester` seat runs after each committed slice that adds or changes tests. It breaks each new behaviour on purpose in a throwaway copy outside the job and runs the tests that claim to cover it. A break the tests leave green goes back to a builder before any review starts, as a review finding would. The tester fixes nothing, writes nothing in the job's files and replaces none of the evidence the session logs. [The `resume` skill's tester reference](../.agents/skills/resume/references/tester.md) owns its steps.
+The `tester` seat runs after each committed slice that adds or changes tests. It breaks each new behaviour on purpose in an isolated clone under the job's ignored worklog and runs the tests that claim to cover it. A break the tests leave green goes back to a builder before any review starts, as a review finding would. The tester uses a private temporary folder for test runs, fixes nothing and replaces none of the evidence the session logs. [The `resume` skill's tester reference](../.agents/skills/resume/references/tester.md) owns its steps.
 
 [The `resume` skill](../.agents/skills/resume/SKILL.md#5-build) owns the build steps under "5. Build".
 
@@ -143,9 +143,12 @@ The `tester` seat runs after each committed slice that adds or changes tests. It
 Before review, the session drives visual work and shows a current screenshot in chat. Any further check the Surfaces
 table names for a touched surface runs here too.
 
+For a mockup-led card, the session tries the defining interactions against the
+[preview shown before build](../.agents/skills/resume/references/visual.md#show-the-preview-before-build).
+
 Then the selected tier's required reviews read the final tree. Two questions choose the tier: can the change be undone,
 and how far does the damage reach if it is wrong? The answers choose the `document`, `code` or `sign-off` tier that
-[the review line](AI-WORKFLOW.md#the-review-line) records. A builder repairs a true finding, the session verifies it
+[the review line](AI-WORKFLOW.md#the-review-line) records. A true finding is repaired as the build step assigns, the session verifies it
 again, and a pass scoped to the repair reviews it. The session dismisses a false finding with a reason.
 [The `resume` skill](../.agents/skills/resume/SKILL.md#6-verify-and-review) owns the tiers, the reviewer routes and the
 repair rounds, under "6. Verify and review". [The cross-review route](../.agents/skills/cross-review/SKILL.md) explains the independent paired passes.
@@ -272,10 +275,20 @@ pick. The owner opens the coordinator from the repository root or from the queue
 agents wait on.
 
 The coordinator keeps no board watcher or polling timer. With no startable card and no job running, it ends its turn.
-The owner's message wakes it, as do its jobs' notes and the line `A card moved to Ready.`. The `board-move` and
-`board-add` commands type that line after a move to Ready, but only into a coordinator ready to read it. A coordinator
-that is not, such as one asking the owner, reads the board at its next wake. A move made on GitHub's own board page
-types nothing, and the coordinator sees it at its next wake. Its alarm and its loss watch wake it too when they end.
+The owner's message and job notes wake it to read the board. The `board-move` and `board-add` commands send
+`A card moved to Ready.` after a move to Ready. A Codex job with a new queue question can wake it with
+`A job is waiting for an answer in the queue.`. A coordinator blocked on its own question reads the board when the owner
+answers. A move on GitHub's board page is seen at the next wake. The alarm and loss watch wake it when they end.
+
+On startup and on each wake, the coordinator checks the project's root after retiring any verified merged jobs.
+It advances the root checkout when the project is idle and the update is safe.
+It reports a dirty or divergent checkout once while the same reason persists.
+[The root check reference](../.agents/skills/resume/references/herdr-lead.md#root-check) gives the update rules.
+On Windows, automatic updates that check terminal activity require the root observer.
+Follow the Windows setup instructions for the Herdr add-on.
+
+If your Coordinator predates automatic root updates, follow the
+[one-time setup instructions](../.agents/skills/resume/references/herdr-lead.md#coordinator).
 
 Its jobs hold only for a failed or missing required check, a missing screenshot or the `show-me-first` marker. They
 ignore `waitForOwner` and every other wait reason. The owner removing the marker, himself or by telling the

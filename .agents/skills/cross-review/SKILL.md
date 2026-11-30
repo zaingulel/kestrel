@@ -28,7 +28,8 @@ route's existing output file and redirection.
 Dispatch the other family only where the `resume` skill, under "6. Verify and review", finds cross-family review
 authorized or the owner has said yes for this job. On the normal authorized dual-runtime code/sign-off route, dispatch
 the other family's `reviewer` and `reviewer-supplemental`, each in a fresh context. Read each seat file and pass its
-settings unchanged; `AGENTS.md`'s model routing rule forbids raising or lowering them. The supplemental seat reads
+settings unchanged, except a model the owner's instruction names for the seat, as the `shared-files` skill says
+under "Model defaults". The supplemental seat reads
 only the primary charter body; its own metadata remains authoritative.
 
 For a single-runtime repository, a cloud build, declined authorization or primary-provider unavailability, follow
@@ -55,48 +56,21 @@ gh issue view <issue> --json title,body,comments \
 That file is the frozen requirements snapshot. Include the same approved plan material in both prompts where the
 review needs it. `<pending>` names every check and review still running or already scheduled for this branch, the
 full suite, a convergence check, `security-reviewer` or the external review among them, or reads `none`. Freeze that
-list once too. Every dispatch carries the frozen refs, requirements and pending list, a native own-family primary
-dispatch included, so each reviewer reports only on what is already settled.
+list once too. Write `<out>/settled.md` once as well: a summary of every finding an earlier pass on this job raised
+that is already settled, each with its settlement, which is fixed, dismissed with its reason, or set aside by the
+owner. It holds the one word `none` before any finding is settled, and never a private attempt file. Every dispatch
+carries the frozen refs, requirements, pending list and that settled list, a native own-family primary dispatch
+included, so each reviewer reports only on what is already settled.
 
 ### Claude wrote the diff: Codex seats
 
-For each `<seat>` (`reviewer`, then `reviewer-supplemental`), use its private `<seat-out>` folder. Codex's native
-`exec review --base` accepts no custom instructions, so use plain `codex exec` with a prompt file. The read-only
-sandbox has no network; supply the frozen snapshot instead of live issue reads. The charter returns its review as
-the final message; assign no OUTPUT FILE since the sandbox cannot write one. Each step is one command; type each
-value read as a literal in later steps.
-
-1. Read this seat's `model` and `model_reasoning_effort`, `<model>` and `<effort>`, at run time:
-
-   ```sh
-   grep -E '^(model|model_reasoning_effort) = ' .codex/agents/<seat>.toml
-   ```
-
-2. Start its prompt with its own charter, including the supplemental pointer when that is the seat:
-
-   ```sh
-   sed -n '/^developer_instructions = """/,/^"""/p' .codex/agents/<seat>.toml | sed '1d;$d' > <seat-out>/prompt.md
-   ```
-
-3. Append the frozen request, with `<peer-out>` naming the other seat's private folder:
-
-   ```sh
-   printf '\nReview frozen base <base> and head <head> for issue #<issue>. The frozen card/comments snapshot follows. Still running or already scheduled, so in hand and outside your findings: <pending>. Inspect only this frozen code and requirements. Do not read peer output folders or peer findings, including <peer-out>. The sandbox has no network and cannot write an output file; use this snapshot instead of gh and return the JSON object as your final message followed by the charter completion line.\n\n' >> <seat-out>/prompt.md
-   ```
-
-4. Append the same requirements snapshot:
-
-   ```sh
-   cat <out>/card.md >> <seat-out>/prompt.md
-   ```
-
-5. Prepare this invocation for each seat, with the settings read from that seat's file:
-
-   ```sh
-   codex exec -m <model> -c model_reasoning_effort=<effort> \
-     -s read-only --skip-git-repo-check --ephemeral --json -o <seat-out>/review.md -C . - \
-     < <seat-out>/prompt.md > <seat-out>/events.jsonl
-   ```
+Use the [named read-only seat launcher](../resume/references/codex.md#named-read-only-seat-launcher) once per
+seat. Prepare each launcher's `prompt.md`, `review.md` and `events.jsonl` in its private `<seat-out>` folder.
+Give each child the frozen base, head, issue, pending list, card/comments snapshot and settled list plus any frozen
+plan material. Tell each child that both reviewers hold the same settled list, that it comes from earlier passes and
+holds no finding of this one, and that it raises a settled finding again only on evidence that changed after the
+settlement. Scope it to those inputs and exclude the peer's private folder and findings to preserve independence.
+Require the full review output contract in the primary charter. The named seat loads its own charter.
 
 ### Codex wrote the diff: Claude seats
 
@@ -106,26 +80,32 @@ values and snapshot in each request. Prepare both invocations:
 
 ```sh
 claude -p --agent <seat> --permission-mode plan --output-format json \
-  "Review frozen base <base> and head <head> for issue #<issue>. Use the frozen card/comments snapshot at <out>/card.md instead of live issue reads. Still running or already scheduled, so in hand and outside your findings: <pending>. Inspect only this frozen code and requirements. Do not read peer output folders or peer findings, including <peer-out>. Take no output path and return the JSON review object as your final message followed by the charter completion line." > <seat-out>/result.json
+  "Review frozen base <base> and head <head> for issue #<issue>. Use the frozen card/comments snapshot at <out>/card.md instead of live issue reads. Still running or already scheduled, so in hand and outside your findings: <pending>. Both reviewers hold the same list of findings earlier passes raised and how each was settled, at <out>/settled.md; it holds no finding of this pass, and you raise a settled finding again only on evidence that changed after its settlement. Inspect only this frozen code and requirements. Do not read peer output folders or peer findings, including <peer-out>. Take no output path and return the JSON review object as your final message followed by the charter completion line." > <seat-out>/result.json
 ```
 
 Read-only is not instruction isolation: each reviewer reads the checkout's `AGENTS.md`, rules and skills as its
-charter directs. Its prompt explicitly forbids peer outputs and findings, and supplies no earlier pass's conclusions.
+charter directs. Its prompt explicitly forbids peer outputs and findings, and supplies no earlier pass's conclusions
+except the settled list. That list keeps a pass independent: both seats receive the same one, and it holds only
+findings already settled, never the peer's findings in this pass.
 
 ### Dispatch barrier and validation
 
-Start both prepared passes before reading either result, using `resume`'s Waiting rule for the native awaited
-operations. Keep their outputs private. Until both attempts return, copy neither pass's findings into the shared
+Start both prepared passes independently and in parallel, before awaiting either pass or reading either result. Once both
+have started, use `resume`'s Waiting rule for the native awaited operations. Keep their outputs private. Until both
+attempts return, copy neither pass's findings into the shared
 worklog, show neither to the other reviewer and make no repairs or changes to the frozen inputs. Observe command
 completion and errors while waiting without reading findings. A failed attempt still returns to this barrier;
 its failure never permits reading the other result early.
 
-After both attempts return, validate each separately: successful exit, a valid JSON review object under the primary
-charter's output contract, and the literal `review delivered in full` closing line in its final message. For Codex,
-read `<seat-out>/review.md` and the completion event in `<seat-out>/events.jsonl`; for Claude, read the final message
-inside `<seat-out>/result.json`. A zero-findings verdict is accepted only after this validation. A nonzero exit, malformed
-object or missing completion marker fails validation. Diagnose and rerun malformed or capped
-attempts against the same frozen inputs, with no peer findings supplied. For provider unavailability, follow `resume`'s [review routes](../resume/references/review-routes.md).
+After both attempts return, validate each separately. Require successful exit, a valid JSON review object
+under the primary charter's output contract (including a nonblank `failure_trace`), and the literal closing
+line `review delivered in full`. For Codex, read the relay in `<seat-out>/review.md`, require the named completion
+receipt in a launcher progress event in `<seat-out>/events.jsonl`, and
+[verify the native result](../resume/references/codex.md#verify-the-native-result). For Claude, read the final message
+inside `<seat-out>/result.json`. A clean verdict requires the same evidence. Missing, capped, unavailable,
+wrong-seat or malformed results fail validation. Diagnose and rerun malformed or capped attempts
+against the same frozen inputs with peer findings still private. For provider unavailability, follow
+[review routes](../resume/references/review-routes.md).
 
 **A review too large to finish.** A seat that returns incomplete because the change is too large to read whole, in
 its own words or by stopping at its turn or output limit while still reading, has given no review: discard that
@@ -145,22 +125,37 @@ request body's collapsed Review findings block.
 
 ## 2. Settle the findings
 
-After the barrier and validation, record each completed seat's verdict and findings, deduplicate overlapping findings, and
-prove or refute each candidate. Fix each true finding by its cheapest valid fix, take a true finding whose every fix
+After the barrier and validation, reread the **Repair** and **Repair stop** bullets of `resume`'s
+[review reference](../resume/references/review-and-push.md) before judging or repairing any finding. Then record each
+completed seat's verdict and findings, deduplicate overlapping findings, and prove or refute each candidate. Fix each true finding by its cheapest valid fix, take a true finding whose every fix
 costs more than it is worth to the owner, who may set it aside as deferred, and dismiss a finding with a reason only
 when it is false. A finding whose remedy rewrites the writer's design is a scope question for the owner, not a fix.
 Use `resume`'s repair pass, with no third full review.
 No further pass runs when a repair adds no factual claim. The pull request template owns review counts; `resume`'s [review routes](../resume/references/review-routes.md) own declarations.
 
+**Focused follow-up.** After both full reviews validate on the same frozen inputs, ask at most one of those
+configured seats one question if a specific source check or bounded probe can settle a material open question.
+Start a fresh private attempt on that seat's authorized runtime route. Give it the same frozen inputs and its
+own verdict only. Use an explicit `Mode: focused follow-up` line and exactly one `Question: <question>` line.
+Keep the peer's verdict and findings private to preserve review independence.
+
+Require successful exit, the charter's focused JSON and the literal closing line
+`focused follow-up delivered in full`. For Codex, also require the named completion receipt in the private launcher
+events and [verify the native result](../resume/references/codex.md#verify-the-native-result). An incomplete or
+unavailable follow-up leaves the question open. This attempt adds no review round. Repairs still follow the scoped
+repair pass.
+
 ## 3. Quote the price
 
-Write one line in the pull request body's Review section for each pass the Usage view cannot show: a Codex
-command-line pass, whose `--ephemeral` run writes no session log. The line holds the raw fields of the
-`turn.completed` event's `usage` in `events.jsonl`, side by side and never summed, so cached input is not counted
-twice. Name the actual reviewing seat in each line; for example,
-`Usage, pass 1, Codex reviewer: input_tokens=N cached_input_tokens=N output_tokens=N reasoning_output_tokens=N`.
-The raw output stays in that pass's private `<seat-out>` folder (or `<out>` for a plan review). A Claude pass and a
-natively dispatched seat each leave a session file the Usage view reads, so the body carries no usage for them. A run that fails is reported as failed, never as zero cost.
+Use the Usage view for Claude passes and recorded Codex sessions when it shows the actual reviewing seat.
+When the view cannot show a Codex command-line pass and its private events file has a `turn.completed`
+event with `usage`, quote those raw fields side by side so cached input is counted once. For the named
+launcher, label those fields as launcher-turn usage and leave the child usage unknown unless directly
+observed. For example,
+`Usage, pass 1, Codex reviewer launcher turn: input_tokens=N cached_input_tokens=N output_tokens=N reasoning_output_tokens=N`.
+Section 4's ephemeral command-line plan review quotes its own turn usage. When usage is neither directly
+observed nor present in a matching event, report it as unavailable. Report a failed run as failed and
+retain its raw events in the private attempt folder.
 
 ## 4. Review a plan before the build
 

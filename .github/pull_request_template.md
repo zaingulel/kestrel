@@ -18,7 +18,7 @@ Reach:
 
 ## Evidence
 
-<!-- A before and an after. For a visual change they are representative screenshots per [Review and visual verification](../AGENTS.md#review-and-visual-verification), driven in the built artifact over local HTTP, and the accessibility audit's result follows them, as the resume skill specifies under "6. Verify and review"; say "no visual change" when true. For any other change the before is the output or the failing run and the after is the output or the passing run. Then the three plain lines the card copies, written as the outcome-reporting paragraph of AGENTS.md says: group related passes, naming the review and its tier, and leave the log's path to chat, because this body is published; state each failure's cause or say it is unknown; name each check that will not have run when the pull request merges, why, and what follows, leaving out a check the required `test` check runs. Where a line has nothing to say, it reads none. -->
+<!-- A before and an after. For a visual change they are representative screenshots per [Review and visual verification](../AGENTS.md#review-and-visual-verification), driven in the built artifact over local HTTP, and the accessibility audit's result follows them, as the resume skill specifies under "6. Verify and review"; say "no visual change" when true. For any other change the before is the output or the failing run and the after is the output or the passing run. Then the three plain lines the card copies, written as the outcome-reporting paragraph of AGENTS.md says: group related passes, naming the review and its tier, and leave the log's path to chat, because this body is published; state each failure's cause or say it is unknown; name each check that will not have run when the pull request merges, why, and what follows, leaving out a check the required `test` check runs. Where a line has nothing to say, it reads none. For either sign-off fallback form, put exactly one visible `Reviewed commit: <full lowercase commit ID>` here and in the saved write-up, naming the current job and pull request head. -->
 
 - **Before:**
   **After:**
@@ -95,6 +95,21 @@ external review's true findings are among the fixed or deferred ones, and its fa
 A pull request the external review never read carries `greptile_rounds=0` and so `greptile_raised=0`. That happens
 when its tier requests no external review, or when every attempt was `UNAVAILABLE`. The zero means the external review
 did not look, never that it found the change clean.
+
+For either sign-off fallback form, use a settled, visible `sign-off` review line with `deferred=0`. In both the
+saved write-up and published body, immediately below the review line and before the collapsed findings, record the
+actual failed Claude Code dispatch using `Primary review fallback: completed=codex unavailable=claude-code cause=<quota|login|service> evidence=<redacted observation>`.
+Keep this declaration unindented and outside comments, code fences and collapsed sections. Copy it verbatim.
+Record the fresh independent Codex verdict in Review findings and the current `Reviewed commit:` under Evidence.
+
+When validated fetched `main` settings have Greptile off, copy the six-field review line verbatim between the saved
+and published copies. Use the outage declaration alone and leave Review free of `Greptile review:` declarations.
+See the [add-on-off rules](../.agents/skills/resume/references/review-routes.md#sign-off-fallback-with-the-add-on-off).
+
+When those settings have Greptile on and the owner's scoped skip applies, use the add-on review line with all three
+external counts at zero. Follow the outage declaration with `Greptile review: skipped by owner`. Use each
+declaration once in Review, outside comments and code fences, and copy both verbatim. See the
+[owner-skip rules](../.agents/skills/resume/references/review-routes.md#sign-off-fallback-with-an-owner-skip).
 -->
 Review: tier= rounds= raised= fixed= dismissed= deferred=
 

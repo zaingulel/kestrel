@@ -22,4 +22,4 @@ This file is part of the `resume` skill: a section number or quoted heading in i
   because an earlier session's yes does not carry over: it presents the plan as it stands and what is already
   built, planning again where the plan file is not on this machine, and waits.
 - **After the yes** the build runs as "5. Build" says. A later change to the plan goes back to the owner only
-  where `AGENTS.md` sends a material change back; clerical corrections follow **Clerical corrections** there.
+  where `AGENTS.md` sends a material change back; clerical corrections follow **Strict construction and clerical corrections** there.

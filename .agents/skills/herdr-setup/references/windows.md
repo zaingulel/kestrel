@@ -12,6 +12,21 @@ per-user Run value so the coordinator comes back at each logon.
 3. Open Herdr from the Start menu and leave it open, so a core runs. Setup refuses where none answers.
 4. Run `herdr-setup` and `herdr-check` from step 4 of SKILL.md, at the repository's root checkout.
 
+## Enable automatic root updates
+
+The coordinator uses a per-user observer when it needs to verify activity in a live Herdr terminal and the project
+has registered job worktrees. Install 64-bit Python and run these PowerShell commands as the account that runs the
+coordinator.
+
+```powershell
+$observer = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.local\share\fabraik\root-observer'
+python -m venv $observer
+& (Join-Path $observer 'Scripts\python.exe') -I -m pip --isolated install --only-binary=:all: --no-deps 'psutil==7.2.2'
+```
+
+If the observer is unavailable when needed, the coordinator keeps the current `main` and reports that it could not
+verify terminal worktree activity.
+
 ## What setup writes
 
 Setup writes the Run value `Fabraik coordinator <folder> <hash>` under

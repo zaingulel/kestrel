@@ -9,12 +9,15 @@ Tell the owner so
 before anything else, in plain words: this session's git guard is off, the turn-end check may be off with it, and
 the fix for this runtime. On Codex the owner has Codex trust the project, removes any `hooks = false` or
 `codex_hooks = false` under `[features]` in the Codex `config.toml`, then runs `/hooks` in the Codex command line
-at the repository root and trusts the repository's hooks; on Windows add the Codex shell-command limit
-`docs/AI-WORKFLOW-runtimes.md` names, which trust does not lift. On Claude Code, which has no hook trust step, the owner
+at the repository root and trusts the repository's hooks. On Claude Code, which has no hook trust step, the owner
 starts the session at the repository root or a job worktree root with `disableAllHooks` turned on in no settings
 file or start option; `/hooks` there lists the hooks that session has configured. When the result itself reports
 that a hook failed to start, name that failure and its remedy in place of the fix above, such as restoring Node
 to the command path. Run the command again when the owner reports the fix done.
+
+**Codex on Windows.** Tell the owner both shell-command limits, which persist after hook trust. Codex emits no
+`PreToolUse` event for shell commands on Windows (openai/codex#24453). Its shell payload wraps the command in a
+`powershell.exe -Command` string the git guard does not read.
 
 ## 3. Start the job: the card is not free
 
@@ -80,26 +83,23 @@ the claim does.
 
 ## 4. Plan: capped seats
 
-- **Capped architect.** An `architect` reply that does not end with the line `plan delivered in full` is capped. The
-  session never resumes or messages that architect, even where the runtime offers to. It reads the plan file only where
-  the reply names it as written in this attempt, or the plan in the reply where the reply says the file could not be
-  written; otherwise every point is open, and a fresh dispatch or its own inline plan starts from the original completed
-  discovery, never from a file of that attempt; every point the architect settled is held there and any other point is
-  still open. It then either dispatches one fresh `architect` narrowed to the open points, with that plan on its
-  `Discovery:` line, or finishes the plan inline from it; when that fresh dispatch is capped too, the session finishes
-  the plan inline. A split proposal in that plan goes to the owner as the "4. Plan" bullet beginning "A plan names its
-  scope" says, never narrowed or finished inline. A capped architect is never by itself a reason to dispatch `oracle`.
+Follow the unplanned-return rule under "4. Plan" in [`resume`](../SKILL.md#4-plan) before handling a cap.
+Never resume a capped seat. Use only partial work from this attempt that the runtime returned directly in the
+seat's reply or that the seat identified as written to its result file. An authorized writer can save a Codex
+partial reply outside the read-only boundary and mark it partial. If neither source is available, every point
+is open. Start with the original completed discovery when available. If the original dispatch supplied only a bounded
+lookup and it remains unresolved, carry that lookup into the fresh specialist dispatch or complete it before
+any inline judgment.
 
-- **Capped oracle or security reviewer.** A reply from either seat that does not end with its finish line,
-  `brief delivered in full` for the oracle and `security review delivered in full` for the security reviewer, is capped;
-  a charter's return for a missing finding is not. The session never resumes or messages that seat, even where the
-  runtime offers to. It reads the result file only where the reply names it as written in this attempt, or the result in
-  the reply where the reply says the file could not be written; otherwise every point is open, and a fresh dispatch or
-  its own inline result starts from the original completed discovery, never from a file of that attempt; every point the
-  seat settled is held there and any other point is still open. It then either dispatches one fresh seat of the same
-  name narrowed to the open points, with that result file in the dispatch, or finishes the result inline from it; when
-  that fresh dispatch is capped too, the session finishes inline. A security review the session finished inline is
-  declared in the pull request body's Review section.
+- **Capped architect.** For a mockup-led card, dispatch one fresh `architect` for the same deliverable, narrowed
+  to the open points, with any usable partial result in `Discovery:`. If it caps again, report the missing
+  deliverable and hold so the build cannot proceed without the architect's visual judgment. For other cards,
+  either dispatch one fresh `architect` narrowed to the open points, with any partial plan in `Discovery:`, or
+  finish the plan inline. If the fresh dispatch caps too, finish the plan inline. A split proposal goes to the
+  owner as "4. Plan" says. A cap alone is no reason to dispatch `oracle`.
+- **Capped oracle or security reviewer.** Either dispatch one fresh seat of the same name narrowed to the
+  open points, with any partial result supplied, or finish the result inline. If the fresh dispatch caps
+  too, finish the result inline. Declare an inline security review in the pull request body's Review section.
 
 ## Parking
 

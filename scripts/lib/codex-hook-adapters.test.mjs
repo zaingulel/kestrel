@@ -3,20 +3,24 @@
 //
 // Representative cases run the hook itself, since the hook's exit status, stdout and stderr are what Codex reads;
 // other handoff guard cases call codexHandoffHook in process against real scratch repositories.
-// Recurring cost: 11 hook runs, each a Node start; 33 in-process guard calls, at most 32 on one platform; at most 29
+// Recurring cost: 13 hook runs, each a Node start; 178 in-process guard calls, at most 177 on one platform; at most 29
 // `git worktree list` runs and one Node start standing in for git; at most 13 scratch repositories with one empty
 // commit each, two of them with a second worktree; one directory fixture for the delivery cwd check;
-// one copy of the node binary on Windows only; Codex installs only.
+// one copy of the node binary on Windows only. The Linux Herdr binding test adds one scratch repository,
+// three settings snapshots and bounded read stand-ins. Codex installs only.
 
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve, sep } from 'node:path';
+import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { checkedDeliveryCwd, codexCommandForGuard, codexCwdForGuard, codexHandoffHook } from './codex-hook-adapters.mjs';
+import { bindCodexHerdrJob, checkedDeliveryCwd, codexCommandForGuard, codexCwdForGuard, codexHandoffHook } from './codex-hook-adapters.mjs';
+import * as adapters from './codex-hook-adapters.mjs';
 import { gitEnvironment } from './factory-sync.mjs';
+import { SETTINGS_PATH, treeSettings } from './runtimes.mjs';
 import { worklogFileName } from '../run-log.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
@@ -124,7 +128,7 @@ const call = (repo, seat = 'builder', tool = 'Bash', extra = {}) => ({
 // A run-log receipt line exactly as scripts/run-log.mjs writes it for a failing command.
 const receiptLine = (argv) => `- 2026-11-22T10:00:00.000Z | red | \`${JSON.stringify(argv)}\` | exit 1 | completed=2026-11-22T10:00:01.000Z | elapsedMs=12 | rerunReason=\`null\` | scope=root | head=abc1234 tree=clean diff=none`;
 
-// One repository for the five tests that write no record.
+// One repository for the six tests that write no record.
 let shared;
 before(() => {
   shared = makeRepo();
@@ -153,6 +157,116 @@ test('codexCwdForGuard prefers the command workdir, falls back to the session cw
   assert.equal(codexCwdForGuard({ cwd: '/repo', tool_input: { cmd: 'git status' } }), '/repo');
   assert.equal(codexCwdForGuard({}), '');
   assert.equal(codexCwdForGuard(null), '');
+});
+
+// new behaviour
+test('1127 verifies both installed runtimes before binding a Codex child', {
+  skip: process.platform !== 'linux' || !treeSettings(ROOT).herdr,
+}, async (t) => {
+  const { root: dir, repo: root } = freshRepo(t);
+  const origin = 'https://github.com/o/fixture.git';
+  git(root, ['remote', 'add', 'origin', origin]);
+  mkdirSync(join(root, '.agents'));
+  const bin = join(dir, 'bin');
+  mkdirSync(bin);
+  const childArgv = ['codex', '--no-daemon', '--enable', 'default_mode_request_user_input', '--', 'scratch job'];
+  const terminal = {
+    address: 't14g', state: 'live', cwd: root, created_ms: 1795090122648, parent: 't9y', pid: 2147483647,
+    labels: {
+      'fabraik.role': 'job', 'fabraik.runtime': 'codex', 'fabraik.card': '7', 'fabraik.runstart': '2026-11-04T12:00:00Z',
+      'fabraik.space': 'sp1', 'herdr.space': 'sp1', 'herdr.tab': 'tbjob7',
+    },
+    foreground: { name: 'codex', argv: childArgv, pid: 2147483647, cwd: root },
+  };
+  const parent = {
+    address: 't9y', state: 'live', cwd: root, created_ms: 1795090100000, argv: ['claude'], pid: 1200,
+    status: { app: 'claude-code', state: 'working' }, labels: { 'herdr.space': 'sp1', 'herdr.tab': 'tbc' },
+    foreground: { name: 'claude', argv: ['claude'], pid: 1200, cwd: root },
+  };
+  const inventory = { spaces: [{
+    id: 'sp1', name: 'repo', folder: root, machine: null, active: true, tabs: [
+      { id: 'tbc', name: 'Coordinator', terminals: [{ terminal: 't9y' }] },
+      { id: 'tbjob7', name: 'job 7', terminals: [{ terminal: 't14g' }] },
+    ],
+  }] };
+  const repository = { id: 'R_1', nameWithOwner: 'o/fixture', defaultBranchRef: { name: 'main' } };
+  for (const [program, args, reply] of /** @type {const} */ ([
+    ['hc', ['get', 't9y', '--json'], parent],
+    ['herdr-app', ['ls'], inventory],
+    ['gh', ['repo', 'view', '--json', 'id,nameWithOwner,defaultBranchRef', '--', origin], repository],
+  ])) {
+    writeFileSync(join(bin, program), `#!/usr/bin/env node
+if (JSON.stringify(process.argv.slice(2)) !== ${JSON.stringify(JSON.stringify(args))}) process.exit(1);
+console.log(${JSON.stringify(JSON.stringify(reply))});
+`, { mode: 0o755 });
+  }
+
+  const codexHome = join(dir, 'codex');
+  const sessions = join(codexHome, 'sessions', '2026', '11', '19');
+  const thread = '123e4567-e89b-42d3-a456-426614174000';
+  const rollout = join(sessions, `rollout-2026-11-19T12-00-00-${thread}.jsonl`);
+  mkdirSync(sessions, { recursive: true });
+  writeFileSync(rollout, '');
+  const payload = {
+    hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: 'tool-1127', session_id: thread,
+    cwd: root, transcript_path: rollout, tool_input: { command: 'node scripts/coordinator.mjs bind-job', workdir: root },
+  };
+
+  // The process observer follows a real rollout inode through the simulated /proc entry. Binding receipts are real files.
+  const proc = `/proc/${terminal.pid}`;
+  const observed = join(dir, 'foreground');
+  const binary = join(bin, 'codex');
+  mkdirSync(join(observed, 'fd'), { recursive: true });
+  writeFileSync(binary, '');
+  writeFileSync(join(observed, 'stat'),
+    [`${terminal.pid} (codex)`, 'S', 1, terminal.pid, 2, 1, terminal.pid, ...Array(13).fill(0), 123].join(' '));
+  symlinkSync(binary, join(observed, 'exe'));
+  symlinkSync(root, join(observed, 'cwd'));
+  symlinkSync(rollout, join(observed, 'fd', '9'));
+
+  try {
+    for (const name of /** @type {const} */ (['readFileSync', 'readdirSync', 'readlinkSync', 'statSync'])) {
+      const read = fs[name];
+      t.mock.method(fs, name, (path, ...args) => {
+        const inProc = typeof path === 'string' && (path === proc || path.startsWith(`${proc}/`));
+        return Reflect.apply(read, fs, [inProc ? observed + path.slice(proc.length) : path, ...args]);
+      });
+    }
+    syncBuiltinESMExports();
+    for (const [profile, runtimes, refusal] of [
+      ['both', ['claude', 'codex'], null],
+      ['no-parent', ['codex'], /installed Coordinator runtime/],
+      ['no-child', ['claude'], /Codex is not installed on fetched main/],
+    ]) {
+      writeFileSync(join(root, SETTINGS_PATH), JSON.stringify({ version: 1, herdr: true, runtimes }));
+      git(root, ['add', SETTINGS_PATH]);
+      git(root, ['-c', 'commit.gpgsign=false', 'commit', '-qm', `fetched settings: ${profile}`]);
+      git(root, ['update-ref', 'refs/remotes/origin/main', 'HEAD']);
+      const state = join(dir, `binding-${profile}`);
+      mkdirSync(state, { mode: 0o700 });
+      const env = {
+        PATH: `${bin}${delimiter}${process.env.PATH}`,
+        GIT_CONFIG_GLOBAL: join(dir, 'no-global-config'), GIT_CONFIG_NOSYSTEM: '1',
+        CODEX_HOME: codexHome, XDG_STATE_HOME: state,
+      };
+      const result = await bindCodexHerdrJob({ herdr: { terminal }, payload, operatingRoot: root, sessionCwd: root, env });
+      if (refusal instanceof RegExp) {
+        assert.deepEqual(readdirSync(state), [], `${profile}: no acknowledgment or binding directories`);
+        assert.match(result, refusal, `${profile}: ${result}`);
+      } else {
+        assert.equal(result, '', result);
+        const delivery = join(state, 'fabraik-lead', 'codex-delivery');
+        const receipts = readdirSync(delivery).filter((name) => name.startsWith('bind-'));
+        assert.equal(receipts.length, 1);
+        const receipt = JSON.parse(readFileSync(join(delivery, receipts[0]), 'utf8'));
+        assert.equal(receipt.threadId, thread);
+        assert.equal(receipt.parentAddress, parent.address);
+      }
+    }
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
 });
 
 test('929 recognizes only the checked Bash delivery working directory', (t) => {
@@ -240,6 +354,36 @@ test('other seats and the coordinating session pass every call untouched', async
   assert.deepEqual(await direct(call(repo, 'explorer')), OK);
   assert.deepEqual(await direct(start(repo, 'architect')), OK);
   assert.deepEqual(await direct(spawnCall(repo, 'slice_one', { tool_input: { agent_type: 'reviewer', message: OPAQUE } })), OK);
+  assert.equal(existsSync(rec(top(repo))), false);
+});
+
+test('ANTI-REGRESSION: protected Codex seats may delegate only to explorer', async () => {
+  const { repo } = shared;
+  const reviewerSpawn = spawnCall(repo, 'read_context', {
+    agent_type: 'reviewer',
+    agent_id: AGENT,
+    tool_input: { agent_type: 'explorer', task_name: 'read_context', message: OPAQUE },
+  });
+  assert.deepEqual(runHook(repo, reviewerSpawn), OK);
+  assert.deepEqual(runHook(repo, {
+    ...reviewerSpawn,
+    tool_name: 'spawn_agent',
+    tool_input: { ...reviewerSpawn.tool_input, agent_type: 'oracle' },
+  }), R('reviewer may start only explorer helpers'));
+
+  const deniedChildren = ['oracle', 'builder', 'builder-lite', 'builder-max', undefined, '', null, 42, false, ['explorer'], {}, ' ', 'Explorer'];
+  for (const callerType of ['architect', 'oracle', 'security-reviewer', 'reviewer', 'reviewer-supplemental']) {
+    assert.deepEqual(await direct(call(repo, callerType, 'Bash')), OK, `${callerType}, Bash`);
+    for (const toolName of ['collaborationspawn_agent', 'spawn_agent']) {
+      const request = { ...reviewerSpawn, tool_name: toolName, agent_type: callerType };
+      assert.deepEqual(await direct(request), OK, `${toolName}, ${callerType}, explorer`);
+      for (const childType of deniedChildren) {
+        const refused = { ...request, tool_input: { ...request.tool_input, agent_type: childType } };
+        assert.deepEqual(await direct(refused), R(`${callerType} may start only explorer helpers`),
+          `${toolName}, ${callerType}, ${JSON.stringify(childType)}`);
+      }
+    }
+  }
   assert.equal(existsSync(rec(top(repo))), false);
 });
 
@@ -442,4 +586,50 @@ test('a handoff folder linked out of the worktree is refused and nothing outside
   );
   assert.equal(readFileSync(join(root, 'outside', 'slice_one.md'), 'utf8'), HANDOFF);
   assert.equal(existsSync(join(root, 'outside', SESSION)), false);
+});
+
+test('1126 a Windows Codex question uses the canonical Coordinator launcher', {
+  skip: !existsSync(new URL('./coordinator.mjs', import.meta.url)) && 'the Herdr Coordinator module is absent',
+}, async () => {
+  const read = Reflect.get(adapters, 'readCodexQuestionIdentity');
+  assert.equal(typeof read, 'function', 'the installed adapter exposes readCodexQuestionIdentity');
+
+  const root = 'C:\\r';
+  const session = '78ff8bfc-d56c-474f-adde-3a58a0e67124';
+  const input = {
+    session_id: session, cwd: root, hook_event_name: 'PreToolUse', tool_name: 'request_user_input',
+    transcript_path: 'C:\\Users\\tester\\.codex\\sessions\\2026\\11\\27\\rollout-2026-11-27T21-01-00-78ff8bfc-d56c-474f-adde-3a58a0e67124.jsonl',
+    turn_id: '01a211f4-d483-796c-b11f-735e1f7f7bbf', tool_use_id: 'call-preview-question',
+    tool_input: { questions: [{ id: 'palette', header: 'Palette', question: 'Which palette?', options: [{ label: 'Blue', description: 'Cool colours' }] }] },
+  };
+  const launcher = 'C:\\r\\scripts\\coordinator.mjs';
+  const args = ['launch', '--runtime', 'codex', '--login', 'owner'];
+  const terminal = {
+    address: 't5', state: 'live', cwd: root, pid: 5180, created_ms: 1795726188608,
+    argv: ['powershell.exe', '-NoExit', '-Command', "& 'node' 'C:\\r\\scripts\\coordinator.mjs' 'launch' '--runtime' 'codex' '--login' 'owner'"],
+    foreground: { argv: ['C:\\Program Files\\nodejs\\node.exe', launcher, ...args], cwd: root, name: 'node.exe', pid: 6080 },
+    status: { app: 'codex', state: 'working' },
+  };
+  const listing = { spaces: [{ id: 'spproject1', name: 'r', folder: 'C:/r', machine: null,
+    tabs: [{ id: 'tbc', name: 'Coordinator', terminals: [{ terminal: 't5' }] }] }] };
+  const result = (value) => ({ code: 0, stdout: JSON.stringify(value), stderr: '' });
+  const observe = (raw = terminal, callback = input) => read({
+    input: callback, operatingRoot: root, platform: 'win32',
+    env: { HC_TERMINAL_ID: 't5', CODEX_THREAD_ID: session, FABRAIK_COORDINATED_COORDINATOR: '1' },
+    async hc(words) {
+      assert.deepEqual(words, ['get', 't5', '--json']);
+      return result(raw);
+    },
+    async herdrApp(words) {
+      assert.deepEqual(words, ['ls']);
+      return result(listing);
+    },
+  });
+  const identity = { role: 'coordinator', terminal: 't5', terminalPid: 6080, terminalCreatedMs: 1795726188608, repository: 'C:\\r' };
+  assert.deepEqual(await observe(), identity);
+  const other = 'C:\\elsewhere\\scripts\\coordinator.mjs';
+  assert.equal(await observe({ ...terminal, foreground: { ...terminal.foreground, argv: [terminal.foreground.argv[0], other, ...args] } }), undefined);
+  assert.equal(await observe({ ...terminal, status: { app: 'claude-code', state: 'working' } }), undefined);
+  assert.equal(await observe(terminal, { ...input, turn_id: '' }), undefined);
+  assert.deepEqual(await observe({ ...terminal, created_ms: 1795726188609 }), { ...identity, terminalCreatedMs: 1795726188609 });
 });

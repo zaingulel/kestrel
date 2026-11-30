@@ -146,57 +146,12 @@ test('live runtime seats pin read-only non-writers, writable builders, and Claud
   }
 });
 
-// The seat names are written out here from AGENTS.md, never imported, so a change to the module's lists cannot
-// move this expectation. The spellings are the ones the agent check has always had to refuse.
-// Mutation: match only the plain spelling, or skip the check for one runtime, and this goes red.
-test('ANTI-REGRESSION: the costliest model on a seat outside its named seats is reported in every spelling', () => {
-  for (const line of ['model:  fable', 'model: fable ', "model: 'fable'", 'model: "fable"', 'model: fable ', 'model: fable\f']) {
-    const problems = checkSeatPolicy('builder.md', `---\nname: builder\n${line}\n---\nBody.\n`);
-    assert.equal(problems.length, 1, line);
-    assert.match(problems[0], /^builder\.md: the costliest Claude model may sit only on the oracle seat; found /, line);
-  }
-  for (const line of ["model = 'gpt-6-astra'", 'model="gpt-6-astra"', 'model =  "gpt-6-astra" ', 'model\v="gpt-6-astra"', 'model = "gpt-6-astra"　']) {
-    const problems = checkSeatPolicy('builder.toml', `name = "builder"\n${line}\nsandbox_mode = "workspace-write"\n`);
-    assert.equal(problems.length, 1, line);
-    assert.match(problems[0], /^builder\.toml: the costliest Codex model may sit only on the architect, oracle and security-reviewer seats; found /, line);
-  }
-  assert.deepEqual(checkSeatPolicy('builder.md', '---\nname: builder\nmodel: fables\n---\n'), []);
-  assert.deepEqual(checkSeatPolicy('builder.toml', 'model = "gpt-6-astra-mini"\n'), []);
-});
-
-// The seat names are written out here from AGENTS.md, never imported, so a change to the module's lists cannot move it.
-// Mutation: match only gpt-6-astra and the builder cases pass unreported, so this goes red.
-test('ANTI-REGRESSION: every Astra version sits only on the architect, oracle and security-reviewer seats', () => {
-  for (const model of ['gpt-6.2-astra', 'gpt-7-astra']) {
-    const problems = checkSeatPolicy('builder.toml', `model = "${model}"\n`);
-    assert.equal(problems.length, 1, model);
-    assert.match(problems[0], /^builder\.toml: the costliest Codex model may sit only on the architect, oracle and security-reviewer seats; found /, model);
-  }
-  assert.deepEqual(checkSeatPolicy('oracle.toml', 'model = "gpt-6.2-astra"\n'), []);
-  assert.deepEqual(checkSeatPolicy('builder.toml', 'model = "gpt-6.2-astra-mini"\n'), []);
-});
-
-// The seat name is written out here from AGENTS.md, never imported, so a change to the module's list cannot move it.
-// Mutation: put security-reviewer back among the seats that may hold the costliest Claude model, and this goes red.
-test('ANTI-REGRESSION: the costliest Claude model is refused on the security-reviewer seat', () => {
-  assert.deepEqual(
-    checkSeatPolicy('security-reviewer.md', '---\nname: security-reviewer\nmodel: fable\nmaxTurns: 90\n---\nBody.\n'),
-    ['security-reviewer.md: the costliest Claude model may sit only on the oracle seat; found ["model: fable"]'],
-  );
-});
-
-// Mutation: require the costliest model on its named seats, and this goes red.
-test('a seat the costliest model may sit on may hold it or a cheaper known model', () => {
-  for (const seat of ['oracle']) {
-    for (const model of ['fable', 'opus', 'sonnet']) {
-      assert.deepEqual(checkSeatPolicy(`${seat}.md`, `---\nname: ${seat}\nmodel: ${model}\nmaxTurns: 90\n---\nBody.\n`), [], `${seat} ${model}`);
-    }
-  }
-  for (const seat of ['architect', 'oracle', 'security-reviewer']) {
-    for (const model of ['gpt-6-astra', 'gpt-6.1-sol']) {
-      assert.deepEqual(checkSeatPolicy(`${seat}.toml`, `name = "${seat}"\nmodel = "${model}"\n`), [], `${seat} ${model}`);
-    }
-  }
+// The models are written out here, never imported: each is the costliest its runtime's known-model list holds, on a
+// seat the seat policy once refused it on.
+// Mutation: refuse the costliest model outside the oracle seat, or Astra outside its old seats, and this goes red.
+test('ANTI-REGRESSION: 1157 a costliest model on another seat passes the seat policy', () => {
+  assert.deepEqual(checkSeatPolicy('builder.md', '---\nname: builder\nmodel: fable\n---\nBody.\n'), []);
+  assert.deepEqual(checkSeatPolicy('builder.toml', 'name = "builder"\nmodel = "gpt-6-astra"\n'), []);
 });
 
 // The seats and their caps are written out here from AGENTS.md and the owner's decision, never imported, so a change
@@ -225,7 +180,7 @@ test('ANTI-REGRESSION: the oracle is refused a turn limit above 90, the security
 });
 
 // Holds a repository's own seat files to the bound whatever they were overridden to.
-// Mutation: put `model: fable` in the live builder.md and this goes red.
+// Mutation: raise `maxTurns` in the live oracle.md above 90 and this goes red.
 test('ANTI-REGRESSION: no seat in this repository breaks the seat policy', () => {
   const read = [];
   const problems = [];

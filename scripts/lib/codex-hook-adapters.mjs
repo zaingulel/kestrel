@@ -1,10 +1,10 @@
-// Codex hook adapters: provider payload shapes and Herdr job binding for the unsafe-git guard, and builder handoff records.
+// Codex hook adapters: provider payload shapes, Herdr bindings and question identity, and builder handoff records.
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, sep, win32 } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { ContainedReadError, containedEntry, readAppRunConnection, readContainedEntry } from './checkout-context.mjs';
@@ -21,14 +21,15 @@ export const CODEX_HERDR_BIND = 'node scripts/coordinator.mjs bind-job';
 const ROOT_THREAD = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const UTC_SECOND = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/;
 
-function hostRead(command, args, cwd, env, timeout = 5000) {
+/** @param {NodeJS.Signals} [killSignal] */
+function hostRead(command, args, cwd, env, timeout = 5000, killSignal = 'SIGTERM') {
   return spawnSync(command, args, {
-    cwd, env, encoding: 'utf8', timeout, maxBuffer: 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
+    cwd, env, encoding: 'utf8', timeout, killSignal, maxBuffer: 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
   });
 }
 
-function nativeTerminal(address, root, env) {
-  const reply = hostRead('hc', ['get', address, '--json'], root, env);
+function nativeTerminal(address, root, env, killSignal) {
+  const reply = hostRead('hc', ['get', address, '--json'], root, env, 5000, killSignal);
   if (reply.error || reply.status !== 0) throw new Error('hc get failed');
   const terminal = JSON.parse(reply.stdout);
   if (terminal?.address !== address || terminal.state !== 'live') throw new Error('unverified terminal');
@@ -151,14 +152,20 @@ function nativeBindRollout(payload, root, sessionCwd, env) {
   return nativeRollout(payload, env);
 }
 
-function nativeRollout(payload, env) {
+function nativeRootThread(payload) {
   const thread = payload?.session_id;
-  const rollout = payload?.transcript_path;
   if (typeof payload?.tool_use_id !== 'string' || !payload.tool_use_id.trim() ||
       Object.hasOwn(payload, 'agent_id') || Object.hasOwn(payload, 'agent_type') ||
-      typeof thread !== 'string' || !ROOT_THREAD.test(thread) || typeof rollout !== 'string' || !isAbsolute(rollout)) {
+      typeof thread !== 'string' || !ROOT_THREAD.test(thread)) {
     throw new Error('unverified native root callback');
   }
+  return thread;
+}
+
+function nativeRollout(payload, env) {
+  const thread = nativeRootThread(payload);
+  const rollout = payload.transcript_path;
+  if (typeof rollout !== 'string' || !isAbsolute(rollout)) throw new Error('unverified native root callback');
   const home = env.CODEX_HOME ?? join(homedir(), '.codex');
   const sessions = join(home, 'sessions');
   const path = new RegExp(`^([0-9]{4})/([0-9]{2})/([0-9]{2})/rollout-\\1-\\2-\\3T[0-9]{2}-[0-9]{2}-[0-9]{2}-${thread}\\.jsonl$`);
@@ -217,10 +224,10 @@ function proveCodexForeground(terminal, pid, root, rollout, launchProgram = 'cod
   };
 }
 
-function hostRepositoryReads(root, env) {
+function hostRepositoryReads(root, env, killSignal) {
   const read = (executable, args, readEnv, timeout) => {
     if (!executable) throw new Error('host executable unavailable');
-    const reply = hostRead(executable, args, root, readEnv, timeout);
+    const reply = hostRead(executable, args, root, readEnv, timeout, killSignal);
     if (reply.error || reply.status !== 0) throw new Error('host read failed');
     return reply.stdout;
   };
@@ -231,6 +238,8 @@ function hostRepositoryReads(root, env) {
   for (const name of git(['rev-parse', '--local-env-vars']).trim().split('\n')) delete gitEnv[name];
   return { git, exec: (args) => read(ghExecutable({ env }), args, env, 10_000) };
 }
+
+export const codexQuestionGit = (cwd, env) => hostRepositoryReads(cwd, env, 'SIGKILL').git;
 
 const gitPaths = ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-dir', '--git-common-dir'];
 
@@ -268,16 +277,25 @@ export function checkedDeliveryCwd(payload, { root, worktree }) {
 // Publication reads the checked acknowledgment. Its original parent remains the child's parent
 // after the Coordinator exits, so the reader looks up no new Coordinator.
 export async function readCodexHerdrDeliveryBinding({ herdr, payload, operatingRoot: root, env = process.env }) {
-  let check = 'the live Codex Herdr job identity or binding is missing';
   try {
     const terminal = herdr?.terminal;
-    if (process.platform !== 'linux' || !terminal) throw new Error(check);
+    if (process.platform !== 'linux' || !terminal) throw new Error('the live Codex Herdr job identity or binding is missing');
+    return await checkedNativeJob(terminal, payload, root, env, (worktree) => checkedDeliveryCwd(payload, { root, worktree }),
+      'the Bash working directory could not be verified', { eventAllowed: nativeDeliveryEvent(payload) });
+  } catch (error) {
+    throw new Error(`${CODEX_HERDR_UNAVAILABLE}: ${/** @type {Error} */ (error).message}`);
+  }
+}
+
+async function checkedNativeJob(terminal, payload, root, env, validCwd, cwdProblem, { eventAllowed = true, killSignal = 'SIGTERM' } = {}) {
+  let check = 'the live Codex Herdr job identity or binding is missing';
+  try {
     const job = nativeBindIdentity(terminal, root);
     const launch = nativeCodexLaunch(terminal.argv);
     if (launch?.card !== job.card || launch.runStart !== job.runStart) throw new Error('unverified native launch');
 
     check = 'the native root callback or its open provider rollout could not be verified';
-    if (!nativeDeliveryEvent(payload)) throw new Error('unexpected native event');
+    if (!eventAllowed) throw new Error('unexpected native event');
     const { thread, rollout } = nativeRollout(payload, env);
     const verifyForeground = proveCodexForeground(terminal, job.pid, root, rollout, launch.program);
     verifyForeground();
@@ -291,7 +309,7 @@ export async function readCodexHerdrDeliveryBinding({ herdr, payload, operatingR
 
     check = 'the canonical Git integration root or registered job worktree could not be verified';
     const { managedPath, readWorktreeInventory } = await import('./pre-approved-run.mjs');
-    const { git } = hostRepositoryReads(root, env);
+    const { git } = hostRepositoryReads(root, env, killSignal);
     const gitDir = integrationGitDir(root, git);
     const matches = readWorktreeInventory(git).filter(({ branch }) => branch === `job/${job.card}`);
     if (matches.length !== 1) throw new Error('job worktree inventory is ambiguous');
@@ -301,8 +319,8 @@ export async function readCodexHerdrDeliveryBinding({ herdr, payload, operatingR
     if (extra.length || top !== worktree || common !== gitDir || admin === common || !isAbsolute(admin)
         || realpathSync.native(admin) !== admin) throw new Error('unverified linked worktree');
 
-    check = 'the Bash working directory could not be verified';
-    if (!checkedDeliveryCwd(payload, { root, worktree })) throw new Error('unverified Bash working directory');
+    check = cwdProblem;
+    if (!validCwd(worktree)) throw new Error(check);
 
     check = 'the native foreground, rollout or checked binding changed during verification';
     verifyForeground();
@@ -310,8 +328,69 @@ export async function readCodexHerdrDeliveryBinding({ herdr, payload, operatingR
     // The shared publication check compares the bound origin ID against the worktree's live origin.
     return { ...binding, worktree };
   } catch {
-    throw new Error(`${CODEX_HERDR_UNAVAILABLE}: ${check}`);
+    throw new Error(check);
   }
+}
+
+/** @typedef {import('./board-claim.mjs').HerdrCommand} HerdrCommand */
+/**
+ * @param {{ input: any, env: NodeJS.ProcessEnv, operatingRoot: string, hc: HerdrCommand, herdrApp: HerdrCommand, platform?: string }} options
+ * @returns {Promise<import('./owner-menu.mjs').CodexQuestionIdentity | undefined>}
+ */
+export async function readCodexQuestionIdentity({ input, env, operatingRoot: root, hc, herdrApp, platform = process.platform }) {
+  const address = env.HC_TERMINAL_ID;
+  if (!address || !LOCAL_HERDR_TERMINAL.test(address) || input?.hook_event_name !== 'PreToolUse' || input.tool_name !== 'request_user_input'
+      || typeof input.turn_id !== 'string' || !input.turn_id.trim()) return undefined;
+  try {
+    const thread = nativeRootThread(input);
+    if (env.CODEX_THREAD_ID !== undefined && env.CODEX_THREAD_ID !== thread) return undefined;
+    if (env.FABRAIK_COORDINATED_JOB === '1') {
+      if (platform !== 'linux') return undefined;
+      const terminal = nativeTerminal(address, root, env, 'SIGKILL');
+      const binding = await checkedNativeJob(terminal, input, root, env,
+        (worktree) => input.cwd === root || input.cwd === worktree, 'the native question is outside its registered checkout', { killSignal: 'SIGKILL' });
+      const card = String(binding.card);
+      if (env.PRE_APPROVED_RUN_CARD !== card || env.PRE_APPROVED_RUN_SESSION !== binding.runStart) return undefined;
+      return { role: 'job', terminal: address, terminalPid: terminal.pid, terminalCreatedMs: binding.terminalCreatedMs,
+        repository: root, card, worktree: binding.worktree };
+    }
+    if (env.FABRAIK_COORDINATED_COORDINATOR !== '1') return undefined;
+    return await codexCoordinatorQuestion({ root, cwd: input.cwd, address, hc, herdrApp, platform });
+  } catch {
+    return undefined;
+  }
+}
+
+/** @returns {Promise<import('./owner-menu.mjs').CodexQuestionIdentity | undefined>} */
+async function codexCoordinatorQuestion({ root, cwd, address, hc, herdrApp, platform }) {
+  const windows = platform === 'win32';
+  const sameRoot = (path) => (windows ? typeof path === 'string' && win32.isAbsolute(path)
+    && win32.normalize(path).toLowerCase() === root.toLowerCase() : path === root);
+  if (!sameRoot(cwd) || (!windows && realpathSync.native(root) !== root)) return undefined;
+  const { coordinatorTerminals } = await import('./coordinator.mjs');
+  let record;
+  const readRosterTerminal = async (args) => {
+    const result = await hc(args);
+    if (args[1] === address && result.code === 0) record = JSON.parse(result.stdout);
+    return result;
+  };
+  const { terminals } = await coordinatorTerminals({ root, herdrApp, hc: readRosterTerminal, platform });
+  const running = terminals.filter((entry) => entry.running);
+  const [coordinator] = running;
+  if (running.length !== 1 || coordinator.address !== address || (coordinator.runtime ?? coordinator.foregroundName) !== 'codex'
+      || record?.address !== address || record.state !== 'live' || !sameRoot(record.cwd) || record.status?.app !== 'codex') return undefined;
+  // Herdr can keep the interactive shell as the terminal process on POSIX too.
+  const { pid: terminalPid, cwd: foregroundCwd, argv } = record.foreground;
+  const { createdMs: terminalCreatedMs } = coordinator;
+  if (!Number.isSafeInteger(terminalPid) || terminalPid < 1 || !Number.isSafeInteger(terminalCreatedMs) || terminalCreatedMs < 1) return undefined;
+  if (windows) {
+    const [node, launcher, command, runtimeFlag, runtime, loginFlag, login, ...extra] = argv;
+    if (typeof node !== 'string' || win32.basename(node).toLowerCase() !== 'node.exe' || typeof launcher !== 'string'
+        || win32.normalize(launcher).toLowerCase() !== win32.join(root, 'scripts', 'coordinator.mjs').toLowerCase()
+        || command !== 'launch' || runtimeFlag !== '--runtime' || runtime !== 'codex' || loginFlag !== '--login'
+        || typeof login !== 'string' || !login || extra.length || !sameRoot(foregroundCwd)) return undefined;
+  } else if (foregroundCwd !== undefined && !sameRoot(foregroundCwd)) return undefined;
+  return { role: 'coordinator', terminal: address, terminalPid, terminalCreatedMs, repository: root };
 }
 
 function createBindingFolder(folder, isCanonicalLeadFolder) {
@@ -409,9 +488,11 @@ export async function bindCodexHerdrJob({ herdr, payload, operatingRoot: root, s
     const { readCoordinator } = await import('./merge-evidence.mjs');
     const { git, exec } = hostRepositoryReads(root, env);
     integrationGitDir(root, git);
-    if (!readCoordinator({ git, herdr: true, includeInstalled: true }).installed.includes(runtime)) {
+    const { installed } = readCoordinator({ git, herdr: true, includeInstalled: true });
+    if (!installed.includes(runtime)) {
       throw new Error('unverified integration root or Coordinator runtime');
     }
+    if (!installed.includes('codex')) return `${CODEX_HERDR_UNAVAILABLE}: Codex is not installed on fetched main`;
 
     check = 'the canonical origin repository could not be verified';
     const { checkedOriginRepository, isCanonicalLeadFolder } = await import('./pre-approved-run.mjs');
@@ -484,11 +565,11 @@ function parsePayload(raw) {
   }
 }
 
-// The Codex builder handoff guard, run for every PreToolUse and SubagentStart: what the hook prints and its status.
+// The Codex delegation and builder handoff guard: what PreToolUse and SubagentStart print and their status.
 // The worktree listing runs with `env` and the `git` executable, both injectable so tests can double them.
 export async function codexHandoffHook(raw, { env = process.env, git = gitExecutable({ env }) } = {}) {
   // Loaded here, not at the top, so the unsafe-git guard that imports this module never loads the handoff checker.
-  const { BUILDER_SEATS, callerIdentityProblem, checkHandoff, recordedRedProblem } = await import('./handoff-check.mjs');
+  const { BUILDER_SEATS, callerIdentityProblem, checkHandoff, helperSeatProblem, recordedRedProblem } = await import('./handoff-check.mjs');
   const p = parsePayload(raw);
   const readable = p !== null && typeof p === 'object' && !Array.isArray(p);
   // An unreadable payload cannot name its caller, so it is refused as an unreadable identity.
@@ -499,8 +580,14 @@ export async function codexHandoffHook(raw, { env = process.env, git = gitExecut
   const builderThread = BUILDER_SEATS.includes(p.agent_type);
   const listing = { env, git };
   if (p.hook_event_name === 'SubagentStart') return builderThread ? bindBuilderThread(p, listing) : ALLOW;
+  const spawnTool = SPAWN_TOOLS.has(p.tool_name);
+  const childType = p.tool_input?.agent_type;
+  if (spawnTool) {
+    const helperProblem = helperSeatProblem(p.agent_type, childType);
+    if (helperProblem) return refusal(helperProblem);
+  }
   if (builderThread) return enforceBuilderThread(p, listing, checkHandoff);
-  if (SPAWN_TOOLS.has(p.tool_name) && BUILDER_SEATS.includes(p.tool_input?.agent_type)) return gateBuilderDispatch(p, listing, checkHandoff, recordedRedProblem);
+  if (spawnTool && BUILDER_SEATS.includes(childType)) return gateBuilderDispatch(p, listing, checkHandoff, recordedRedProblem);
   return ALLOW;
 }
 

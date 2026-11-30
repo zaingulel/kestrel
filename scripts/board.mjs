@@ -40,10 +40,9 @@
 // were not fully read, or a card's text could not be written. 5: both 3 and 4. A card whose
 // details were not read is marked UNAVAILABLE in the summary, never shown empty.
 //
-// --waits takes a card number or identifier, reads fetched main's waitForOwner level and the card's saved write-up at
-// HEAD with readWaitLevel and heldReasons (scripts/lib/merge-evidence.mjs), then reads the board for whether the card
-// carries the show-me-first marker (markerOf): the judgement the guard makes at a ready or merge, though it does not
-// look at the pull request's attached screenshots. Stdout is `merges <card>` where nothing holds, else `waits <card>: `
+// --waits takes a card number or identifier, reads fetched main's waitForOwner and Greptile settings and the card's
+// saved write-up at HEAD, then reads the board for the show-me-first marker (markerOf). Stdout is
+// `merges <card>` where the saved evidence and marker leave no hold, else `waits <card>: `
 // and the held reasons in WAIT_REASONS order, then at the level always the line EVERY_CARD_WAITS, joined by `; `.
 // With --herdr it judges in withHolds' Herdr mode, as the guard does for a Herdr job: only check, screenshot and the
 // marker hold, and the level adds nothing.
@@ -66,7 +65,7 @@ import { lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from '
 import { hostname } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { join, resolve } from 'node:path';
-import { defaultRunner, heldReasons, readWaitLevel } from './lib/merge-evidence.mjs';
+import { defaultRunner, heldReasons, readFetchedSettings } from './lib/merge-evidence.mjs';
 import { gitExecutable } from './lib/posix-shell.mjs';
 import { failureReport, ghExec, ghStart, retryBudget, settledRead } from './lib/gh-exec.mjs';
 import { linearExec } from './lib/linear-api.mjs';
@@ -149,8 +148,8 @@ async function readItems(tracker, { executor, linear, jira, azure, start, onOmis
 // never a clear answer. The write-up and the setting are read first, so a card with none reads no board.
 async function waitsLine(card, herdr, tracker, boardReads) {
   const git = defaultRunner(gitExecutable(), 'git.exe', {});
-  const level = readWaitLevel({ git });
-  const judge = (marked) => heldReasons(card, process.cwd(), { git }, undefined, { level, marked, herdr });
+  const { waitForOwner: level, greptile } = readFetchedSettings({ git });
+  const judge = (marked) => heldReasons(card, process.cwd(), { git }, undefined, { level, marked, herdr, greptile });
   const unmarked = judge(false);
   const { items } = await readItems(tracker, boardReads);
   const reasons = markerOf(card, items.map(normalizeItem)) ? judge(true) : unmarked;

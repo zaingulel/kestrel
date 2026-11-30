@@ -189,7 +189,7 @@ export function main(args = process.argv.slice(2), output = console, relay = und
       jira: jiraExec,
       azure: azureExec,
       run,
-      readFile: (path) => readFileSync(path, 'utf8'),
+      readFile: (path) => readFileSync(path),
       listFolder: readdirSync,
       fileTime: (path) => statSync(path).mtime.toISOString(),
       hostname: hostname(),

@@ -1,7 +1,7 @@
 # Herdr stopped job
 
 The [Herdr coordinator](herdr-lead.md#coordinator) reads this file whole at its
-start and at every wake, and its two items belong to the "Coordinator" section's list.
+start and at every wake. Follow **Moments to read the board** there for when to inspect and when to continue a job.
 
 - **Unfinished jobs.** `node scripts/coordinator.mjs unfinished --login <login>` prints one `#<N> <verdict>: <detail>`
   line per job the project left unfinished, the verdict being the first that holds: `running` (a live terminal running a
@@ -9,7 +9,7 @@ start and at every wake, and its two items belong to the "Coordinator" section's
   column other than In progress, In review or Ready), `stopped` (a live terminal labelled `fabraik.stopped=<kind>` whose
   card is not held), `elsewhere` (a draft only, claimed elsewhere or unclaimed), else `continue`. It exits 1 with
   `Unfinished jobs unknown: <cause>` when any read fails, and the coordinator treats that as unknown, never as no
-  jobs. It runs `unfinished` at its start and at every wake, before the start round from `cards`.
+  jobs.
 - **A stopped job.** A `continue` or `stopped` verdict, or a `running` one whose `hc get` status is `error` or `done`
   (Herdr also wakes the coordinator on `error`), is eligibility for inspection, never a start; a `running` job whose
   status is `working` or `blocked` is left alone. Before any send or start, read `hc get <address> --json` for

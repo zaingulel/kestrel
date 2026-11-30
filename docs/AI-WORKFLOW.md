@@ -108,9 +108,9 @@ workflow adoption".
 
 ## Where to read what
 
-Each row names a question and the one page that answers it. Every topic page has the same sections, which
-[`AGENTS.md`](../AGENTS.md#sources-of-truth) lists under "Sources of truth". So a topic's rules, failure modes and key
-files are always in the same place.
+Each row names a question and the one page that answers it. Every topic page has the same sections: a summary, a mental
+model, how it works, where the rules live, failure modes and key files. So a topic's rules, failure modes and key files
+are always in the same place.
 
 | If you want to know | Read |
 |---|---|
@@ -147,7 +147,8 @@ verified. The workflow answers that failure in three ways.
   how much is unknown. They also weigh how bad a plausible defect would be, and how well tests can catch a weak build. A
   bounded builder takes work with no judgment left. The agents settle remaining judgment in the plan or split the
   slice, and the session never absorbs it by editing directly. Cost breaks ties only between equally reliable routes.
-  Only the few seats [`AGENTS.md`](../AGENTS.md#runtime-notes) names under "Runtime notes" reach the costliest models.
+  By default only the few seats [`AGENTS.md`](../AGENTS.md#runtime-notes) names under "Runtime notes" reach the
+  costliest models. The owner's instruction or seat settings file can put one on any seat.
   Seats that locate code or make mechanical edits run on cheaper models, as [The seats](AI-WORKFLOW-seats.md) shows.
   The workflow intends that saving but does not measure it: no workflow document records the cost it saves, or equal
   quality at lower cost.

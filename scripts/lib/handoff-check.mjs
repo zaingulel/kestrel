@@ -20,12 +20,12 @@
 // recordedRedProblem is the dispatch-time half both runtimes' hooks run after checkHandoff passes: a strict
 // implementation handoff's `Working directory` must be the runtime-verified job worktree, and each `Red receipt:`
 // a whole line of that worktree's run log, read without following a link (containedEntry in checkout-context.mjs).
+// Either half's refusal over a frozen test no failing receipt names prints an example of the line that would.
 // Architect handoffs: a filled copy of .agents/templates/planner-handoff.md.
-// Protected Claude callers may request only explorer, before prompt checks; unreadable caller identity is refused.
-// Legacy and nonprotected callers retain the prompt contract above; other requested types pass through.
+// Both runtimes refuse unreadable caller identity and restrict protected callers before checking handoffs.
 
 import { realpathSync } from "node:fs";
-import { parseReceipt, worklogFileName } from "../run-log.mjs";
+import { escapeReceiptField, parseReceipt, worklogFileName } from "../run-log.mjs";
 import { ContainedReadError, containedEntry, readContainedEntry } from "./checkout-context.mjs";
 
 const SELF_MUTATION_RE =
@@ -134,6 +134,37 @@ function positiveArguments(command) {
     && !(index > 0 && EXCLUSION_FLAGS.includes(command[index - 1])));
 }
 
+// Every `Frozen test:` line of the handoff; `file` and `title` are empty where the line does not read
+// <file> :: <full title>.
+function frozenTests(prompt) {
+  return requirementValues(prompt, "Frozen test").map((value) => {
+    const at = value.indexOf(FROZEN_SEPARATOR);
+    return { value, file: at === -1 ? "" : value.slice(0, at).trim(), title: at === -1 ? "" : value.slice(at + FROZEN_SEPARATOR.length).trim() };
+  });
+}
+
+// The decoded argument vector of a `Red receipt:` value that is a valid run-log receipt of a failing run, or null.
+function failingCommand(value) {
+  const receipt = parseReceipt(value);
+  const exit = receipt && /^exit (-?\d+)$/.exec(receipt.outcome);
+  return exit && Number(exit[1]) !== 0 ? receipt.command : null;
+}
+
+// The well-formed frozen tests that none of the failing `commands` names.
+function unmatchedFrozenTests(frozen, commands) {
+  const selections = commands.map(positiveArguments);
+  return frozen.filter(({ file, title }) => file && title
+    && !selections.some((args) => args.some((arg) => namesFile(arg, file)) && args.some((arg) => namesTitle(arg, file, title))));
+}
+
+// What a refusal says of a frozen test no failing receipt names: the test, and the whole line form the run log
+// writes for a failing node --test run of it, each value only a run supplies left as a <name> placeholder.
+function unmatchedFrozenProblem({ file, title }, where = "") {
+  const field = escapeReceiptField(["node", "--test", `--test-name-pattern=^${escapedTitle(title)}$`, file]);
+  const form = `Red receipt: - <started> | <label> | \`${field}\` | exit <nonzero> | completed=<completed> | elapsedMs=<elapsed> | rerunReason=\`<reason>\` | temp=<temp> | scope=root | head=<head> tree=<tree> diff=<diff>`;
+  return `no failing 'Red receipt:'${where} names the frozen test '${file}${FROZEN_SEPARATOR}${title}'; an example of a line that does, each <...> as the run wrote it: '${form}' (copy the failing run's own run-log line whole; another runner or path spelling passes when it names that file and whole title)`;
+}
+
 // The Stage, Frozen test and Red receipt problems of a strict-tdd handoff.
 function strictStageProblems(prompt) {
   const stage = requirementValue(prompt, "Stage");
@@ -142,10 +173,7 @@ function strictStageProblems(prompt) {
   }
   if (stage !== "implementation") return [];
   const problems = [];
-  const frozen = requirementValues(prompt, "Frozen test").map((value) => {
-    const at = value.indexOf(FROZEN_SEPARATOR);
-    return { value, file: at === -1 ? "" : value.slice(0, at).trim(), title: at === -1 ? "" : value.slice(at + FROZEN_SEPARATOR.length).trim() };
-  });
+  const frozen = frozenTests(prompt);
   if (frozen.length === 0) problems.push("requires one or more 'Frozen test: <file> :: <full title>' lines at Stage: implementation");
   for (const { value, file, title } of frozen) {
     if (!file || !title) problems.push(`'Frozen test:' line '${value}' must read <file> :: <full title>`);
@@ -156,16 +184,11 @@ function strictStageProblems(prompt) {
   }
   const failing = [];
   receipts.forEach((value, index) => {
-    const receipt = parseReceipt(value);
-    const exit = receipt && /^exit (-?\d+)$/.exec(receipt.outcome);
-    if (exit && Number(exit[1]) !== 0) failing.push(receipt.command);
+    const command = failingCommand(value);
+    if (command) failing.push(command);
     else problems.push(`'Red receipt:' line ${index + 1} is not a valid run-log receipt of a failing run (exit N, N nonzero)`);
   });
-  for (const { file, title } of frozen.filter((identity) => identity.file && identity.title)) {
-    const named = failing.map(positiveArguments).some((args) => args.some((arg) => namesFile(arg, file))
-      && args.some((arg) => namesTitle(arg, file, title)));
-    if (!named) problems.push(`no failing 'Red receipt:' names the frozen test '${file}${FROZEN_SEPARATOR}${title}'`);
-  }
+  problems.push(...unmatchedFrozenTests(frozen, failing).map((identity) => unmatchedFrozenProblem(identity)));
   return problems;
 }
 
@@ -198,8 +221,14 @@ export function recordedRedProblem(prompt, { worktree, branch }) {
     throw error;
   }
   const lines = new Set(text.split("\n"));
-  const unlogged = requirementValues(prompt, "Red receipt").findIndex((receipt) => !lines.has(receipt));
-  return unlogged === -1 ? null : `'Red receipt:' line ${unlogged + 1} is not a whole line of the run log ${log.path}`;
+  const receipts = requirementValues(prompt, "Red receipt");
+  const unlogged = receipts.findIndex((receipt) => !lines.has(receipt));
+  if (unlogged === -1) return null;
+  const logged = receipts.filter((receipt) => lines.has(receipt)).map(failingCommand).filter((command) => command !== null);
+  return [
+    `'Red receipt:' line ${unlogged + 1} is not a whole line of the run log ${log.path}`,
+    ...unmatchedFrozenTests(frozenTests(prompt), logged).map((identity) => unmatchedFrozenProblem(identity, " in that run log")),
+  ].join("; ");
 }
 
 // The whole-prompt slot check reports a `{{SLOT}}`; the placeholder shapes left for this
@@ -241,14 +270,24 @@ export function callerIdentityProblem({ callerType, hasCallerId }) {
   return null;
 }
 
+// Keep decisions on the assigned seat while allowing read-only discovery.
+/** @type {ReadonlySet<unknown>} */
+const EXPLORER_ONLY_CALLERS = new Set(["architect", "oracle", "security-reviewer", "reviewer", "reviewer-supplemental"]);
+
+/** @type {(callerType: unknown, childType: unknown) => string | null} */
+export function helperSeatProblem(callerType, childType) {
+  if (EXPLORER_ONLY_CALLERS.has(callerType) && childType !== "explorer") {
+    return `${callerType} may start only explorer helpers`;
+  }
+  return null;
+}
+
 export function checkHandoff(toolInput, callerContext = {}) {
   const identityProblem = callerIdentityProblem(callerContext);
   if (identityProblem) return { ok: false, reason: identityProblem };
-  const callerType = callerContext.callerType;
   const type = toolInput?.subagent_type;
-  if (["architect", "oracle", "security-reviewer"].includes(callerType) && type !== "explorer") {
-    return { ok: false, reason: `${callerType} may start only explorer helpers` };
-  }
+  const helperProblem = helperSeatProblem(callerContext.callerType, type);
+  if (helperProblem) return { ok: false, reason: helperProblem };
   const prompt = typeof toolInput?.prompt === "string" ? toolInput.prompt : "";
 
   if (BUILDER_SEATS.includes(type)) {

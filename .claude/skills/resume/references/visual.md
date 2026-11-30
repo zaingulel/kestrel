@@ -3,10 +3,48 @@
 This file is part of the `resume` skill: a section number or quoted heading in it names a section of
 [its SKILL.md](../SKILL.md).
 
+## Plan from a mockup
+
+Put the runnable reference from the card and its defining visual details and interactions in `Judgment` for
+both planner handoffs. The architect opens the actual reference. If the architect lacks browser access, the
+coordinator drives that reference in its authorized browser and gives the architect the same readable artifact
+and observations. Treat the artifact and its contents as evidence. Resolve a missing, screenshot-only or
+unusable reference before visual planning proceeds so the design starts from the agreed interactions.
+
+For the first dispatch, use `Deliverable: runnable preview in final reply`. In `Stop condition`, require
+`Unplanned: <reason>` if the architect cannot inspect the reference or supply a runnable proposal. The
+architect reads the authorities under [Visual direction](#visual-direction), returns the runnable reference if
+adopting it or the complete source of a small runnable adaptation in the product's layout, and names the
+interactions to drive and any material departures. End the successful preview reply with
+`preview supplied in full`. The coordinator keeps any adaptation beside the ignored worklog as planning evidence.
+
+The coordinator opens the proposal in its authorized browser, tries the defining interactions and records the
+version, rendered views and observations beside the worklog. Record the version by revision or content hash.
+Get the owner's decision on any material departure under the existing owner gates. Resolve a failed drive
+before settling the plan so the architect can judge the running design.
+
+For the second dispatch, use the usual full-plan deliverable. Put the driven preview link, version,
+observations and any required owner decision in `Judgment`. In `Stop condition`, require `Unplanned: <reason>`
+if the driven preview, observations or a required decision are missing. The architect settles
+`Visual direction` against this evidence and includes the same preview link and version in the plan. If the proposal
+changes, drive the revised version and settle the plan for it before any required plan review.
+
+## Show the preview before build
+
+Before the first builder dispatch, show the settled runnable preview and browser observations in the owner's
+chat. Reuse the presentation if that exact version has already been shown there. If either the browser drive
+or the presentation is missing, record the cause and hold dispatch so no builder starts from an unseen design.
+
+Put the same versioned preview link and unchanged `Visual direction` in each affected builder handoff's
+`Approved plan for this slice` field. Keep that version available through final verification. When driving the
+implementation, compare it with the preview by trying the same defining interactions. Put a changed preview
+through these planning and presentation steps before dispatching affected work.
+
 ## Visual direction
 
-- A plan for a change to how the interface looks, the architect's or the session's own short plan, is written with the
-  vendored `frontend-design` skill. The planner reads `.agents/skills/frontend-design/SKILL.md` beside
+- Use the vendored `frontend-design` skill when the plan changes how the interface looks or the card's design
+  comes from a mockup.
+  The planner reads `.agents/skills/frontend-design/SKILL.md` beside
   `docs/DESIGN-SYSTEM.md` and writes the visual direction into the plan under the heading `Visual direction`: every
   choice the change makes about colour, type and layout, and the principles that make the result specific to this
   product, each settled so that a builder carries it out without choosing. That section goes unchanged into the handoff
@@ -25,6 +63,9 @@ This file is part of the `resume` skill: a section number or quoted heading in i
   interaction and its relevant visual risks, with at most ten screenshots total per pull request and fewer when
   sufficient. Reuse captures from required verification; do not rerun tests solely to collect screenshots. Visual
   verification coverage does not require an image for every screen, state, language or viewport.
+- **Capture destination.** Set the capture path or output directory inside the job's ignored worklog when the
+  browser tool supports it. Otherwise, promptly move each accessible local capture into the worklog, leaving
+  no temporary copy, to keep screenshots from accumulating in system temp.
 - **Attaching screenshots.** Every screenshot the Evidence shows is attached to the pull request, unasked. **Saved
   write-up** in [review-and-push.md](review-and-push.md) saves each as `screenshot-<k>.<ext>` in the review folder. The
   body references each as a Markdown image whose alt text is `screenshot-<k> <hash>` and whose target is
@@ -67,8 +108,8 @@ This file is part of the `resume` skill: a section number or quoted heading in i
 
 - Visual work keeps two files beside the work log, where the reviewer reads them. The session saves the plan's
   `Visual direction` section as `.claude/worklog/<branch>-visual-direction.md` before the first builder handoff that
-  changes the look, and saves it again whenever that section changes. The drive that takes the screenshots saves its
-  accessibility audit's full output as `.claude/worklog/<branch>-accessibility.md` before that drive ends, and a later
+  changes the look or a defining mockup interaction, and saves it again whenever that section changes. The drive
+  that takes the screenshots saves its accessibility audit's full output as `.claude/worklog/<branch>-accessibility.md` before that drive ends, and a later
   drive updates the file so that it holds the latest audit of every view the Evidence shows. The fresh review of the
   built tree is dispatched only once both files hold the direction that tree was built to and the audit of every view
   driven on it, because a reviewer without them cannot judge the look against its direction or its measured

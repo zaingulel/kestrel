@@ -13,13 +13,80 @@ This file is part of the `resume` skill: a section number or quoted heading in i
 
 ## 4. Plan
 
-On Codex, the coordinating session runs `explorer` first when discovery exceeds a couple of files; for a
-couple of files it supplies its own completed findings.
+Use this route to dispatch `architect`, `oracle` or `security-reviewer` on Codex. Supply scope, a completed
+map or bounded lookup, the role's deliverable and an authoritative frozen card and comments snapshot. An
+authorized coordinator outside the read-only boundary captures the snapshot once using the [tracker rules for
+frozen reviews](../../cross-review/SKILL.md#freeze-the-inputs). Give the specialist the
+snapshot in place of live tracker reads. For an owner-requested opinion asked outside a card, the question stands
+in place of the snapshot.
 
-Codex keeps completed-findings dispatch through the
-coordinating session.
+Dispatch the installed named seat directly only when the parent's effective permissions are verified read-only,
+the matching active hooks are trusted, the current depth has verified native capacity for the named seat and its
+Explorer, and both the frozen snapshot and an authorized writer outside the read-only boundary are available.
+Otherwise use the [named read-only seat launcher](#named-read-only-seat-launcher) from the authorized outer
+coordinator with those inputs. If that coordinator cannot supply the snapshot or receive the result, report the
+unavailable route and defer dispatch.
 
-On Codex, the security reviewer returns the bounded request to the coordinating session for completed findings before redispatch.
+Omit OUTPUT FILE for the specialist and its `explorer` on either route. For an architect's plan, use
+`Deliverable: full plan in final reply`. For an architect's preview, use the deliverable in
+[mockup planning](visual.md#plan-from-a-mockup). Give the named launcher the requested mode's reply content and
+finish line from that contract. The specialist verifies its Explorer's privately returned cited map before judging.
+Use the same fresh-context requirements on the direct route. Verify the requested role, the model and effort the
+[launcher rule](#named-read-only-seat-launcher) gives the child, terminal completion and exact final message before
+accepting a deliverable or an unplanned return. The authorized
+writer saves verified previews beside the worklog and complete plans and other results at their usual paths. For a
+valid unplanned reply, record its reason with no deliverable. The `resume` skill under "4. Plan" handles caps and
+unplanned returns.
+
+## Named read-only seat launcher
+
+Run from the job worktree using the [shell command form in Start the job](#3-start-the-job). An owner-requested
+opinion asked outside a card runs from the checkout the session is in. Verify the installed matching hooks are active
+and trusted before dispatch.
+Read `<seat>`'s model and effort from `.codex/agents/<seat>.toml` for the native child. Use the same values for the
+launcher unless the seat's model is Astra. For an Astra seat, use the installed primary reviewer's model and effort for
+the launcher, so the relay turn does not spend the costliest model by default; where the owner's settings put Astra on
+that reviewer too, use them as set. If those settings are unavailable, report the launcher unavailable. Where an owner
+instruction names another model for the seat, as the `shared-files` skill says under "Model defaults", the native
+child starts on that model and the verification below requires it in place of the configured one.
+Prepare the route's private prompt, result and events files before starting:
+
+```sh
+codex --ask-for-approval never exec -m <launcher-model> -c model_reasoning_effort=<launcher-effort> \
+  -c agents.max_depth=2 -s read-only --skip-git-repo-check --json -o <private-result> -C . - \
+  < <private-prompt> > <private-events>
+```
+
+The invocation sets two levels, from launcher to named seat and from named seat to Explorer. Normal Codex session
+recording lets the named seat start its Explorer. Keep the local session records and private attempt files private.
+The launcher and its children run read-only with approvals set to never.
+
+In the prompt, give the launcher the installed seat name, the scoped frozen dispatch and the mode's output contract.
+Instruct the launcher to start exactly one native child. Use the installed seat name as the role and a separate task label the runtime
+accepts, such as `security_reviewer` for `security-reviewer`. Start with fresh context (`fork_turns: none` where the tool
+exposes it) and the requested seat's configured model and effort, or the model the owner named in place of the
+configured one. If the runtime rejects the task label, correct the
+label and retry with fresh context. Pass the scoped dispatch to the child and await its terminal result. The launcher
+performs no review or specialist judgment.
+The child replies in its final message and receives no output file path because its sandbox is read-only.
+
+Require the requested native identity, terminal completion and the output contract for the requested mode. On success,
+the launcher emits a separate progress message, `Named Codex seat completed: <seat> (<native-child-path>)`, for the
+events file. It copies the child's final message verbatim as its own final reply, including the seat's completion line.
+For a specialist's terminal `Unplanned: <reason>` allowed by its charter, relay the reply verbatim without a
+success receipt. The receiving workflow handles the reason with no deliverable. A missing, wrong, failed or
+capped child, or any other output that fails the mode's contract, returns `Named Codex seat failed: <seat>: <cause>`
+with a nonblank cause and no success receipt. The command's result file holds the relay.
+
+### Verify the native result
+
+The authorized reader uses the launcher thread ID in the private events to identify the actual native child in the
+private Codex session records or the app server's native events. Before accepting a result, use the successful native dispatch and terminal evidence to verify that the child
+belongs to that launcher, has the requested role and the model and effort it was to start with, started with fresh
+context and completed. Compare its final message with the result file. Ignore only the line ending added by the output writer.
+Verify an unplanned return against the same native identity
+and message. The launcher's progress message helps locate the child. If native completion or its message cannot be
+verified, the route is unavailable and gives no deliverable. A wrong role or message mismatch invalidates the result.
 
 ## 5. Build
 
@@ -28,7 +95,9 @@ filled handoff as `.claude/worklog/handoffs/<task_name>.md` in the job worktree,
 (letters, digits, `-` and `_` only, starting with the card number, such as `558_s2`, because the hook takes the
 saved handoff from whichever of the repository's worktrees holds it) and the same text as the message. Dispatch
 builders one at a time: the handoff hook refuses a builder dispatch while an earlier one in the session has not yet
-started its builder, and its refusal names the record to remove if that dispatch failed.
+started its builder, and its refusal names the record to remove if that dispatch failed. For an owner-requested
+opinion asked outside a card, save the handoff the same way in the checkout the session is in, under a task name
+beginning `opinion_`.
 
 ## 5. Build: waiting
 

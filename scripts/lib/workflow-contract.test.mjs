@@ -1381,10 +1381,14 @@ test('ANTI-REGRESSION: the resume skill reads the settings file only from the fe
 });
 
 // Claude Code pre-approved runs use the sidebar, Codex pre-approved runs use the native app, and coordinated Herdr jobs
-// run in kept job tabs. Mutation: write a `claude -p` launch into a run reference.
-// Recurring cost: one match over text this file already reads; update only after reviewing a launch change.
-test('ANTI-REGRESSION: the resume skill pins no print-mode Claude card launch, none through the retired wrapper and no Codex exec launch', () => {
-  assert.deepEqual(RESUME_CORPUS.replace(/\\\n\s*/g, ' ').match(/(?:\b[A-Z_]+=\S+ )?\b(?:claude\b[^`\n]*\s(?:-p|--print)\b|node scripts\/pre-approved-run\.mjs --claude-card\b)[^`\n]*|\bcodex exec\b[^`\n]*/g), null);
+// run in kept job tabs. Mutation: add a Codex exec launch after global flags to a run reference.
+// Recurring cost: two matches over text this file already reads; update only after reviewing a launch change.
+test('ANTI-REGRESSION: resume forbids retired launches and allows only the named Codex exec launcher', () => {
+  const corpus = RESUME_CORPUS.replace(/\\\n\s*/g, ' ');
+  const claudeLaunches = corpus.match(/(?:\b[A-Z_]+=\S+ )?\b(?:claude\b[^`\n]*\s(?:-p|--print)\b|node scripts\/pre-approved-run\.mjs --claude-card\b)[^`\n]*/g);
+  const codexLaunches = corpus.match(/\bcodex(?:[ \t]+-[-\w]+(?:[ =](?!exec\b)[^\s`]+)?)*[ \t]+exec\b/g) ?? [];
+  assert.deepEqual(claudeLaunches, null);
+  assert.deepEqual(codexLaunches, ['codex --ask-for-approval never exec']);
 });
 
 // A pre-approved phase session reads only the files its prompt's row names, so a row that names a missing file, a
@@ -1900,10 +1904,10 @@ test('skill copies are byte-identical to their sources and no skill is a symlink
   assert.deepEqual(problems, [], 'every skill is a tracked real copy, byte-identical to its source');
 });
 
-// Each skill is copied from the upstream repository at the commit docs/AI-WORKFLOW-runtimes.md records. Each hash is
-// the upstream file's at that commit, so an edit in place goes red even after the manifest is re-recorded, and so does
-// a copy or a licence the manifest stops listing. `files` sit in all three roots; `repositoryLicence` is the upstream
-// repository's own licence, kept once beside the skill where the skill's folder carries none. A refresh replaces a
+// The shared-files skill records each vendored skill's upstream commit. Each hash is the upstream file's at that
+// commit, so an edit in place goes red even after the manifest is re-recorded, as does a copy or licence the
+// manifest stops listing. `files` sit in all three roots. The `repositoryLicence` is kept once beside a skill whose
+// folder carries no licence of its own. A refresh replaces a
 // skill's hashes with the new commit's. Recurring cost: one manifest read per skill. Remove a skill's entry when it
 // is no longer vendored.
 const UPSTREAM_PINS = {

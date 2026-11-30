@@ -495,8 +495,9 @@ const WAIT_ALWAYS = 'every card waits for you: waitForOwner is always';
 const WAIT_GIT_ENV = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
 
 // A repository whose fetched main holds `settings` (no fetched main when null) and whose review folder of card `card`
-// holds `writeUp` (no folder when null) and, given `screenshot`, a saved screenshot. Returns the folder the command runs in.
-/** @type {(options: { settings: string | null, writeUp: string | null, card?: number | string, screenshot?: boolean }) => string} */
+// holds `writeUp` (literal text, a callback for this HEAD, or no folder when null) and, given `screenshot`, a saved screenshot.
+// Returns the folder the command runs in.
+/** @type {(options: { settings: string | null, writeUp: string | ((head: string) => string) | null, card?: number | string, screenshot?: boolean }) => string} */
 function waitsRepository({ settings, writeUp, card = 7, screenshot = false }) {
   const folder = newIntakeFolder();
   const git = (...args) => {
@@ -511,9 +512,10 @@ function waitsRepository({ settings, writeUp, card = 7, screenshot = false }) {
   git('commit', '-q', '-m', 'settings');
   if (settings !== null) git('update-ref', 'refs/remotes/origin/main', 'HEAD');
   if (writeUp !== null) {
-    const review = join(folder, '.claude', 'worklog', `job_${card}-review-${git('rev-parse', 'HEAD')}`);
+    const head = git('rev-parse', 'HEAD');
+    const review = join(folder, '.claude', 'worklog', `job_${card}-review-${head}`);
     mkdirSync(review, { recursive: true });
-    writeFileSync(join(review, 'body.md'), writeUp);
+    writeFileSync(join(review, 'body.md'), typeof writeUp === 'function' ? writeUp(head) : writeUp);
     if (screenshot) writeFileSync(join(review, 'screenshot-1.png'), 'Screenshot 1 of the header.\n');
   }
   return folder;
@@ -645,6 +647,39 @@ test('967 board --waits --herdr prints the Herdr verdict', () => {
     assert.deepEqual(run, { status: 0, stdout, stderr: '' }, row);
     assert.ok(readsBoardOnly(calls), `${row}: ${JSON.stringify(calls)}`);
   }
+});
+
+// new behaviour: an unmarked Herdr job can deliver current sign-off fallback with Greptile off.
+test('ANTI-REGRESSION: board waits accepts current saved sign-off fallback for pull request delivery', () => {
+  const signOffReview = WAIT_REVIEW.replace('tier=code', 'tier=sign-off');
+  const fallback = 'Primary review fallback: completed=codex unavailable=claude-code cause=quota evidence=Claude Code reported its usage limit on dispatch.';
+  const writeUp = (head, ownerSkip) => WAIT_CLEAR
+    .replace('Untested: none', `Untested: none\nReviewed commit: ${head}`)
+    .replace(WAIT_REVIEW, ownerSkip ? [
+      signOffReview + ' greptile_rounds=0 greptile_raised=0 greptile_true=0',
+      fallback,
+      'Greptile review: skipped by owner',
+    ].join('\n') : [signOffReview, fallback].join('\n'));
+  const enabled = (head) => writeUp(head, true);
+  const disabled = (head) => writeUp(head, false);
+  const stale = '1'.repeat(40);
+  /** @param {boolean} [greptile] */
+  const settings = (greptile = undefined) => JSON.stringify({ version: 1, waitForOwner: 'when-needed', greptile });
+  const board = waitsBoard([7, []]);
+  /** @type {[string, Parameters<typeof waitsRepository>[0], string][]} */
+  const rows = [
+    ['current review, Greptile enabled', { settings: settings(true), writeUp: enabled }, 'merges 7\n'],
+    ['stale review, Greptile enabled', { settings: settings(true), writeUp: () => enabled(stale) }, 'waits 7: check\n'],
+    ['owner-skip review, Greptile disabled', { settings: settings(false), writeUp: enabled }, 'waits 7: check\n'],
+    ['current fallback, Greptile disabled', { settings: settings(false), writeUp: disabled }, 'merges 7\n'],
+    ['current fallback, Greptile omitted', { settings: settings(), writeUp: disabled }, 'merges 7\n'],
+    ['stale fallback, Greptile disabled', { settings: settings(false), writeUp: () => disabled(stale) }, 'waits 7: check\n'],
+  ];
+  const observed = rows.map(([label, repository]) => {
+    const { calls, ...run } = runWaits(['--waits', '7', '--herdr'], waitsRepository(repository), board);
+    return { label, ...run, boardOnly: readsBoardOnly(calls) };
+  });
+  assert.deepEqual(observed, rows.map(([label, , stdout]) => ({ label, status: 0, stdout, stderr: '', boardOnly: true })));
 });
 
 test('ANTI-REGRESSION: an intake board read that failed, drift and an unavailable card detail exit 2, 3 and 4', async () => {

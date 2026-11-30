@@ -275,6 +275,5 @@ node {{DISTRIBUTION}}/scripts/fabraik.mjs move-cards --answers {{ANSWERS_FILE}} 
 ## Where to go next
 
 - [Moving to a GitHub board](#moving-to-a-github-board) moves the cards onto a GitHub Project board once a team grows.
-- [The resume skill](../.agents/skills/resume/SKILL.md) picks a card and starts its job.
-- [The life of one change](AI-WORKFLOW-job.md) shows when a job moves its card.
-- [Other trackers](AI-WORKFLOW-board.md#other-trackers) compares Markdown cards with the other trackers.
+- [Start the job](../.agents/skills/resume/SKILL.md#3-start-the-job) says when a job claims and moves its card.
+- [The issue tracker page](ISSUE-TRACKER.md) names the repository's tracker and card conventions.

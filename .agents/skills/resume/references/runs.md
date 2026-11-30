@@ -16,15 +16,30 @@ Steps 6 and 7 and the probes of step 3 are in [card-session.md](card-session.md)
 ## Native notification capability
 
 For a native phone notification capability question, including outside a run, use this section; an ordinary question
-need not read onward into the run rules. Identify the current app, terminal or child session and read the current
-[Native phone notifications](../../../../docs/AI-WORKFLOW-runtimes.md#native-phone-notifications) reference and its
-official sources. Discover the tools actually exposed to this session, using supported deferred tool lookup where
+need not read onward into the run rules. Identify the current app, terminal or child session and consult the official
+sources below. Discover the tools actually exposed to this session, using supported deferred tool lookup where
 available, and inspect only native settings views the runtime exposes read-only. Do not inspect personal home
 configuration, account or authentication files, or credential-adjacent files. If account or settings facts are not
 exposed, say they are unverified and name what the owner can check. An absent explicit sender does not establish that
-the app lacks support; report unsupported only with evidence scoped to the surface and context. Distinguish queue
-acceptance, presentation, native turn completion and observed phone arrival. A terminal child's completion alone
-does not establish a native phone route. The launch and notification requirements below apply to runs.
+the app lacks support. Report unsupported only with evidence scoped to the surface and context.
+
+[Claude Code Remote Control](https://code.claude.com/docs/en/remote-control#mobile-push-notifications) documents mobile
+push while Remote Control is active. It needs the same account and organization, phone notification permission and the
+push categories turned on. A connected terminal that is focused or in active use can suppress pushes. The workflow
+requires Trusted Devices for its Claude Code run, not for every documented push. A session must discover an explicit
+sender tool for itself.
+
+[OpenAI remote connections](https://learn.chatgpt.com/docs/remote-connections) documents mobile access, and task or
+attention notifications, for supported connected hosts and accounts. The documented route pairs the mobile app through
+a supported desktop app host. That host stays awake and online, signed in to the same ChatGPT account and workspace.
+Setup goes through the desktop app, not the command line. Its host requirements do not show that every other context
+or account lacks notifications. [Notification controls](https://learn.chatgpt.com/docs/notifications) vary by surface.
+Command-line notifications and outside programs do not establish a native phone route by themselves.
+
+Check app support, the session's sender tool, account setup and observed phone delivery separately. Queue
+acceptance, coordinator presentation and native turn completion each establish only their own result. A terminal
+child's completion alone does not establish a native phone route. Someone must see the notification on the phone
+to verify arrival. The launch and notification requirements below apply to runs.
 
 ## Native Codex app run
 

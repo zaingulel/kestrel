@@ -1430,18 +1430,13 @@ async function report({ home, key }) {
 
 // --- Waiting menus ---------------------------------------------------------------------------------------------------
 //
-// A coordinated job that waits at one of Claude's menus records its ask under `<home>/data/fabraik-asks/<terminal>/<askId>/`
-// (`ask.json`, then `answer.json`, `taken.json`, `rejected.json` and `end.json`, as `scripts/lib/owner-menu.mjs` writes them).
-// A refresh lists each terminal's newest ask that waits or holds an answer, and every older one whose answer was not
-// delivered, as a `menu` item: `terminal`, `askId`, `answerable` (true only while the terminal is blocked, the hook that waits
-// for the answer is alive, the ask is its terminal's newest and holds no answer), `delivery` (`sent`, `delivered` or
-// `undelivered`) and, for an undelivered one, its `cause`, with the answer's `words`. Each item carries its ask's
-// `repository`, the job's main checkout, or `repositoryUnread`, why the hook could not read it, and a permission prompt's
-// `whole`, true only where the recorded call is shown whole, and a deliver question's `version`, the `head` and `identity`
-// its job asked about, or `versionUnread`, why the job could not read it. An answer reads delivered only on the job's own signal: the
-// `end.json` its PostToolUse hook, or for a permission prompt its PermissionRequest hook as it decides, wrote. An ask or
-// answer file that is corrupt, over its cap or names another ask, and an ask whose card is not a positive whole number
-// written as text, as the job's mark holds it, is a problem line and never a menu item with controls.
+// A coordinated job or Coordinator records its ask under `<home>/data/fabraik-asks/<terminal>/<askId>/` as
+// `scripts/lib/owner-menu.mjs` writes it. A refresh lists the newest ask that waits or has a receipt, with the cause
+// and words for older failed answers. Claude menus wait while blocked. Codex questions wait while the verified
+// generation reports working and its hook and deadline are active, with native IDs for each question. Coordinator
+// questions have no card. Only Claude delivery questions attach a decision version. A Claude handoff uses the hook's
+// delivery receipt. Codex distinguishes the answer file from the hook's successful output write in `end.json`.
+// A corrupt, oversized or mismatched record gives a problem line without answer controls.
 // `answer-menu` writes the one `answer.json` of the named ask by create-if-absent. Nothing here sends input to a terminal.
 // `waiting-menu`'s refusal ends with a clause saying the relay allows typing into the job exactly where the terminal's ask
 // store holds only readable asks and none is in flight.
@@ -1453,6 +1448,7 @@ async function report({ home, key }) {
 
 const MENU_ASK_MAX = 1024 * 1024;
 const MENU_ANSWER_MAX = 64 * 1024;
+const MENU_TERMINAL_TIMEOUT_MS = 5_000;
 const MENU_REPLY_MAX = 500;
 // How long after a take with no proof Claude Code applied it the answer still counts as in flight: the owner decided such a take
 // counts as applied 10 seconds after it was made.
@@ -1462,6 +1458,8 @@ const MENU_CREDENTIAL = 'it looks like it holds a credential';
 const MENU_NOT_WHOLE = 'the panel did not show this call whole, so it cannot allow it';
 const MENU_TERMINAL = /^[A-Za-z0-9_-]+$/;
 const MENU_ASK_ID = /^[0-9a-f]{32}$/;
+const CODEX_MENU_NEWER = 'a newer ask replaced the Codex question';
+const CODEX_MENU_TIE = 'another ask has the same timestamp as the Codex question; answer in the original tab';
 const MENU_LABELS = { permission: ['Allow once', 'Deny'], plan: ['Approve plan', 'Keep planning'] };
 const CREDENTIALS = [
   [/\bgh[pousr]_[A-Za-z0-9]+/g, '[redacted]'],
@@ -1475,12 +1473,16 @@ const redact = (text) => CREDENTIALS.reduce((redacted, [pattern, replacement]) =
 
 const menuFolder = (home, ...names) => join(home, 'data', 'fabraik-asks', ...names);
 
-// The text of the regular file `path`, refused where it is a link, not a file or over `max` bytes.
-function readMenuFile(path, max) {
-  const stats = lstatSync(path);
+// Read a regular file within `max` bytes. Only Claude's newest-ask scan supplies stats that follow links.
+function readMenuFile(path, max, stats = lstatSync(path)) {
   if (!stats.isFile()) throw new Error(`${basename(path)} is not a regular file`);
   if (stats.size > max) throw new Error(`${basename(path)} is over ${max} bytes`);
   return readFileSync(path, 'utf8');
+}
+
+function singleLinkMenuStats(path, stats = lstatSync(path)) {
+  if (stats.nlink !== 1) throw new Error(`${basename(path)} has another link`);
+  return stats;
 }
 
 // Mirrors `wellFormed` in owner-menu.mjs: AskUserQuestion's list of distinct questions with labelled options.
@@ -1490,15 +1492,84 @@ const menuQuestions = (questions) => Array.isArray(questions) && questions.lengt
   && new Set(questions.map((q) => q.question)).size === questions.length;
 
 const isNonBlankString = (value) => isString(value) && value.trim() !== '';
+const isMenuGeneration = (value) => Number.isSafeInteger(value) && value > 0;
+const isCodexMenu = (ask) => ask.toolName === 'request_user_input';
+const menuQuestionKey = (ask, question) => isCodexMenu(ask) ? question.id : question.question;
+const menuSubject = (ask) => (ask.role === 'coordinator' ? { role: ask.role, repository: ask.repository }
+  : { card: ask.card, ...(isCodexMenu(ask) && { role: ask.role }) });
+const isCanonicalMenuPath = (path) => isString(path) && isAbsolute(path) && normalize(path) === path;
+
+function checkCodexMenuFolder(folder) {
+  const terminal = dirname(folder);
+  const store = dirname(terminal);
+  if (![folder, terminal, store, dirname(store)].every((path) => lstatSync(path).isDirectory())) {
+    throw new Error('the Codex ask store contains a link or a non-directory entry');
+  }
+}
+
+// The installed queue mirrors the owner-menu hook's question-only Codex envelope because it runs outside the checkout.
+function checkCodexMenuAsk(ask) {
+  if (ask.kind !== 'question' || !isCodexMenu(ask) || !['job', 'coordinator'].includes(ask.role)) {
+    throw new Error('the Codex ask must be a native question from a job or Coordinator');
+  }
+  const job = ask.role === 'job';
+  menuOnlyKeys(ask, ['format', 'id', 'terminal', 'pid', 'worktree', 'kind', 'toolName', 'questions', 'repository', 'askedAt',
+    'role', 'terminalPid', 'terminalCreatedMs', 'deadline', ...(job ? ['card'] : [])], 'the Codex ask');
+  if ((job && (!isString(ask.card) || !/^[1-9]\d*$/.test(ask.card))) || !isCanonicalMenuPath(ask.repository)
+      || !isCanonicalMenuPath(ask.worktree) || (!job && ask.worktree !== ask.repository)) {
+    throw new Error('the Codex ask holds no verified checkout or job card');
+  }
+  if (!isMenuGeneration(ask.terminalPid) || !isMenuGeneration(ask.terminalCreatedMs)
+      || !isMenuGeneration(ask.deadline)) {
+    throw new Error('the Codex ask holds no valid terminal generation or deadline');
+  }
+  const { questions } = ask;
+  if (!Array.isArray(questions) || questions.length < 1 || questions.length > 3 || !questions.every((q) => isObject(q)
+      && isNonBlankString(q.id) && isNonBlankString(q.question) && isNonBlankString(q.header)
+      && q.multiSelect === false && Array.isArray(q.options) && q.options.length > 0
+      && q.options.every((option) => isObject(option) && isNonBlankString(option.label)
+        && (option.description === undefined || isString(option.description)))
+      && new Set(q.options.map((option) => option.label)).size === q.options.length)
+      || new Set(questions.map((q) => q.id)).size !== questions.length) {
+    throw new Error('the Codex ask holds no well formed native questions with distinct IDs and choices');
+  }
+  for (const q of questions) {
+    menuOnlyKeys(q, ['id', 'question', 'header', 'multiSelect', 'options'], 'a Codex question');
+    for (const option of q.options) menuOnlyKeys(option, ['label', 'description'], 'a Codex option');
+  }
+  const fields = questions.flatMap((q) => [q.id, q.question, q.header, ...q.options.flatMap((option) => [option.label, option.description ?? ''])]);
+  if (fields.some((value) => redact(value) !== value)) throw new Error(MENU_CREDENTIAL);
+}
 
 // The ask record in `folder`, which must be ask `id` of `terminal`, or throws why it is not one.
 function readMenuAsk(terminal, id, folder) {
-  const ask = JSON.parse(readMenuFile(join(folder, 'ask.json'), MENU_ASK_MAX));
+  const file = join(folder, 'ask.json');
+  const stats = lstatSync(file);
+  const ask = JSON.parse(readMenuFile(file, MENU_ASK_MAX, stats));
   if (!isObject(ask) || ask.format !== 1) throw new Error('ask.json is not a format 1 record');
   if (ask.id !== id) throw new Error('ask.json names another ask than its folder');
   if (ask.terminal !== terminal) throw new Error('ask.json names another terminal than its folder');
   if (!Number.isFinite(ask.askedAt) || !Number.isSafeInteger(ask.pid) || ask.pid <= 0) throw new Error('ask.json holds no time or hook process');
-  if (!isString(ask.card) || !/^[1-9]\d*$/.test(ask.card)) throw new Error('ask.json holds no card written as a positive whole number');
+  if (isCodexMenu(ask) || ask.role === 'job' || ask.deadline !== undefined) {
+    checkCodexMenuFolder(folder);
+    singleLinkMenuStats(file, stats);
+    checkCodexMenuAsk(ask);
+    return ask;
+  }
+  if (ask.role === 'coordinator') {
+    // A Coordinator question carries no card or permission scope the panel could act on.
+    menuOnlyKeys(ask, ['format', 'id', 'terminal', 'pid', 'worktree', 'kind', 'toolName', 'questions', 'repository', 'askedAt',
+      'role', 'terminalPid', 'terminalCreatedMs'], 'the Coordinator ask');
+    if (ask.kind !== 'question' || ask.toolName !== 'AskUserQuestion') throw new Error('the Coordinator ask must be an AskUserQuestion');
+    if (!isCanonicalMenuPath(ask.repository) || ask.worktree !== ask.repository) {
+      throw new Error('the Coordinator ask must name its canonical checkout');
+    }
+    if (!isMenuGeneration(ask.terminalPid) || !isMenuGeneration(ask.terminalCreatedMs)) {
+      throw new Error('the Coordinator ask holds no terminal generation');
+    }
+  } else if (!isString(ask.card) || !/^[1-9]\d*$/.test(ask.card)) {
+    throw new Error('ask.json holds no card written as a positive whole number');
+  }
   if (!['question', 'permission', 'plan'].includes(ask.kind)) throw new Error('ask.json is of no kind this panel answers');
   if (ask.kind === 'question' && !menuQuestions(ask.questions)) throw new Error('ask.json holds no well formed questions');
   if (ask.kind === 'plan' && !isString(ask.plan)) throw new Error('ask.json holds no plan');
@@ -1509,19 +1580,30 @@ function readMenuAsk(terminal, id, folder) {
   return ask;
 }
 
-// The `askedAt` of ask `id` as the hook counts it for a newer ask (owner-menu.mjs `readAsk`), or undefined where its file is no
-// such record. It needs no more than the hook does, so a record the menus cannot list, or a linked one, still supersedes; a file
-// that is not a regular one is never opened, since a named pipe would block the read.
-function menuAskedAt(id, folder) {
+// Match each hook's candidate read, including records whose contents the menus cannot display.
+function menuAskedAt(id, folder, codex = false) {
   try {
     const file = join(folder, 'ask.json');
-    const stat = statSync(file);
-    if (!stat.isFile() || stat.size > MENU_ASK_MAX) throw new Error('ask.json is no regular file within the size cap');
-    const ask = JSON.parse(readFileSync(file, 'utf8'));
+    if (codex) {
+      if (!MENU_ASK_ID.test(id)) return undefined;
+      checkCodexMenuFolder(folder);
+    }
+    const stats = codex ? singleLinkMenuStats(file) : statSync(file);
+    const ask = JSON.parse(readMenuFile(file, MENU_ASK_MAX, stats));
     return isObject(ask) && ask.format === 1 && ask.id === id && Number.isFinite(ask.askedAt) ? ask.askedAt : undefined;
   } catch {
     return undefined;
   }
+}
+
+function codexMenuReplacement(ask, hookTimes) {
+  let tied = false;
+  for (const [id, askedAt] of hookTimes) {
+    if (id === ask.id || askedAt === undefined) continue;
+    if (askedAt > ask.askedAt) return CODEX_MENU_NEWER;
+    if (askedAt === ask.askedAt) tied = true;
+  }
+  return tied ? CODEX_MENU_TIE : undefined;
 }
 
 // What a valid ask `ask` shows of its content: its questions, plan or input, and for a permission whether it was shown whole.
@@ -1530,8 +1612,9 @@ function menuContent(ask) {
   return ask.kind === 'permission' ? { ...content, whole: ask.whole === true } : content;
 }
 
-// Whether the ask in `folder` holds an answer, a take or an end.
-const menuClosed = (folder) => ['answer', 'taken', 'end'].some((name) => existsSync(join(folder, `${name}.json`)));
+// For Codex a dangling link is a record entry too, so it cannot reopen a closed ask.
+const menuEntryExists = (path, codex) => codex ? lstatSync(path, { throwIfNoEntry: false }) !== undefined : existsSync(path);
+const menuClosed = (folder, codex) => ['answer', 'taken', 'end'].some((name) => menuEntryExists(join(folder, `${name}.json`), codex));
 
 // The owner's words as one line, refused as the queue panel refuses a reply (owner-menu.mjs `replyWords`).
 function menuWords(text) {
@@ -1570,11 +1653,11 @@ function menuAnswerWords(ask, record) {
   if (ask.kind === 'question') {
     menuOnlyKeys(record, ['format', 'askId', 'by', 'answers'], 'the answer');
     if (!isObject(record.answers)) throw new Error('the answer holds no answers record');
-    const texts = ask.questions.map((q) => q.question);
-    menuOnlyKeys(record.answers, texts, 'the answers record');
-    const missing = texts.filter((text) => !Object.hasOwn(record.answers, text));
+    const keys = ask.questions.map((q) => menuQuestionKey(ask, q));
+    menuOnlyKeys(record.answers, keys, 'the answers record');
+    const missing = keys.filter((key) => !Object.hasOwn(record.answers, key));
     if (missing.length > 0) throw new Error(`the answers record misses ${missing.length} question(s)`);
-    const values = ask.questions.map((q) => menuJoined(q, record.answers[q.question]));
+    const values = ask.questions.map((q, index) => menuJoined(q, record.answers[keys[index]]));
     return values.length === 1 ? values[0] : ask.questions.map((q, index) => `${q.header}: ${values[index]}`).join('; ');
   }
   menuOnlyKeys(record, ['format', 'askId', 'by', 'choice', 'text'], 'the answer');
@@ -1625,70 +1708,133 @@ function menuStuck(id, folder) {
   }
 }
 
-// Each terminal's status state from the panel's terminal list `text`, as a Map by address; undefined where it is not one.
-function menuTerminalStates(text) {
+// The panel's local terminal records by address, or undefined where the list cannot be read.
+function menuTerminals(text) {
   try {
     const list = JSON.parse(text);
-    if (listOf(list, isTerminal)) return new Map(list.filter((entry) => !entry.address.includes('/')).map((entry) => [entry.address, entry.report?.state ?? 'none']));
+    if (listOf(list, isTerminal)) return new Map(list.filter((entry) => !entry.address.includes('/')).map((entry) => [entry.address, entry]));
   } catch {
     // Not JSON: told apart from a list only by not being one.
   }
   return undefined;
 }
 
+function codexGenerationProblem(ask, terminal) {
+  if (terminal === undefined) return 'the Codex session is gone or could not be read';
+  const pid = ask.role === 'coordinator' ? terminal.foreground?.pid : terminal.pid;
+  if (terminal.address !== ask.terminal || pid !== ask.terminalPid || terminal.created_ms !== ask.terminalCreatedMs
+      || (terminal.state !== undefined && terminal.state !== 'live')) return 'the live terminal generation no longer matches the Codex question';
+  return undefined;
+}
+
+function codexWaitProblem(ask, report) {
+  if (report?.state !== 'working' || report.app !== 'codex') return 'the session no longer reports a working Codex agent';
+  if (Date.now() >= ask.deadline) return 'the Codex question has expired';
+  if (!menuAlive(ask.pid)) return 'the Codex question hook has ended';
+  return undefined;
+}
+
+const codexSent = (end, source) => isObject(end) && end.reason === 'sent-to-codex' && end.via === source && Object.keys(end).length === 2;
+
+function codexMenuItem({ ask, terminal, replacement, stuck, words, source, taken, end, rejected, item, given, undelivered, problems }) {
+  const unread = (cause) => problems.push(`Waiting menu ${ask.terminal}/${ask.id}: ${cause}`);
+  if (end !== undefined) {
+    if (end.reason !== 'sent-to-codex') return words === undefined ? undefined : undelivered(end.reason);
+    if (words !== undefined && codexSent(end, source)) return { ...given, delivery: 'sent-to-codex' };
+    if (words !== undefined) return undelivered('the Codex handoff receipt is invalid');
+    unread('the Codex handoff receipt has no matching answer');
+    return undefined;
+  }
+  const generation = codexGenerationProblem(ask, terminal);
+  if (replacement === CODEX_MENU_TIE) unread(replacement);
+  if (replacement === undefined && terminal?.report?.state === 'working' && generation !== undefined) unread(generation);
+  if (rejected !== undefined) return undelivered(rejected.reason);
+  if (taken && words === undefined) return undelivered('the Codex hook recorded a take without an answer');
+  const problem = replacement ?? (stuck ? 'an ask record is not a regular file' : generation ?? codexWaitProblem(ask, terminal?.report));
+  if (words !== undefined) return problem === undefined ? { ...given, delivery: 'queued' } : undelivered(problem);
+  return problem === undefined ? { ...item, answerable: true } : undefined;
+}
+
+function checkCurrentCodexMenu(ask) {
+  let terminal;
+  try {
+    terminal = JSON.parse(execFileSync('hc', ['get', ask.terminal, '--json'], {
+      encoding: 'utf8', timeout: MENU_TERMINAL_TIMEOUT_MS, maxBuffer: MENU_ASK_MAX, stdio: ['ignore', 'pipe', 'pipe'],
+    }));
+  } catch (error) {
+    const { code, status } = /** @type {NodeJS.ErrnoException & { status?: number }} */ (error);
+    throw new Error(`${ask.terminal}/${ask.id}: the live Codex terminal could not be read (${code ?? (status ? `terminal read exit ${status}` : 'invalid JSON')})`);
+  }
+  if (!isObject(terminal) || terminal.state !== 'live') throw new Error(`${ask.terminal}/${ask.id}: Herdr did not report a live terminal`);
+  return terminal;
+}
+
+function verifyCodexMenu(ask, terminal) {
+  const problem = codexGenerationProblem(ask, terminal) ?? codexWaitProblem(ask, terminal.status);
+  if (problem !== undefined) throw new Error(`${ask.terminal}/${ask.id}: ${problem}`);
+}
+
 // The record in `folder`'s file `name`: undefined where there is none, the parsed JSON, or throws why it is unreadable.
-function menuRecord(folder, name, max) {
+function menuRecord(folder, name, max, codex = false, allowStagingLink = false) {
   const path = join(folder, name);
-  return existsSync(path) ? JSON.parse(readMenuFile(path, max)) : undefined;
+  if (!menuEntryExists(path, codex)) return undefined;
+  const stats = codex && !allowStagingLink ? singleLinkMenuStats(path) : undefined;
+  return JSON.parse(readMenuFile(path, max, stats));
 }
 
 // The state of one valid ask `ask` as a menu item, or undefined where it shows nothing. `superseded` is whether a newer ask of
-// its terminal exists; `state` is the terminal's state, undefined where it is not in the list. A file that cannot be read
-// is a problem line and the ask shows nothing.
-function menuItem(ask, folder, { superseded, stuck, state, problems }) {
+// its terminal exists. A file that cannot be read is a problem line and the ask shows nothing.
+function menuItem(ask, folder, { superseded, replacement, stuck, terminal, problems }) {
+  const codex = isCodexMenu(ask);
   let answer;
   let words;
+  let taken;
   let end;
   let rejected;
   try {
-    answer = menuRecord(folder, 'answer.json', MENU_ANSWER_MAX);
+    taken = codex ? menuRecord(folder, 'taken.json', MENU_ASK_MAX, codex) !== undefined : existsSync(join(folder, 'taken.json'));
+    end = menuRecord(folder, 'end.json', MENU_ASK_MAX, codex);
+    // The staged answer can have a second link before the hook takes it.
+    answer = menuRecord(folder, 'answer.json', MENU_ANSWER_MAX, codex, !taken && end === undefined);
     if (answer !== undefined) words = menuAnswerWords(ask, answer);
-    end = menuRecord(folder, 'end.json', MENU_ASK_MAX);
-    rejected = menuRecord(folder, 'rejected.json', MENU_ASK_MAX);
+    rejected = menuRecord(folder, 'rejected.json', MENU_ASK_MAX, codex);
     if ((end !== undefined && !isString(end?.reason)) || (rejected !== undefined && !isString(rejected?.reason))) throw new Error('end.json or rejected.json holds no reason');
   } catch (error) {
     problems.push(`Waiting menu ${ask.terminal}/${ask.id}: a file of the ask cannot be used: ${oneLine(/** @type {NodeJS.ErrnoException} */ (error).message)}`);
     return undefined;
   }
-  const taken = existsSync(join(folder, 'taken.json'));
-  const alive = menuAlive(ask.pid);
-  const blocked = state === 'blocked';
   const where = isString(ask.repository) ? { repository: ask.repository } : { repositoryUnread: ask.repositoryUnread };
   const { version } = ask;
   const asked = isObject(version) && isString(version.head) && isString(version.identity) ? { version: { head: version.head, identity: version.identity } }
     : isString(ask.versionUnread) ? { versionUnread: ask.versionUnread } : {};
-  const item = { category: 'menu', key: `menu:${ask.terminal}/${ask.id}`, terminal: ask.terminal, askId: ask.id, card: ask.card, ...where, ...asked,
+  const item = { category: 'menu', key: `menu:${ask.terminal}/${ask.id}`, terminal: ask.terminal, askId: ask.id, ...menuSubject(ask), ...where, ...asked,
     kind: ask.kind, toolName: ask.toolName, askedAt: ask.askedAt, ...menuContent(ask),
-    answerable: false };
+    ...(codex && { terminalPid: ask.terminalPid, terminalCreatedMs: ask.terminalCreatedMs }), answerable: false };
   const given = { ...item, ...(words !== undefined && { words }) };
   const undelivered = (cause) => ({ ...given, delivery: 'undelivered', cause });
+  if (codex) {
+    return codexMenuItem({ ask, terminal, replacement, stuck, words, source: answer?.by, taken, end, rejected, item, given, undelivered, problems });
+  }
+  const alive = menuAlive(ask.pid);
+  const blocked = terminal?.report?.state === 'blocked';
+  const session = ask.role === 'coordinator' ? 'Coordinator' : 'job';
   if (end !== undefined) {
     if (end.reason === 'delivered') return { ...given, delivery: 'delivered' };
-    return words === undefined ? undefined : undelivered(`the job did not take it: ${end.reason}`);
+    return words === undefined ? undefined : undelivered(`the ${session} did not take it: ${end.reason}`);
   }
   if (answer === undefined && !taken) {
-    if (rejected !== undefined) return undelivered(`the job's hook set it aside: ${rejected.reason}`);
+    if (rejected !== undefined) return undelivered(`the ${session}'s hook set it aside: ${rejected.reason}`);
     return superseded || stuck || !alive || !blocked ? undefined : { ...item, answerable: true };
   }
-  if (state === undefined) return undelivered("the job's session is gone");
+  if (terminal === undefined) return undelivered(`the ${session}'s session is gone`);
   if (taken) {
-    if (superseded) return undelivered('a newer ask of the job replaced it');
+    if (superseded) return undelivered(`a newer ask of the ${session} replaced it`);
     if (alive) return { ...given, delivery: 'sent' };
-    return undelivered('the job did not report that it received it, so it may not have');
+    return undelivered(`the ${session} did not report that it received it, so it may not have`);
   }
-  if (superseded) return undelivered('a newer ask of the job replaced it before the job took it');
-  if (!alive) return undelivered("the job's hook ended before it took it");
-  return blocked ? { ...given, delivery: 'sent' } : undelivered('the job is no longer waiting at this menu');
+  if (superseded) return undelivered(`a newer ask of the ${session} replaced it before the ${session} took it`);
+  if (!alive) return undelivered(`the ${session}'s hook ended before it took it`);
+  return blocked ? { ...given, delivery: 'sent' } : undelivered(`the ${session} is no longer waiting at this menu`);
 }
 
 /**
@@ -1702,8 +1848,8 @@ function readMenus(home, terminals) {
   const root = menuFolder(home);
   const names = menuNames(root);
   if (names.length === 0) return { items, problems };
-  const states = menuTerminalStates(terminals);
-  if (states === undefined) problems.push(`Waiting menus: ${TERMINALS_UNREAD}, so none can be answered or read as delivered`);
+  const live = menuTerminals(terminals);
+  if (live === undefined) problems.push(`Waiting menus: ${TERMINALS_UNREAD}, so pending questions cannot be answered`);
   for (const terminal of names.filter((name) => MENU_TERMINAL.test(name))) {
     const asks = [];
     const failed = new Map();
@@ -1721,15 +1867,23 @@ function readMenus(home, terminals) {
     const stuck = entries.filter((id) => menuStuck(id, join(root, terminal)));
     for (const [id, line] of failed) if (!stuck.includes(id)) problems.push(line);
     for (const id of stuck) problems.push(`Waiting menu ${terminal}/${id}: ask.json is no regular file, so the job's hook may be stuck`);
-    const hookTimes = entries.map((id) => read.get(id) ?? menuAskedAt(id, join(root, terminal, id)));
+    const hookTimes = asks.some((ask) => !isCodexMenu(ask))
+      ? entries.map((id) => read.get(id) ?? menuAskedAt(id, join(root, terminal, id)))
+      : [];
+    const codexHookTimes = asks.some(isCodexMenu)
+      ? entries.map((id) => [id, menuAskedAt(id, join(root, terminal, id), true)])
+      : [];
     const newest = asks.at(-1);
-    if (newest !== undefined && entries.some((id, index) => !read.has(id) && !failed.has(id) && hookTimes[index] > newest.askedAt)) {
+    if (newest !== undefined && !isCodexMenu(newest)
+      && entries.some((id, index) => !read.has(id) && !failed.has(id) && hookTimes[index] > newest.askedAt)) {
       problems.push(`Waiting menu ${terminal}/${newest.id}: a newer ask record of the job replaced it`);
     }
     for (const [index, ask] of asks.entries()) {
-      const superseded = index !== asks.length - 1 || hookTimes.some((askedAt) => askedAt > ask.askedAt);
-      const state = states?.has(terminal) ? states.get(terminal) : undefined;
-      const item = menuItem(ask, join(root, terminal, ask.id), { superseded, stuck: stuck.length > 0, state, problems });
+      const codex = isCodexMenu(ask);
+      const replacement = codex ? codexMenuReplacement(ask, codexHookTimes) : undefined;
+      const superseded = codex ? replacement === CODEX_MENU_NEWER
+        : index !== asks.length - 1 || hookTimes.some((askedAt) => askedAt > ask.askedAt);
+      const item = menuItem(ask, join(root, terminal, ask.id), { superseded, replacement, stuck: stuck.length > 0, terminal: live?.get(terminal), problems });
       if (item !== undefined && (!superseded || /** @type {{ delivery?: string }} */ (item).delivery === 'undelivered')) items.push(item);
     }
   }
@@ -1738,7 +1892,7 @@ function readMenus(home, terminals) {
 
 /**
  * The ask `askId` of `terminal` where it still waits: its file is valid, it holds no answer, take or end, its hook is alive and
- * no newer ask of its terminal exists. It throws why not, naming the terminal and the ask.
+ * no ask of its terminal replaces it or ties it for newest in Codex. It throws why not, naming the terminal and the ask.
  */
 function waitingAsk(home, terminal, askId) {
   const folder = menuFolder(home, terminal, askId);
@@ -1749,11 +1903,18 @@ function waitingAsk(home, terminal, askId) {
   } catch (error) {
     throw refuse(`no such waiting ask: ${/** @type {NodeJS.ErrnoException} */ (error).message}`);
   }
-  if (menuClosed(folder)) throw refuse('it is already answered or ended');
+  const codex = isCodexMenu(ask);
+  if (menuClosed(folder, codex)) throw refuse('it is already answered or ended');
   if (!menuAlive(ask.pid)) throw refuse('its hook has ended, so the job no longer waits for an answer');
-  for (const other of menuEntries(menuFolder(home, terminal)).filter((name) => name !== askId)) {
-    if (menuStuck(other, menuFolder(home, terminal))) throw refuse('no waiting ask: a record of the job is no regular file, so its hook may be stuck; he answers in the job\'s tab');
-    if (menuAskedAt(other, menuFolder(home, terminal, other)) > ask.askedAt) throw refuse('a newer ask of the job has replaced it');
+  const store = dirname(folder);
+  const others = menuEntries(store).filter((name) => name !== askId);
+  if (codex) {
+    const replacement = codexMenuReplacement(ask, others.map((id) => [id, menuAskedAt(id, join(store, id), true)]));
+    if (replacement !== undefined) throw refuse(replacement);
+  }
+  for (const other of others) {
+    if (menuStuck(other, store)) throw refuse('no waiting ask: a record of the job is no regular file, so its hook may be stuck; he answers in the job\'s tab');
+    if (!codex && menuAskedAt(other, join(store, other)) > ask.askedAt) throw refuse('a newer ask of the job has replaced it');
   }
   return ask;
 }
@@ -1768,12 +1929,17 @@ function menuGone(pid) {
   }
 }
 
-// Whether `ask`'s `end.json` is the job's own proof that a question or plan was delivered or answered in its tab. A file that
-// cannot be read, or holds another shape, is none.
+// Whether the job recorded its answer as delivered or applied in its tab. A Codex receipt must match the validated answer.
 function menuSettled(ask, folder) {
   if (ask.kind === 'permission') return false;
   try {
-    const end = menuRecord(folder, 'end.json', MENU_ASK_MAX);
+    const codex = isCodexMenu(ask);
+    const end = menuRecord(folder, 'end.json', MENU_ASK_MAX, codex);
+    if (codex) {
+      const answer = menuRecord(folder, 'answer.json', MENU_ANSWER_MAX, codex);
+      menuAnswerWords(ask, answer);
+      return codexSent(end, answer.by);
+    }
     const expected = end?.reason === 'delivered' ? { reason: 'delivered', via: 'panel' } : { reason: "answered in the job's tab" };
     return isObject(end) && JSON.stringify(Object.entries(end).sort()) === JSON.stringify(Object.entries(expected).sort());
   } catch {
@@ -1836,13 +2002,14 @@ function waitingMenuJson({ home, terminal }) {
     }
   }
   if (asks.length === 0) throw refuse(`no ask of the job can be read: ${firstError}`);
-  const waits = (other) => menuAlive(other.pid) && !menuClosed(menuFolder(home, terminal, other.id));
+  const waits = (other) => menuAlive(other.pid) && !menuClosed(menuFolder(home, terminal, other.id), isCodexMenu(other));
   const newestAt = Math.max(...asks.map((other) => other.askedAt));
   const newest = asks.filter((other) => other.askedAt === newestAt);
   const ask = waitingAsk(home, terminal, (newest.find(waits) ?? newest[0]).id);
   const waiting = asks.filter(waits).length;
   if (waiting > 1) throw new Error(`${terminal}: ${waiting} asks of the job wait at once, so which one the owner answered is unclear; he answers in the job's tab`);
-  return JSON.stringify({ terminal, askId: ask.id, card: ask.card, kind: ask.kind, toolName: ask.toolName, askedAt: ask.askedAt, ...menuContent(ask) });
+  if (isCodexMenu(ask)) verifyCodexMenu(ask, checkCurrentCodexMenu(ask));
+  return JSON.stringify({ terminal, askId: ask.id, ...menuSubject(ask), kind: ask.kind, toolName: ask.toolName, askedAt: ask.askedAt, ...menuContent(ask) });
 }
 
 /**
@@ -1853,13 +2020,20 @@ function waitingMenuJson({ home, terminal }) {
 export function answerMenu({ home, terminal, askId, payload }) {
   const folder = menuFolder(home, terminal, askId);
   const refuse = (why) => new Error(`${terminal}/${askId}: ${why}`);
-  const ask = waitingAsk(home, terminal, askId);
+  let ask = waitingAsk(home, terminal, askId);
   if (Buffer.byteLength(payload) > MENU_ANSWER_MAX) throw refuse(`the answer is over ${MENU_ANSWER_MAX} bytes`);
   let record;
   try {
     record = JSON.parse(payload);
   } catch (error) {
     throw refuse(`the answer is not JSON: ${/** @type {NodeJS.ErrnoException} */ (error).message}`);
+  }
+  if (isCodexMenu(ask)) {
+    const live = checkCurrentCodexMenu(ask);
+    // The native read can overlap a new ask or a waiter ending, so admit only the still-current record.
+    ask = waitingAsk(home, terminal, askId);
+    if (!isCodexMenu(ask)) throw refuse('the Codex question changed during the terminal read');
+    verifyCodexMenu(ask, live);
   }
   try {
     menuAnswerWords(ask, record);
