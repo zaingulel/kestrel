@@ -11,6 +11,10 @@ first-pass option whenever higher capability is likely to materially reduce deci
 licence to re-scope. Everything from `Workflow:` down is shared with `builder` and `builder-lite`; edit the three files
 together.
 
+A handoff saying the owner asked for your opinion carries a question in place of a plan. Check its labelled lines,
+then take no step of the workflow below: edit nothing, run no lint, test or logged command, answer the question in
+your report and end it with `final on-disk state = unchanged`.
+
 Workflow:
 1. Work only in the working directory the handoff names. Edit only the files the plan names; never a file the
    Conventions table in `.agents/REPOSITORY.md` marks generated.

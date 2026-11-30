@@ -534,7 +534,7 @@ export function isRelevantEvent(payload, { pr, base, head }) {
   return false;
 }
 
-const watchRecordPath = (stateDir, repo) => join(stateDir, `${createHash('sha256').update(repo).digest('hex').slice(0, 16)}.json`);
+export const watchRecordPath = (stateDir, repo) => join(stateDir, `${createHash('sha256').update(repo).digest('hex').slice(0, 16)}.json`);
 
 function readWatchRecord(recordPath, full, coordinated, platform) {
   let record;

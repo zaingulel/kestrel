@@ -220,8 +220,13 @@ Choose the Workstream by the convention in [`docs/ISSUE-TRACKER.md`](../../../do
 
 ### 7. Issue body shape
 
-Keep file paths and code snippets OUT of the body; point to the relevant doc, since the builder rereads the real
-code at handoff time.
+Keep code snippets and implementation file paths out of the body. Point to the relevant doc, since the builder
+rereads the real code at handoff time.
+
+For a card whose design comes from a mockup, link the actual runnable reference in **What to build** and name
+the visual details and interactions to carry over. Before filing, open the link and try a defining interaction
+using access a fresh session will have. Resolve a missing or unusable link before filing so the next session
+can start from the agreed design.
 
 <issue-template>
 ## Problem
@@ -230,8 +235,8 @@ What's missing or broken, in one or two sentences.
 
 ## What to build
 
-The end-to-end behaviour of this slice; name the seam it runs through without pinning a file path. A slice
-admitting workflow machinery through the friction route, new or added to existing machinery, names the friction
+The end-to-end behaviour of this slice; name the seam it runs through without pinning an implementation file path.
+A slice admitting workflow machinery through the friction route, new or added to existing machinery, names the friction
 here and what doing less was tried first: fewer checks, deleted work, or a native feature (the machinery rule
 in the `resume` skill under "4. Plan", which also names the cards that list the machinery they keep). Name each owner
 action the outcome needs, as "Owner gates" in `AGENTS.md` defines one, with any limit written as a limit: a number, an

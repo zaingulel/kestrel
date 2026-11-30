@@ -16,21 +16,13 @@ import { spawn as spawnChild, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, realpathSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, delimiter, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { main, parseReceipt } from '../run-log.mjs';
+import { withoutHostNpm } from './posix-shell.mjs';
 
 const SCRIPT = resolve(dirname(fileURLToPath(import.meta.url)), '../run-log.mjs');
-// The stand-in runner's environment drops the host's npm folders, since on Windows (where Git Bash spells the variable PATH)
-// the host's npm.cmd would meet it; tests that spawn real processes keep them, and the npm-resolution tests set PATH themselves.
-function withoutHostNpm(env) {
-  if (process.platform !== 'win32') return { ...env };
-  const key = Object.keys(env).find((name) => name.toUpperCase() === 'PATH');
-  if (key === undefined) return { ...env };
-  const kept = env[key].split(delimiter).filter((dir) => !['npm.cmd', 'npx.cmd'].some((name) => existsSync(join(dir.replace(/^"(.*)"$/, '$1'), name))));
-  return { ...env, [key]: kept.join(delimiter) };
-}
 const TEST_ENV = { ...process.env };
 delete TEST_ENV.RUN_LOG_RERUN_REASON;
 delete TEST_ENV.RUN_LOG_TEMP;

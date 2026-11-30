@@ -8646,6 +8646,54 @@ test("waiting-menu prints a terminal's one waiting ask and refuses loudly where 
   }
 });
 
+test('1126 the native fallback trusts only the matching Codex handoff', (t) => {
+  const home = temporaryFolder(t, 'herdr-queue-home-');
+  const id = askIdOf(1);
+  const fields = {
+    role: 'job', worktree: join(A, 'job-857'), toolName: 'request_user_input', terminalPid: 2401,
+    terminalCreatedMs: MENU_START - 1000, deadline: MENU_START + 60_000,
+    questions: [{ ...COLOUR, id: 'colour' }],
+  };
+  const answer = { format: 1, askId: id, by: 'panel', answers: { colour: { choices: ['Blue'] } } };
+  const end = { reason: 'sent-to-codex', via: 'panel' };
+  const cases = [
+    { name: 'panel' },
+    { name: 'coordinator', answer: { ...answer, by: 'coordinator' }, end: { ...end, via: 'coordinator' } },
+    { name: 'different source', end: { ...end, via: 'coordinator' } },
+    { name: 'missing answer', missingAnswer: true },
+    { name: 'another ask', answer: { ...answer, askId: askIdOf(2) } },
+    { name: 'multiply linked answer', linkedAnswer: true },
+    { name: 'live waiter', pid: process.pid },
+  ];
+  const observed = {};
+  const at = TAKEN.takenAt;
+  for (const [index, scenario] of cases.entries()) {
+    const terminal = 't' + (index + 1);
+    writeAsk(home, terminal, 1, {
+      fields: { ...fields, pid: scenario.pid ?? GONE_PID },
+      files: { ...(!scenario.missingAnswer && { answer: scenario.answer ?? answer }), taken: TAKEN, end: scenario.end ?? end },
+    });
+    const folder = askFolder(home, terminal, id);
+    if (scenario.linkedAnswer) linkSync(join(folder, 'answer.json'), join(folder, 'staged-answer.json'));
+    utimesSync(join(folder, 'taken.json'), at / 1000, at / 1000);
+    assert.throws(() => waitingMenuIn({ home, terminal, now: () => at }), (error) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /already answered or ended/);
+      observed[scenario.name] = error.message.endsWith('; the relay allows typing into the job');
+      return true;
+    }, scenario.name);
+  }
+  assert.deepEqual(observed, {
+    panel: true,
+    coordinator: true,
+    'different source': false,
+    'missing answer': false,
+    'another ask': false,
+    'multiply linked answer': false,
+    'live waiter': false,
+  });
+});
+
 test('no panel or queue path writes input to a job terminal', {
   skip: process.platform === 'win32' && 'the stand-in commands are shell scripts',
 }, async (t) => {
@@ -8671,9 +8719,9 @@ test('no panel or queue path writes input to a job terminal', {
   const calls = existsSync(record) ? readFileSync(record, 'utf8').split('\n').filter(Boolean) : [];
   for (const call of calls) assert.doesNotMatch(call, /\b(send|keys|interrupt|put|paste|type)\b/, `a queue path reached a terminal: ${call}`);
 
-  // The panel runs only the queue script and no Herdr action that sends input, and neither file names hc or herdr-app as a
-  // program. Both are read through ESLint's parser, so no quoting or spacing hides a call: each call of Herdr's exec or run
-  // has a fixed string first, read whatever its quotes, and a string anywhere naming either program is found as written.
+  // The panel runs only the queue script and no Herdr action that sends input. The queue can read the live terminal for a
+  // Codex answer through one shell-free hc get, with all other terminal program references refused. Parsing both files
+  // lets the check inspect each Herdr exec or run call and program literal regardless of its quotes or spacing.
   // The parser is a development package, which an installed copy may lack: there this check skips and the rest still runs.
   let espree;
   try {
@@ -8700,11 +8748,34 @@ test('no panel or queue path writes input to a job terminal', {
     assert.doesNotMatch(action, /send|input|key|paste|type|text/, `the panel runs ${action}`);
   }
   assert.deepEqual(imports(panel, ['child_process', 'node:child_process']), [], 'the panel starts no process of its own');
-  for (const { imported } of imports(aggregator, ['child_process', 'node:child_process'])) {
+  const childProcesses = imports(aggregator, ['child_process', 'node:child_process']);
+  for (const { imported } of childProcesses) {
     assert.ok(['execFile', 'execFileSync'].includes(imported.name), `queue.mjs starts processes only without a shell, not by ${imported.name}`);
   }
+  const execFileSync = childProcesses.find(({ imported }) => imported.name === 'execFileSync')?.local.name;
+  const terminalReads = [...syntaxNodes(aggregator)].filter((node) => node.type === 'CallExpression'
+    && node.callee.type === 'Identifier' && node.callee.name === execFileSync && fixedText(node.arguments[0]) === 'hc');
+  assert.equal(terminalReads.length, 1, 'the queue has one bounded terminal read');
+  const [program, argv, options] = terminalReads[0].arguments;
+  assert.equal(terminalReads[0].arguments.length, 3);
+  assert.equal(program.type, 'Literal');
+  assert.equal(argv.type, 'ArrayExpression');
+  assert.equal(argv.elements.length, 3);
+  const [verb, terminal, format] = argv.elements;
+  assert.equal(fixedText(verb), 'get');
+  assert.equal(terminal?.type, 'MemberExpression');
+  assert.equal(terminal.computed, false);
+  assert.equal(terminal.optional, false);
+  assert.equal(terminal.object.type === 'Identifier' && terminal.object.name, 'ask');
+  assert.equal(terminal.property.type === 'Identifier' && terminal.property.name, 'terminal');
+  assert.equal(fixedText(format), '--json');
+  assert.equal(options.type, 'ObjectExpression');
+  assert.ok(options.properties.every((property) => property.type === 'Property' && !property.computed
+    && (property.key.type === 'Identifier' ? property.key.name : fixedText(property.key)) !== 'shell'),
+  'the terminal read uses a fixed options object without a shell');
   for (const [file, tree] of [['main.js', panel], ['queue.mjs', aggregator]]) {
     for (const node of syntaxNodes(tree)) {
+      if (node === program) continue;
       const text = node.type === 'Literal' ? node.value : node.type === 'TemplateElement' ? node.value.cooked : null;
       if (typeof text === 'string') assert.doesNotMatch(text, /(^|[\\/])(hc|herdr-app)(\s|$)/, `${file} line ${node.loc.start.line} names a terminal program`);
     }
@@ -8796,6 +8867,367 @@ test('answer-menu accepts and refuses exactly the answers the owner-menu hook ac
   const queue = Object.values(answers).map(({ make, on = QUESTIONS }, index) => queueVerdict(make, on, index + 1));
   assert.deepEqual(hook, expected, 'the hook gives the verdicts the plan states');
   assert.deepEqual(queue, hook, `answer-menu and the hook differ over ${Object.keys(answers).join(' | ')}`);
+});
+
+test('1126 the queue answers a cardless Claude Coordinator question without delivery controls', async (t) => {
+  const home = temporaryFolder(t, 'herdr-queue-home-');
+  const repository = join('/', 'repos', 'palette');
+  const question = {
+    question: 'Which colour do you pick?', header: 'Colour', multiSelect: false,
+    options: [{ label: 'Blue', description: 'The cool one' }, { label: 'Yes, deliver', description: 'Use these words as an answer' }],
+  };
+  const coordinator = {
+    role: 'coordinator', repository, worktree: repository, card: undefined, terminalPid: 2401, terminalCreatedMs: 1_794_999_999_000,
+    questions: [question],
+  };
+  const id = writeAsk(home, 't1', 1, { fields: coordinator });
+  const run = (...args) => spawnSync(process.execPath, [QUEUE, ...args, '--home', home], { encoding: 'utf8' });
+  const invalid = [
+    { role: 'job' },
+    { kind: 'permission', toolName: 'Bash', input: 'npm test', whole: true },
+    { kind: 'plan', toolName: 'ExitPlanMode', plan: 'Ship it.' },
+    { toolName: 'Bash' },
+    { card: '5' },
+    { version: DELIVER_VERSION },
+    { versionUnread: 'a version read failed' },
+    { terminalPid: 0 },
+    { terminalCreatedMs: '1794999999000' },
+  ].map((fields, index) => {
+    const number = index + 2;
+    const at = 't' + number;
+    return { at, id: writeAsk(home, at, number, { fields: { ...coordinator, ...fields } }) };
+  });
+  const listed = run('menus', blockedAt('t1', ...invalid.map(({ at }) => at)));
+  assert.equal(listed.status, 0, listed.stderr);
+  const menus = JSON.parse(listed.stdout);
+  const item = menuItem(menus, id);
+  assert.ok(item, 'the queue lists the valid cardless Coordinator ask: ' + menus.problems.join(' | '));
+  assert.deepEqual({ role: item.role, repository: item.repository, kind: item.kind, toolName: item.toolName, answerable: item.answerable },
+    { role: 'coordinator', repository, kind: 'question', toolName: 'AskUserQuestion', answerable: true });
+  for (const field of ['card', 'version', 'versionUnread']) assert.ok(!Object.hasOwn(item, field), field);
+
+  const answer = (askId) => ({ format: 1, askId, by: 'panel', answers: { 'Which colour do you pick?': { choices: ['Blue'] } } });
+  for (const { at, id: invalidId } of invalid) {
+    assert.equal(menuItem(menus, invalidId), undefined, invalidId);
+    assert.ok(menus.problems.some((line) => line.startsWith('Waiting menu ' + at + '/' + invalidId + ':')), invalidId);
+    const refused = run('answer-menu', at, invalidId, '--answer', JSON.stringify(answer(invalidId)));
+    assert.equal(refused.status, 1, refused.stderr);
+    assert.match(refused.stderr, /no such waiting ask/);
+    assert.ok(!existsSync(join(askFolder(home, at, invalidId), 'answer.json')), invalidId);
+  }
+
+  const merge = queueItem('merge', 5, { repository, decisionCard: 'Ship card 5.' });
+  const host = await itemScene([merge, item], (_program, args) => {
+    if (args[1] !== 'answer-menu') return OK;
+    const result = run(...args.slice(1, -2));
+    return { code: result.status ?? 1, stdout: result.stdout, stderr: result.stderr };
+  });
+  const tree = host.render();
+  const card = cardOf(tree, item.key);
+  assert.match(textOf(card), /\bpalette\b/);
+  assert.match(textOf(card), /\bCoordinator\b/);
+  assert.match(textOf(card), /Which colour do you pick\?/);
+  assert.deepEqual(decisionCards(card), []);
+  assert.ok(itemNames(tree, merge.key).includes('Put aside'), 'the merge still has its own controls');
+  assert.equal(nodesOf(card, 'input').length, 1);
+  for (const choice of ['Blue', 'Yes, deliver']) {
+    const accessible = labelOf(buttonOf(tree, item.key, choice));
+    assert.match(accessible, /\bCoordinator\b/);
+    assert.doesNotMatch(accessible, /\bcard\b/i);
+  }
+
+  await host.click(buttonOf(tree, item.key, 'Blue'));
+  assert.deepEqual(ran(host).filter(({ args }) => args[1] === 'answer-menu'), [queueCall('answer-menu', 't1', id, '--answer', JSON.stringify(answer(id)))]);
+  assert.deepEqual(JSON.parse(readFileSync(join(askFolder(home, 't1', id), 'answer.json'), 'utf8')), answer(id));
+  assert.deepEqual(itemButtons(host.render(), item.key), [], 'the question no longer offers answer controls');
+});
+
+function codexAnswerCommand(t, home) {
+  const env = { ...process.env };
+  const commandCanReadTerminal = process.platform !== 'win32';
+  const terminalFile = join(home, 'terminal.json');
+  const showTerminal = (record) => writeFileSync(terminalFile, JSON.stringify(record));
+  if (commandCanReadTerminal) {
+    const bin = temporaryFolder(t, 'herdr-queue-bin-');
+    const executable = [
+      '#!' + process.execPath,
+      "if (process.argv.slice(2).join(' ') !== 'get t1 --json') process.exit(2);",
+      'process.stdout.write(require("node:fs").readFileSync(' + JSON.stringify(terminalFile) + '));',
+    ].join('\n');
+    writeFileSync(join(bin, 'hc'), executable, { mode: 0o755 });
+    env.PATH = bin + delimiter + (env.PATH ?? '');
+  }
+  const run = (...args) => spawnSync(process.execPath, [QUEUE, ...args, '--home', home], { encoding: 'utf8', env });
+  return { commandCanReadTerminal, showTerminal, run };
+}
+
+function codexJobMenuFixture(t) {
+  const home = temporaryFolder(t, 'herdr-queue-home-');
+  const repository = join('/', 'repos', 'palette');
+  const raw = {
+    address: 't1', state: 'live', pid: 2401, created_ms: 1_794_999_999_000,
+    foreground: { name: 'codex', pid: 2401 }, status: { state: 'working', app: 'codex' },
+  };
+  const terminals = (state) => [{
+    ...terminal('t1', { state, app: 'codex' }, repository), pid: 2401, created_ms: 1_794_999_999_000,
+  }];
+  const { commandCanReadTerminal, showTerminal, run } = codexAnswerCommand(t, home);
+  showTerminal(raw);
+  const answer = (askId) => ({ format: 1, askId, by: 'panel', answers: { 'preview-confirmation': { choices: ['Yes, deliver'] } } });
+  const submit = (askId) => run('answer-menu', 't1', askId, '--answer', JSON.stringify(answer(askId)));
+  const now = Date.now();
+  const ask = {
+    role: 'job', card: '5', repository, worktree: join(repository, '.claude', 'worktrees', 'job-5'),
+    toolName: 'request_user_input', terminalPid: 2401, terminalCreatedMs: 1_794_999_999_000, askedAt: now - 1000, deadline: now + 60_000,
+    questions: [{ id: 'preview-confirmation', question: 'Use this preview?', header: 'Preview', multiSelect: false,
+      options: [{ label: 'Yes, deliver', description: 'Choose these words for the preview' }] }],
+  };
+  const file = (id, name) => join(askFolder(home, 't1', id), name + '.json');
+  const menus = (terminalRecords) => {
+    const result = run('menus', terminalList(terminalRecords));
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  return { home, repository, raw, terminals, commandCanReadTerminal, showTerminal, run, answer, submit, now, ask, file, menus };
+}
+
+test('1126 the queue answers only the current working Codex question', async (t) => {
+  const { home, repository, raw, terminals, commandCanReadTerminal, showTerminal, run, answer, submit, now, ask, file, menus } = codexJobMenuFixture(t);
+  const id = writeAsk(home, 't1', 1, { fields: ask });
+  const key = 'menu:t1/' + id;
+  const askFile = (name) => file(id, name);
+  const read = (state) => menus(terminals(state));
+  assert.equal(menuItem(read('idle'), id)?.answerable ?? false, false);
+  const listed = read('working');
+  const item = menuItem(listed, id);
+  assert.ok(item?.answerable, 'the queue lists the live working Codex question as answerable: ' + listed.problems.join(' | '));
+
+  const merge = queueItem('merge', 5, { repository, decisionCard: 'Ship card 5.' });
+  const decisions = await itemScene([item, merge]);
+  assert.ok(itemNames(decisions.render(), merge.key).includes('Put aside'), 'an ordinary question leaves the same card’s merge controls available');
+
+  const host = await loadPanel((_program, args) => {
+    if (args[1] !== 'menus' && args[1] !== 'answer-menu') return OK;
+    if (args[1] === 'answer-menu' && !commandCanReadTerminal) {
+      writeFileSync(askFile('answer'), JSON.stringify(answer(id)));
+      return OK;
+    }
+    const result = run(...args.slice(1, -2));
+    return { code: result.status ?? 1, stdout: result.stdout, stderr: result.stderr };
+  }, {}, { lifecycle: true });
+  const codexAgent = (status) => ({ ...herdrAgent('t1', status, 1), app: 'codex', program: CODEX, tab_name: 'job 5' });
+  host.terminalList = terminals('idle');
+  host.agentList = [codexAgent('idle')];
+  host.setCache(panelCache([merge]));
+  await host.started();
+  assert.deepEqual(itemNames(host.render(), key), [], 'the published question waits for the working transition');
+
+  host.terminalList = terminals('working');
+  host.agentList = [codexAgent('working')];
+  await host.task(() => host.render());
+  const shown = host.render();
+  assert.deepEqual(commandsRun(host), ['menus', 'menus']);
+  assert.ok(strings(shown).includes('1 need you'));
+  assert.equal(strings(shown).filter((line) => line === 'Use this preview?').length, 1, 'the question appears once');
+  assert.deepEqual(host.agentOrders.at(-1), ['t1']);
+  const choice = buttonOf(shown, key, 'Yes, deliver');
+
+  if (commandCanReadTerminal) {
+    showTerminal({ ...raw, created_ms: raw.created_ms + 1 });
+    const stale = submit(id);
+    assert.equal(stale.status, 1, stale.stderr);
+    assert.ok(!existsSync(askFile('answer')), 'a replacement terminal cannot receive the old answer');
+    showTerminal(raw);
+  }
+
+  await host.click(choice);
+  assert.deepEqual(ran(host).filter(({ args }) => args[1] === 'answer-menu'), [
+    queueCall('answer-menu', 't1', id, '--answer', JSON.stringify(answer(id))),
+  ]);
+  const sealed = readFileSync(askFile('answer'), 'utf8');
+  assert.deepEqual(JSON.parse(sealed), answer(id));
+  assert.deepEqual(itemNames(host.render(), key), []);
+  assert.ok(strings(host.render()).includes('Answer queued'));
+  assert.ok(!strings(host.render()).includes('Sent to Codex'));
+  if (commandCanReadTerminal) {
+    const duplicate = run('answer-menu', 't1', id, '--answer',
+      JSON.stringify({ ...answer(id), answers: { 'preview-confirmation': { text: 'Something else' } } }));
+    assert.equal(duplicate.status, 1, duplicate.stderr);
+    assert.equal(readFileSync(askFile('answer'), 'utf8'), sealed, 'the first answer stays intact');
+  }
+
+  writeFileSync(askFile('end'), JSON.stringify({ reason: 'sent-to-codex', via: 'panel' }));
+  await host.batch(ASKS_FOLDER, [askFile('end')]);
+  const handled = host.render();
+  assert.ok(strings(handled).includes('Running'));
+  assert.ok(strings(handled).includes('Sent to Codex'));
+  assert.ok(!strings(handled).includes('Answer queued'));
+  assert.deepEqual(itemNames(handled, key), []);
+  await host.panel.close();
+
+  for (const [why, { number, ...change }] of Object.entries({
+    expired: { number: 2, deadline: now },
+    'dead waiter': { number: 3, pid: GONE_PID },
+  })) {
+    const invalid = writeAsk(home, 't1', number, { fields: { ...ask, askedAt: now + number, ...change } });
+    assert.equal(menuItem(read('working'), invalid)?.answerable ?? false, false, why);
+    if (commandCanReadTerminal) {
+      const refused = submit(invalid);
+      assert.equal(refused.status, 1, refused.stderr);
+      assert.ok(!existsSync(join(askFolder(home, 't1', invalid), 'answer.json')), why);
+    }
+  }
+});
+
+// new behaviour
+test('1126 the Codex receipt stays sent after terminal replacement', (t) => {
+  const { home, ask, answer, submit, commandCanReadTerminal, terminals, menus, file } = codexJobMenuFixture(t);
+  const id = writeAsk(home, 't1', 1, { fields: ask });
+  if (commandCanReadTerminal) {
+    const accepted = submit(id);
+    assert.equal(accepted.status, 0, accepted.stderr);
+  } else {
+    writeFileSync(file(id, 'answer'), JSON.stringify(answer(id)));
+  }
+  writeFileSync(file(id, 'end'), JSON.stringify({ reason: 'sent-to-codex', via: 'panel' }));
+  const live = terminals('working');
+  const replaced = [{ ...live[0], created_ms: live[0].created_ms + 1 }];
+  const delivery = (records) => menuItem(menus(records), id)?.delivery;
+  assert.deepEqual({
+    live: delivery(live), replaced: delivery(replaced), gone: delivery([]),
+  }, {
+    live: 'sent-to-codex', replaced: 'sent-to-codex', gone: 'sent-to-codex',
+  });
+});
+
+// new behaviour
+test('1126 the Codex queue refuses multiply linked records', (t) => {
+  const { home, ask, answer, submit, commandCanReadTerminal, terminals, menus, file } = codexJobMenuFixture(t);
+  const id = writeAsk(home, 't1', 1, { fields: ask });
+  const read = (askId) => menuItem(menus(terminals('working')), askId);
+  assert.equal(read(id)?.answerable, true, 'the ask is valid before adding another link');
+  linkSync(file(id, 'ask'), join(home, 'linked-ask.json'));
+  const answerable = read(id)?.answerable ?? false;
+  const submitted = commandCanReadTerminal ? submit(id) : undefined;
+  const wroteAnswer = existsSync(file(id, 'answer'));
+
+  const receiptId = askIdOf(2);
+  writeAsk(home, 't1', 2, { fields: { ...ask, askedAt: ask.askedAt + 1 }, files: { answer: answer(receiptId) } });
+  const stagedAnswer = file(receiptId, 'staged-answer');
+  linkSync(file(receiptId, 'answer'), stagedAnswer);
+  assert.equal(read(receiptId)?.delivery, 'queued', 'a staged answer remains queued before the hook records delivery');
+  writeFileSync(file(receiptId, 'end'), JSON.stringify({ reason: 'sent-to-codex', via: 'panel' }));
+  const settledLinkedAnswer = menus(terminals('working'));
+  const sentWithLinkedAnswer = menuItem(settledLinkedAnswer, receiptId)?.delivery === 'sent-to-codex';
+  assert.ok(settledLinkedAnswer.problems.some((problem) => problem.includes(`Waiting menu t1/${receiptId}:`)
+    && problem.includes('answer.json has another link')), 'the linked answer diagnostic names this ask and its extra link');
+  rmSync(stagedAnswer);
+  assert.equal(read(receiptId)?.delivery, 'sent-to-codex', 'a settled single-link answer supports the receipt');
+  linkSync(file(receiptId, 'end'), join(home, 'linked-end.json'));
+  assert.deepEqual({
+    answerable,
+    submission: submitted?.status,
+    wroteAnswer,
+    sentWithLinkedAnswer,
+    sent: read(receiptId)?.delivery === 'sent-to-codex',
+  }, {
+    answerable: false,
+    submission: commandCanReadTerminal ? 1 : undefined,
+    wroteAnswer: false,
+    sentWithLinkedAnswer: false,
+    sent: false,
+  }, submitted?.stderr ?? '');
+});
+
+// new behaviour
+test('1126 the Codex queue refuses tied newest questions', (t) => {
+  const seen = [false, true].map((deadSibling) => {
+    const { home, ask, submit, commandCanReadTerminal, terminals, menus, file } = codexJobMenuFixture(t);
+    const first = writeAsk(home, 't1', 1, { fields: deadSibling ? { ...ask, pid: GONE_PID } : ask });
+    const second = writeAsk(home, 't1', 2, { fields: ask });
+    const listed = menus(terminals('working'));
+    return [first, second].map((id) => ({
+      answerable: menuItem(listed, id)?.answerable ?? false,
+      submission: commandCanReadTerminal ? submit(id).status : undefined,
+      wroteAnswer: existsSync(file(id, 'answer')),
+    }));
+  });
+  const refused = { answerable: false, submission: process.platform === 'win32' ? undefined : 1, wroteAnswer: false };
+  assert.deepEqual(seen, [[refused, refused], [refused, refused]]);
+});
+
+test('1126 the queue uses the Codex Coordinator foreground generation', async (t) => {
+  const home = temporaryFolder(t, 'herdr-queue-home-');
+  const repository = temporaryFolder(t, 'herdr-queue-repository-');
+  const { commandCanReadTerminal, showTerminal, run } = codexAnswerCommand(t, home);
+  const live = {
+    address: 't1', state: 'live', pid: 5180, created_ms: 1_794_999_999_000,
+    foreground: { pid: 6080, name: process.platform === 'win32' ? 'node.exe' : 'codex' },
+    status: { state: 'working', app: 'codex' },
+  };
+  const replaced = { ...live, foreground: { ...live.foreground, pid: 6081 } };
+  const sameOuterPid = { ...replaced, pid: 6080 };
+  const core = ({ status, ...record }) => ({ ...terminal(record.address, status, repository), ...record });
+  const at = Date.now();
+  const question = {
+    role: 'coordinator', card: undefined, repository, worktree: repository, toolName: 'request_user_input',
+    terminalPid: 6080, terminalCreatedMs: 1_794_999_999_000, askedAt: at - 1000, deadline: at + 60_000,
+    questions: [{ id: 'palette', question: 'Use blue?', header: 'Palette', multiSelect: false, options: [{ label: 'Blue', description: 'Cool colours' }] }],
+  };
+  const id = writeAsk(home, 't1', 1, { fields: question });
+  const answer = { format: 1, askId: id, by: 'panel', answers: { palette: { choices: ['Blue'] } } };
+  const relayId = askIdOf(2);
+  writeAsk(home, 't2', 2, { fields: question, files: {
+    answer: { ...answer, askId: relayId, by: 'coordinator' }, end: { reason: 'sent-to-codex', via: 'coordinator' },
+  } });
+  // Keep the relay receipt independently observable even if split-PID admission is broken.
+  const relayed = { ...live, address: 't2', pid: 6080 };
+  const menus = (raw) => {
+    const result = run('menus', terminalList([core(raw), core(relayed)]));
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const valid = menus(live);
+  const stale = menus(replaced);
+  const outer = menus(sameOuterPid);
+  const count = (document) => document.items.filter((item) => item.askId === id && item.answerable).length;
+  assert.deepEqual({
+    liveForeground: count(valid),
+    changedForeground: count(stale),
+    rawPidMatchesOldForeground: count(outer),
+    relayReceipt: menuItem(valid, relayId)?.delivery,
+  }, {
+    liveForeground: 1, changedForeground: 0, rawPidMatchesOldForeground: 0, relayReceipt: 'sent-to-codex',
+  }, valid.problems.join(' | '));
+
+  const host = await loadPanel((_program, args) => {
+    if (args[1] !== 'menus') return OK;
+    const result = run(...args.slice(1, -2));
+    return { code: result.status ?? 1, stdout: result.stdout, stderr: result.stderr };
+  }, {}, { lifecycle: true });
+  host.terminalList = [core(live)];
+  host.agentList = [{ ...herdrAgent('t1', 'working', 1), app: 'codex', program: CODEX, tab_name: 'Coordinator' }];
+  await host.started();
+  const shown = host.render();
+  assert.equal(strings(shown).filter((line) => line === 'Use blue?').length, 1);
+  assert.equal(controlName(buttonOf(shown, 'menu:t1/' + id, 'Blue')), 'Blue');
+  await host.panel.close();
+
+  if (commandCanReadTerminal) {
+    const file = join(askFolder(home, 't1', id), 'answer.json');
+    const submit = () => run('answer-menu', 't1', id, '--answer', JSON.stringify(answer));
+    for (const raw of [replaced, sameOuterPid]) {
+      showTerminal(raw);
+      const refused = submit();
+      assert.equal(refused.status, 1, refused.stderr);
+      assert.match(refused.stderr, /live terminal generation no longer matches/);
+      assert.ok(!existsSync(file), 'the changed foreground cannot receive the old answer');
+    }
+    showTerminal(live);
+    const accepted = submit();
+    assert.equal(accepted.status, 0, accepted.stderr);
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), answer);
+  }
 });
 
 // The coordinator holds only the job's terminal: `waiting-menu` tells it the ask and `answer-menu` built from that output alone

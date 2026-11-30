@@ -24,7 +24,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -33,7 +33,9 @@ import { presentRuntimes } from './runtimes.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const HOOK = join(ROOT, '.claude/hooks/owner-menu.mjs');
+const COORDINATOR_MODULE = join(ROOT, 'scripts', 'lib', 'coordinator.mjs');
 const withoutClaude = !presentRuntimes(ROOT).includes('claude') && 'the settings file names no claude runtime';
+const withoutCoordinator = !existsSync(COORDINATOR_MODULE) && 'the Herdr Coordinator module is absent';
 
 const CARD = '857';
 const TERMINAL = 't7';
@@ -67,7 +69,7 @@ const decided = (decision) => ({ hookSpecificOutput: { hookEventName: 'Permissio
 // A Herdr home and a job worktree for card 857 holding its saved card at HEAD, with the fakes ownerMenu takes. `main` is the
 // job's main checkout, whose git folder the fake git names as the common one until `state.commonDir` holds an error.
 function menuFixture(t, env = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'owner-menu-'));
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'owner-menu-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const home = join(root, 'herdr');
   const main = join(root, 'main');
@@ -388,7 +390,7 @@ test('a deliver answer taken by a hook killed before it printed leaves no end si
 });
 
 // The hook run as Claude Code runs it, with `input` on stdin, in the environment `env` adds to this one's.
-const runHook = (input, env) => spawnSync(process.execPath, [HOOK], { input: JSON.stringify(input), encoding: 'utf8', timeout: 20_000,
+const runHook = (input, env, hook = HOOK) => spawnSync(process.execPath, [hook], { input: JSON.stringify(input), encoding: 'utf8', timeout: 20_000,
   env: Object.fromEntries(Object.entries({ ...process.env, ...env }).filter(([, value]) => value !== undefined)) });
 
 test('the hook wrapper hands PostToolUse to the library, which ends the waiting ask', { skip: withoutClaude }, async (t) => {
@@ -414,4 +416,422 @@ test('the hook wrapper outside a coordinated job prints nothing, stores nothing 
   assert.equal(wire.stdout, '');
   assert.equal(wire.stderr, '');
   assert.ok(!existsSync(join(fx.home, 'data')), 'no ask is stored');
+});
+
+const COORDINATOR_PID = 2401;
+const COORDINATOR_CREATED_MS = 1_794_999_999_000;
+
+const coordinatorTerminal = (address = TERMINAL) => ({
+  address, state: 'live', pid: COORDINATOR_PID, created_ms: COORDINATOR_CREATED_MS, argv: ['claude'],
+  foreground: { name: 'claude', pid: COORDINATOR_PID },
+  status: { app: 'claude-code', kind: 'question', msg: 'answer: a menu', state: 'blocked' },
+});
+const coordinatorRoster = (root) => ({
+  spaces: [{ id: 'spproject1', name: 'project', folder: root, machine: null,
+    tabs: [{ id: 'tbc', name: 'Coordinator', terminals: [{ terminal: TERMINAL }] }] }],
+});
+const blueAnswer = (askId) => ({ format: 1, askId, by: 'panel', answers: { 'Which colour do you pick?': { choices: ['Blue'] } } });
+const blueDecision = decided({ behavior: 'allow', updatedInput: { questions: [COLOUR], answers: { 'Which colour do you pick?': 'Blue' } } });
+
+function coordinatorFixture(t, herdr = true) {
+  const fx = menuFixture(t, { FABRAIK_COORDINATED_JOB: undefined, PRE_APPROVED_RUN_CARD: undefined, FABRAIK_COORDINATED_COORDINATOR: '1' });
+  mkdirSync(join(fx.main, '.agents'), { recursive: true });
+  writeFileSync(join(fx.main, '.agents', 'factory-settings.json'), JSON.stringify({ version: 1, herdr }));
+  const terminal = { ...coordinatorTerminal(), cwd: fx.main };
+  const listing = coordinatorRoster(fx.main);
+  const reply = (value) => ({ code: 0, stdout: JSON.stringify(value), stderr: '' });
+  const herdrApp = async (args) => {
+    assert.deepEqual(args, ['ls']);
+    return reply(listing);
+  };
+  const hc = async (args) => {
+    assert.deepEqual(args, ['get', args[1], '--json']);
+    return reply({ ...terminal, address: args[1] });
+  };
+  return { ...fx, terminal, listing, seams: (steps) => ({ ...fx.seams(steps), herdrApp, hc }) };
+}
+
+test('1126 the Claude Coordinator receives only its own native question answer', { skip: withoutCoordinator }, async (t) => {
+  const fx = coordinatorFixture(t);
+  const input = permissionRequest(fx.main, 'AskUserQuestion', { questions: [COLOUR] });
+  const asked = await waitOn(fx, input, (ask) => [
+    () => writeFileSync(fx.file(ask.id, 'answer.json'), '{"format":1,'),
+    refusedIn(fx, ask),
+    () => fx.answer(ask.id, blueAnswer('0123456789abcdef0123456789abcdef')),
+    refusedIn(fx, ask),
+    () => {
+      assert.deepEqual(fx.json(ask.id, 'rejected.json'), { format: 1, reason: 'the answer names another ask' });
+      fx.answer(ask.id, blueAnswer(ask.id));
+    },
+  ]);
+  assert.ok(asked.id, 'the sole local Claude Coordinator publishes its question');
+  assert.deepEqual(fx.json(asked.id, 'ask.json'), {
+    format: 1, id: asked.id, terminal: 't7', pid: process.pid, worktree: fx.main, kind: 'question', toolName: 'AskUserQuestion',
+    questions: [COLOUR], repository: fx.main, askedAt: START, role: 'coordinator', terminalPid: 2401, terminalCreatedMs: 1_794_999_999_000,
+  });
+  assert.deepEqual(asked.result, blueDecision);
+
+  const post = answered(fx.main, [COLOUR], { 'Which colour do you pick?': 'Blue' });
+  fx.terminal.created_ms += 1;
+  assert.equal(await ownerMenu(post, fx.seams(null)), undefined);
+  assert.ok(!existsSync(fx.file(asked.id, 'end.json')), 'a replacement cannot claim delivery');
+  fx.terminal.created_ms -= 1;
+  const other = answered(fx.main, [LETTERS], { 'Which letters go in?': 'A' });
+  assert.equal(await ownerMenu(other, fx.seams(null)), undefined);
+  assert.ok(!existsSync(fx.file(asked.id, 'end.json')), 'another question cannot end this ask');
+  const jobAsk = 'fedcba9876543210fedcba9876543210';
+  mkdirSync(dirname(fx.file(jobAsk, 'ask.json')));
+  writeFileSync(fx.file(jobAsk, 'ask.json'), JSON.stringify({
+    ...fx.json(asked.id, 'ask.json'), id: jobAsk, card: CARD, askedAt: START + 1,
+    role: undefined, terminalPid: undefined, terminalCreatedMs: undefined,
+  }));
+  assert.equal(await ownerMenu(post, fx.seams(null)), undefined);
+  assert.deepEqual(fx.json(asked.id, 'end.json'), { reason: 'delivered', via: 'panel' });
+  assert.ok(!existsSync(fx.file(jobAsk, 'end.json')), 'the Coordinator event cannot end a job ask');
+
+  const unverified = coordinatorFixture(t);
+  const roster = unverified.listing.spaces[0].tabs[0];
+  const unverifiedInput = permissionRequest(unverified.main, 'AskUserQuestion', { questions: [COLOUR] });
+  for (const addresses of [['t8'], ['t7', 't8']]) {
+    roster.terminals = addresses.map((terminal) => ({ terminal }));
+    assert.equal(await ownerMenu(unverifiedInput, unverified.seams(null)), undefined, addresses.join(', '));
+    assert.ok(!existsSync(join(unverified.home, 'data')), 'the wrong or ambiguous terminal publishes no ask');
+  }
+
+  for (const field of /** @type {const} */ (['pid', 'created_ms'])) {
+    const replaced = coordinatorFixture(t);
+    const replacementInput = permissionRequest(replaced.main, 'AskUserQuestion', { questions: [COLOUR] });
+    const stale = await waitOn(replaced, replacementInput, (ask) => [
+      () => {
+        // Replace the generation while the answer arrives, ahead of the next periodic status read.
+        replaced.terminal[field] += 1;
+        replaced.answer(ask.id, blueAnswer(ask.id));
+      },
+    ]);
+    assert.ok(stale.id, field);
+    assert.equal(stale.result, undefined, field);
+    assert.ok(!existsSync(replaced.file(stale.id, 'taken.json')), field);
+  }
+});
+
+test('1126 the Claude Coordinator leaves permission and plan prompts native', async (t) => {
+  const fx = coordinatorFixture(t);
+  if (!withoutCoordinator) {
+    const question = permissionRequest(fx.main, 'AskUserQuestion', { questions: [COLOUR] });
+    const asked = await waitOn(fx, question, (ask) => [() => fx.answer(ask.id, blueAnswer(ask.id))]);
+    assert.ok(asked.id, 'a question from the same Coordinator publishes an ask');
+    assert.deepEqual(asked.result, blueDecision);
+  }
+
+  const before = fx.asks();
+  for (const prompt of [
+    permissionRequest(fx.main, 'Bash', { command: 'npm test' }),
+    permissionRequest(fx.main, 'ExitPlanMode', { plan: '# Plan\n\nShip it.' }),
+  ]) {
+    assert.equal(await ownerMenu(prompt, fx.seams(null)), undefined, prompt.tool_name);
+    assert.deepEqual(fx.asks(), before, prompt.tool_name);
+  }
+});
+
+// The actual wrapper starts the fixtures on PATH. The first hc read identifies the Coordinator and the
+// next read supplies the owner answer once the hook has published its ask.
+/** @param {ReturnType<typeof coordinatorFixture>} fx @param {(askId: string) => unknown} [answer] */
+function coordinatorHookPath(fx, answer = blueAnswer) {
+  const bin = join(dirname(fx.main), 'bin');
+  mkdirSync(bin);
+  const executable = (name, body) => writeFileSync(join(bin, name), '#!' + process.execPath + '\n' + body, { mode: 0o755 });
+  executable('git', [
+    "const query = process.argv.slice(2).join(' ');",
+    "if (query === 'rev-parse --local-env-vars') process.exit(0);",
+    "if (query !== 'rev-parse --path-format=absolute --git-common-dir') process.exit(2);",
+    'console.log(' + JSON.stringify(join(fx.main, '.git')) + ');',
+  ].join('\n'));
+  executable('herdr-app', [
+    "if (process.argv.slice(2).join(' ') !== 'ls') process.exit(2);",
+    'console.log(' + JSON.stringify(JSON.stringify(fx.listing)) + ');',
+  ].join('\n'));
+  executable('hc', [
+    "if (process.argv.slice(2).join(' ') !== 'get t7 --json') process.exit(2);",
+    "const { existsSync, readdirSync, writeFileSync } = require('node:fs');",
+    "const { join } = require('node:path');",
+    'const store = ' + JSON.stringify(fx.store) + ';',
+    'if (existsSync(store)) for (const askId of readdirSync(store)) {',
+    "  const answer = join(store, askId, 'answer.json');",
+    "  if (!existsSync(answer) && existsSync(join(store, askId, 'ask.json'))) {",
+    '    writeFileSync(answer, JSON.stringify({ ...' + JSON.stringify(answer('')) + ', askId }));',
+    '  }',
+    '}',
+    'console.log(' + JSON.stringify(JSON.stringify(fx.terminal)) + ');',
+  ].join('\n'));
+  return bin;
+}
+
+test('1126 the Claude hook routes only enabled credential-free Coordinator questions', {
+  skip: withoutClaude || (process.platform === 'win32' && 'the controlled PATH uses extensionless executable scripts'),
+}, (t) => {
+  const invoke = (fx, questions, hook = HOOK) => runHook(
+    permissionRequest(fx.main, 'AskUserQuestion', { questions }),
+    { ...fx.seams(null).env, PATH: coordinatorHookPath(fx) },
+    hook,
+  );
+  if (!withoutCoordinator) {
+    const valid = coordinatorFixture(t);
+    const routed = invoke(valid, [COLOUR]);
+    assert.equal(routed.status, 0, routed.stderr);
+    assert.equal(valid.asks().length, 1, 'the wrapper publishes the sole Coordinator question');
+    assert.deepEqual(JSON.parse(routed.stdout), blueDecision);
+  }
+
+  const credential = coordinatorFixture(t);
+  const sensitive = { ...COLOUR, options: [{ ...COLOUR.options[0], description: 'use ghp_abcdefghijklmnopqrstuvwxyz0123456789' }, COLOUR.options[1]] };
+
+  const off = coordinatorFixture(t, false);
+  const offHook = join(off.main, '.claude', 'hooks', 'owner-menu.mjs');
+  mkdirSync(dirname(offHook), { recursive: true });
+  cpSync(HOOK, offHook);
+  cpSync(join(ROOT, 'scripts', 'lib'), join(off.main, 'scripts', 'lib'), {
+    recursive: true, filter: (source) => !source.endsWith('.test.mjs') && source !== COORDINATOR_MODULE,
+  });
+  assert.ok(!existsSync(join(off.main, 'scripts', 'lib', 'coordinator.mjs')));
+
+  for (const { fx, questions, hook } of [{ fx: credential, questions: [sensitive], hook: HOOK }, { fx: off, questions: [COLOUR], hook: offHook }]) {
+    const wire = invoke(fx, questions, hook);
+    assert.equal(wire.status, 0, wire.stderr);
+    assert.equal(wire.stdout, '');
+    assert.deepEqual(fx.asks(), []);
+  }
+});
+
+const CODEX_HOOK = join(ROOT, '.codex', 'hooks', 'owner-menu.mjs');
+const withoutCodex = !presentRuntimes(ROOT).includes('codex') && 'the settings file names no codex runtime';
+const codexQuestions = [
+  { id: 'primary-palette', header: 'Primary', question: 'Which palette?', options: [{ label: 'Blue', description: 'Cool colours' }] },
+  { id: 'backup-palette', header: 'Backup', question: 'Which palette?', options: [{ label: 'Red', description: 'Warm colours' }] },
+];
+const codexInput = (cwd, questions = codexQuestions) => ({
+  session_id: '78ff8bfc-d56c-474f-adde-3a58a0e67124', cwd, hook_event_name: 'PreToolUse',
+  transcript_path: join(cwd, 'sessions', '2026', '11', '27', 'rollout-2026-11-27T21-01-00-78ff8bfc-d56c-474f-adde-3a58a0e67124.jsonl'),
+  turn_id: '01a211f4-d483-796c-b11f-735e1f7f7bbf', tool_use_id: 'call-preview-question',
+  tool_name: 'request_user_input', tool_input: { questions },
+});
+const codexAnswer = (askId) => ({
+  format: 1, askId, by: 'panel', answers: { 'primary-palette': { choices: ['Blue'] }, 'backup-palette': { text: 'Pale green, please' } },
+});
+const codexDecision = { hookSpecificOutput: {
+  hookEventName: 'PreToolUse',
+  permissionDecision: 'deny',
+  permissionDecisionReason: 'Owner answered in Fabraik Queue: {"answers":{"primary-palette":{"answers":["Blue"]},"backup-palette":{"answers":["Pale green, please"]}}}',
+} };
+
+function codexMenuFixture(t, role) {
+  const fx = coordinatorFixture(t);
+  const job = role === 'job';
+  const cwd = job ? fx.worktree : fx.main;
+  const writes = [];
+  const woken = [];
+  const status = { app: 'codex', state: 'working' };
+  Object.assign(fx.terminal, { argv: ['codex', '--no-daemon'], foreground: { name: 'codex', pid: 2401 }, status });
+  const calls = fx.seams(null);
+  const hc = async (args) => {
+    if (args[0] === 'send') {
+      assert.equal(fx.asks().length, 1, 'the question was published before the wake');
+      woken.push(args);
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    return calls.hc(args);
+  };
+  const seams = (steps) => ({
+    ...fx.seams(steps), hc,
+    env: job ? { ...calls.env, FABRAIK_COORDINATED_JOB: '1', FABRAIK_COORDINATED_COORDINATOR: undefined, PRE_APPROVED_RUN_CARD: CARD } : calls.env,
+    identifyCodex: async (input, scope) => {
+      assert.equal(input.tool_use_id, 'call-preview-question');
+      assert.deepEqual(scope, { root: fx.main, terminal: 't7' });
+      return { role, repository: fx.main, terminal: 't7', terminalPid: fx.terminal.pid, terminalCreatedMs: fx.terminal.created_ms,
+        ...(job && { card: CARD, worktree: fx.worktree }) };
+    },
+    wakeJobQuestion: withoutCoordinator ? undefined : async () => {
+      fx.listing.spaces[0].tabs[0].terminals = [{ terminal: 't9' }];
+      const { wakeCoordinator } = await import('./coordinator.mjs');
+      await wakeCoordinator({ root: fx.main, herdrApp: calls.herdrApp, hc, print: () => {}, ...{ jobQuestion: true } });
+    },
+    writeCodexDecision: async (decision) => { writes.push(decision); },
+  });
+  return { ...fx, cwd, seams, writes, woken };
+}
+
+test('1126 Codex returns the queue answer to the exact native question', async (t) => {
+  const observed = [];
+  for (const role of ['job', 'coordinator']) {
+    const fx = codexMenuFixture(t, role);
+    const input = codexInput(fx.cwd);
+    const by = role === 'job' ? 'coordinator' : 'panel';
+    let stagedLink = false;
+    const waited = await waitOn(fx, input, (ask) => [
+      () => {
+        fx.answer(ask.id, { ...codexAnswer(ask.id), answers: { 'Which palette?': { choices: ['Blue'] } } });
+      },
+      refusedIn(fx, ask),
+      () => {
+        fx.answer(ask.id, { ...codexAnswer(ask.id), by });
+        if (by !== 'panel') return;
+        try {
+          linkSync(fx.file(ask.id, 'answer.json'), fx.file(ask.id, 'answer.json.staged.tmp'));
+          stagedLink = true;
+        } catch (error) {
+          const { code } = /** @type {NodeJS.ErrnoException} */ (error);
+          if (!['EPERM', 'ENOTSUP', 'EOPNOTSUPP'].includes(code ?? '')) throw error;
+          t.diagnostic('The fixture filesystem does not support the atomic publication hard link.');
+        }
+      },
+      () => {
+        if (stagedLink) {
+          assert.deepEqual(fx.writes, [], 'nothing is written while the staged link exists');
+          assert.ok(!existsSync(fx.file(ask.id, 'taken.json')), 'the staged link cannot be taken');
+          unlinkSync(fx.file(ask.id, 'answer.json.staged.tmp'));
+          return;
+        }
+        fx.state.clock = START + 86_340_000;
+      },
+    ]).catch((error) => ({ id: fx.asks()[0], hookError: /** @type {Error} */ (error).message }));
+    assert.ok(waited.id, 'the verified Codex ' + role + ' publishes its native question');
+    if (stagedLink) {
+      assert.ok(!existsSync(fx.file(waited.id, 'answer.json.staged.tmp')), 'the staged link is removed before the hook returns');
+    }
+    const record = fx.json(waited.id, 'ask.json');
+    assert.deepEqual({
+      repository: record.repository, role: record.role, terminal: record.terminal, terminalPid: record.terminalPid,
+      terminalCreatedMs: record.terminalCreatedMs, worktree: record.worktree, card: record.card,
+      options: record.questions.map(({ id, header, question, options }) => ({ id, header, question, options })),
+    }, {
+      repository: fx.main, role, terminal: 't7', terminalPid: 2401, terminalCreatedMs: 1_794_999_999_000,
+      worktree: fx.cwd, card: role === 'job' ? '857' : undefined, options: codexQuestions,
+    });
+    assert.equal(record.deadline, START + 86_340_000);
+    assert.ok(!Object.hasOwn(record, 'version') && !Object.hasOwn(record, 'versionUnread'));
+    observed.push({
+      role,
+      multiSelect: record.questions.map((question) => question.multiSelect),
+      output: fx.writes,
+      receipt: existsSync(fx.file(waited.id, 'end.json')) ? fx.json(waited.id, 'end.json') : undefined,
+      hookError: 'hookError' in waited ? waited.hookError : undefined,
+    });
+    assert.deepEqual(fx.woken, role === 'job' && !withoutCoordinator ? [['send', 't9', 'A job is waiting for an answer in the queue.']] : []);
+  }
+
+  const relayedDecision = { hookSpecificOutput: {
+    ...codexDecision.hookSpecificOutput,
+    permissionDecisionReason: codexDecision.hookSpecificOutput.permissionDecisionReason.replace(
+      'Owner answered in Fabraik Queue: ', 'Coordinator relayed an answer in Fabraik Queue: ',
+    ),
+  } };
+  assert.deepEqual(observed, [
+    { role: 'job', multiSelect: [false, false], output: [relayedDecision], receipt: { reason: 'sent-to-codex', via: 'coordinator' }, hookError: undefined },
+    { role: 'coordinator', multiSelect: [false, false], output: [codexDecision], receipt: { reason: 'sent-to-codex', via: 'panel' }, hookError: undefined },
+  ]);
+
+  const refused = codexMenuFixture(t, 'job');
+  const credential = { ...codexQuestions[0], options: [{ label: 'Blue', description: 'use ghp_abcdefghijklmnopqrstuvwxyz0123456789' }] };
+  for (const input of [
+    { ...codexInput(refused.cwd), agent_id: 'agent-subtask', agent_type: 'explorer' },
+    codexInput(refused.cwd, [credential]),
+    codexInput(refused.cwd, [{ ...codexQuestions[0], id: 'ghp_abcdefghijklmnopqrstuvwxyz0123456789' }]),
+  ]) {
+    await ownerMenu(input, refused.seams(null));
+    assert.deepEqual(refused.asks(), [], 'a child or credential-bearing question publishes nothing');
+    assert.deepEqual(refused.writes, []);
+    assert.deepEqual(refused.woken, []);
+  }
+
+  for (const reason of ['replaced', 'expired']) {
+    const fx = codexMenuFixture(t, 'coordinator');
+    const waited = await waitOn(fx, codexInput(fx.cwd), (ask) => [() => {
+      if (reason === 'replaced') fx.terminal.created_ms += 1;
+      else fx.state.clock = START + 86_340_000;
+      fx.answer(ask.id, codexAnswer(ask.id));
+    }]);
+    assert.ok(waited.id, reason);
+    assert.deepEqual(fx.writes, [], reason);
+    const end = existsSync(fx.file(waited.id, 'end.json')) && fx.json(waited.id, 'end.json');
+    assert.notDeepEqual(end, { reason: 'sent-to-codex', via: 'panel' }, reason);
+  }
+});
+
+// new behaviour
+test('1126 Codex questions work through a linked Herdr home', async (t) => {
+  const fx = codexMenuFixture(t, 'coordinator');
+  mkdirSync(fx.home);
+  const linkedHome = join(dirname(fx.home), 'linked-herdr');
+  symlinkSync(fx.home, linkedHome, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(realpathSync(linkedHome), fx.home);
+  const linked = { ...fx, seams: (steps) => {
+    const seams = fx.seams(steps);
+    return { ...seams, env: { ...seams.env, HERDR_APP_HOME: linkedHome } };
+  } };
+  const { id } = await waitOn(linked, codexInput(fx.cwd), (ask) => [() => fx.answer(ask.id, codexAnswer(ask.id))]);
+  assert.deepEqual({
+    decision: fx.writes,
+    receipt: id && fx.json(id, 'end.json'),
+  }, {
+    decision: [codexDecision],
+    receipt: { reason: 'sent-to-codex', via: 'panel' },
+  });
+});
+
+test('1126 the Codex hook requires enabled Herdr question routing', {
+  skip: withoutCodex || (process.platform === 'win32' && 'the controlled PATH uses extensionless executable scripts'),
+}, (t) => {
+  const invoke = ({ herdr = true, optionalModule = !withoutCoordinator, wrapped = false, thread } = /** @type {{ herdr?: boolean, optionalModule?: boolean, wrapped?: boolean, thread?: string }} */ ({})) => {
+    const fx = codexMenuFixture(t, 'coordinator');
+    const original = fx.seams(null).env;
+    if (wrapped) Object.assign(fx.terminal, {
+      pid: 190,
+      argv: ['/usr/bin/bash', '-ic', "'/usr/bin/env' 'FABRAIK_COORDINATED_COORDINATOR=1' 'codex' '--no-daemon'"],
+      foreground: { name: 'codex', pid: 331, cwd: fx.main, argv: ['codex', '--no-daemon'] },
+    });
+    if (!herdr) writeFileSync(join(fx.main, '.agents', 'factory-settings.json'), JSON.stringify({ version: 1, herdr: false }));
+
+    // Preserve the exact missing-entry error while the wrapper is still absent from the preimplementation tree.
+    let hook = CODEX_HOOK;
+    if (existsSync(CODEX_HOOK)) {
+      hook = join(fx.main, '.codex', 'hooks', 'owner-menu.mjs');
+      mkdirSync(dirname(hook), { recursive: true });
+      cpSync(CODEX_HOOK, hook);
+      cpSync(join(ROOT, 'scripts', 'lib'), join(fx.main, 'scripts', 'lib'), {
+        recursive: true, filter: (path) => !path.endsWith('.test.mjs') && (optionalModule || path !== COORDINATOR_MODULE),
+      });
+      assert.equal(existsSync(join(fx.main, 'scripts', 'lib', 'coordinator.mjs')), optionalModule);
+    }
+
+    return { fx, wire: runHook(codexInput(fx.main), { ...original, CODEX_THREAD_ID: thread, PATH: coordinatorHookPath(fx, codexAnswer) }, hook) };
+  };
+
+  if (!withoutCoordinator) {
+    const { fx: on, wire: routed } = invoke();
+    assert.equal(routed.status, 0, routed.stderr);
+    assert.equal(on.asks().length, 1, 'the wrapper publishes the enabled Coordinator question');
+    assert.deepEqual(JSON.parse(routed.stdout), codexDecision);
+    assert.deepEqual(on.json(on.asks()[0], 'end.json'), { reason: 'sent-to-codex', via: 'panel' });
+  }
+
+  for (const options of [
+    { herdr: false, optionalModule: false },
+    ...(!withoutCoordinator ? [{ herdr: false, optionalModule: true }] : []),
+    { thread: 'd5f5b050-364c-4c87-b7bf-1539dcbc2dc9' },
+  ]) {
+    const { fx: off, wire: fallback } = invoke(options);
+    assert.equal(fallback.status, 0, fallback.stderr);
+    assert.equal(fallback.stderr, '');
+    assert.equal(fallback.stdout, '');
+    assert.ok(!existsSync(join(off.home, 'data')), 'disabled routing or a conflicting thread leaves the question in its own tab');
+  }
+
+  if (!withoutCoordinator) {
+    const { fx: wrapped, wire: reply } = invoke({ wrapped: true });
+    assert.equal(reply.status, 0, reply.stderr);
+    assert.equal(wrapped.asks().length, 1, 'the shell-wrapped Coordinator publishes the native question when its live foreground differs');
+    const askId = wrapped.asks()[0];
+    assert.equal(wrapped.json(askId, 'ask.json').terminalPid, 331);
+    assert.deepEqual(JSON.parse(reply.stdout), codexDecision);
+    assert.deepEqual(wrapped.json(askId, 'end.json'), { reason: 'sent-to-codex', via: 'panel' });
+  }
 });

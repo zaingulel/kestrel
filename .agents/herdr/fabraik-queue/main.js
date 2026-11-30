@@ -1,8 +1,7 @@
-// The Fabraik queue panel. Its own view is the inbox, drawn live from Herdr's agent list: each session blocked on the
-// owner under Needs you, with the waiting menu its job asked and that menu's answers, and each working session under
-// Running, each with Open, which selects its space, tab and pane. The inbox reads the waiting menus with `queue.mjs menus`
-// and Herdr's terminal list at start-up, at each batch of changes under the ask folder and whenever the set of blocked
-// sessions changes, never on a timer and never from the tracker; a deliver menu offers its yes only where the saved queue
+// The Fabraik queue panel. Its inbox draws blocked sessions and working Codex sessions with verified pending questions
+// under Needs you, and other working sessions under Running. Open selects the session's space, tab and pane. The inbox
+// reads `queue.mjs menus` with Herdr's terminal list at start-up, when ask files change and when a session enters or leaves
+// an answerable state, never on a timer or from the tracker. A deliver menu offers its yes only where the saved queue
 // `queue.mjs refresh` wrote holds the decision card of the version its job asked about, else the control that opens
 // Decisions to read it. `queue.mjs` beside this file builds that saved queue, which the views draw. Nothing here reads the
 // tracker on a timer: each overlay view runs `queue.mjs refresh` once as it opens and again at each press of its Refresh control
@@ -74,8 +73,8 @@ const KIND_ROLES = {
   suggested: "accent",
 };
 const SEND_LABEL = "Send answer";
-// A waiting menu: a job at one of Claude's menus (queue.mjs `menu` items). The deliver question and the labels of a permission
-// prompt and a plan repeat scripts/lib/owner-menu.mjs, which this panel cannot import.
+// Waiting menus and native questions are queue.mjs `menu` items. The Claude deliver, permission and plan labels repeat
+// scripts/lib/owner-menu.mjs, which this panel cannot import.
 const DELIVER_APPROVE = "Yes, deliver";
 const DELIVER_CHIP = "Awaiting your yes";
 const MENU_LABELS = { permission: ["Allow once", "Deny"], plan: ["Approve plan", "Keep planning"] };
@@ -93,9 +92,6 @@ const MENU_VERSION_UNREAD = "The job could not read the version it asked about";
 const READ_IN_DECISIONS = "Read it in Decisions";
 // A waiting menu whose ask could not read its job's repository is grouped in the Decisions view under this heading.
 const PROJECT_UNREAD = "Project not read";
-const MENU_SENT = "Sent; waiting for the job to take it";
-const MENU_DELIVERED = "Delivered to the job";
-const NO_UNDO_MENU = "No Undo: the job may already have acted, so correct it in its tab";
 const NEXT_READ = "; the queue confirms on its next read";
 const RECEIPTS = {
   dismissed: "Dismissed",
@@ -243,40 +239,46 @@ const clock = (iso) => { const at = new Date(iso); return `${twoDigits(at.getHou
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const datedClock = (at) => { const day = new Date(at); return `${day.getDate()} ${MONTHS[day.getMonth()]}, ${clock(at)}`; };
 const plural = (count, unit) => `${count} ${unit}${count === 1 ? "" : "s"}`;
-const cardRef = (item) => (item.category === "menu" ? `card ${item.card}` : `${folderName(item.repository)} card ${item.card}`);
+const isCoordinatorMenu = (item) => item.category === "menu" && item.role === "coordinator";
+const isCodexMenu = (item) => item?.category === "menu" && item.toolName === "request_user_input";
+const menuSession = (item) => (isCoordinatorMenu(item) ? "Coordinator" : "job");
+const menuRecipient = (item) => (isCoordinatorMenu(item) ? `${folderName(item.repository)} Coordinator` : `card ${item.card}`);
+const cardRef = (item) => (item.category === "menu" ? menuRecipient(item) : `${folderName(item.repository)} card ${item.card}`);
 const firstLine = (text) => text.split("\n").map(oneLine).find(Boolean) ?? "";
 // The key a mark and a draft are kept by: the item as drawn, at the version the owner saw.
 const versioned = (item) => `${item.key}@${item.version ?? item.askId}`;
 const sameKeys = (a, b) => a.size === b.size && [...a].every((key) => b.has(key));
 const localDate = () => new Date().toDateString();
-// The questions a waiting menu asks as the panel draws them: Claude's own, or the one choice of a permission prompt or a plan.
+// A waiting menu draws its own questions or one synthetic question for a Claude permission prompt or plan.
 // A permission prompt offers Allow once only where the panel shows its call whole, as the hook allows only then.
 const menuForm = (item) => (item.kind === "question" ? item.questions
   : [{ question: item.kind, header: item.kind, multiSelect: false, options: MENU_LABELS[item.kind]
     .filter((label) => !(item.kind === "permission" && item.whole !== true && label === "Allow once")).map((label) => ({ label })) }]);
-// A deliver menu is any question menu a question of which offers Yes, deliver, as the hook classifies it; the version check
-// then decides whether the yes is offered, so a layout the hook could not record offers none.
-const isDeliver = (item) => item.category === "menu" && item.kind === "question"
+// A Claude job's deliver question needs a matching delivery version before the yes is offered.
+const isDeliver = (item) => item.category === "menu" && !isCoordinatorMenu(item) && !isCodexMenu(item) && item.kind === "question"
   && item.questions.some((q) => q.options.some((option) => option.label === DELIVER_APPROVE));
 // A menu with one single-select question is answered by one press on a choice; any other is answered by one send.
 const isSimple = (item) => menuForm(item).length === 1 && !menuForm(item)[0].multiSelect;
-const menuDraftKey = (item, index) => `${versioned(item)}#${index}`;
+const menuDraftKey = (item, index) => `${versioned(item)}#${isCodexMenu(item) ? item.questions[index].id : index}`;
 const menuTitle = (item) => (item.kind === "question" ? item.questions[0].header : item.kind === "permission" ? item.toolName : "Plan");
 const menuLine = (item) => (item.kind === "question" ? item.questions[0].question : item.kind === "permission" ? `Wants to run ${item.toolName}` : "Plan ready");
 const titleOf = (item) => (item.category === "menu" ? menuTitle(item) : item.title);
 // The merge of a waiting menu's own repository and card, none where its repository was not read: the hook records the card
 // as the string the job's mark holds.
-const mergeOf = (items, menu) => (menu.repository === undefined ? undefined
+const mergeOf = (items, menu) => (isCoordinatorMenu(menu) || menu.repository === undefined ? undefined
   : items.find((found) => found.category === "merge" && found.repository === menu.repository && found.card === Number(menu.card)));
 // Whether a deliver menu's job asked about the version `merge` shows: its head and its saved files' identities.
 const askedAbout = (merge, menu) => merge !== undefined && menu.version !== undefined
   && merge.head === menu.version.head && merge.identity === menu.version.identity;
-// Whether a waiting menu of the merge's repository and card is listed, which is then the one place to answer it.
-const hasMenu = (items, merge) => items.some((found) => found.category === "menu" && found.repository === merge.repository && Number(found.card) === merge.card);
+// A matching Claude job menu takes the place of the merge's answer controls.
+const hasMenu = (items, merge) => items.some((found) => found.category === "menu" && !isCoordinatorMenu(found) && !isCodexMenu(found)
+  && found.repository === merge.repository && Number(found.card) === merge.card);
 // The record `answer-menu` writes: `entries` hold, for each question of the form, its `choices` and its `text`.
 function menuAnswer(item, entries) {
   const base = { format: 1, askId: item.askId, by: "panel" };
-  if (item.kind === "question") return { ...base, answers: Object.fromEntries(item.questions.map((q, index) => [q.question, entries[index]])) };
+  if (item.kind === "question") return { ...base, answers: Object.fromEntries(item.questions.map((q, index) => [
+    isCodexMenu(item) ? q.id : q.question, entries[index],
+  ])) };
   const [{ choices, text }] = entries;
   return { ...base, ...(text === undefined ? { choice: choices[0] } : { text }) };
 }
@@ -290,14 +292,14 @@ const problemTexts = ({ problems, items }) => [
   ...items.filter((item) => item.category === "problem").map((item) => `${folderName(item.repository)}: ${item.problem}`),
 ];
 
-// The terminal list a refresh reads the waiting menus' terminal states from, as its one argument: each herdr-core terminal's address and
-// status report state, or why the app could not give the list. Only these fields go, keeping the argument small; a
-// terminal without a report key keeps none, so queue.mjs refuses the list.
-function terminalList() {
+// The queue receives the status used by Claude menus, plus the minimal generation evidence for Codex questions.
+function menuTerminalReports() {
   try {
-    return JSON.stringify(terminals().map(({ address, report }) => ({ address, report: report && { state: report.state } })));
+    return terminals().map(({ address, report, pid, foreground, created_ms, state }) => report?.app === "codex"
+      ? { address, report: { state: report.state, app: report.app }, pid, foreground: foreground && { pid: foreground.pid }, created_ms, state }
+      : { address, report: report && { state: report.state } });
   } catch (error) {
-    return JSON.stringify({ unread: String(/** @type {{ message?: string } | null} */ (error)?.message ?? error) });
+    return { unread: String(/** @type {{ message?: string } | null} */ (error)?.message ?? error) };
   }
 }
 
@@ -314,8 +316,18 @@ function inboxAgents() {
     unreadable: list.length - readable.length,
   };
 }
-// The blocked sessions' addresses as one text, so two sets compare as equal.
-const blockedKey = (blocked) => blocked.map((agent) => agent.address).sort().join("\n");
+const workingCodexAgent = (agent) => agent.app === "codex" && agent.status === "working";
+
+// An ask may be published before its session reports working. A replaced session can reuse its address.
+function menuReadKey({ blocked, running }, reports) {
+  return JSON.stringify([
+    blocked.map((agent) => agent.address).sort(),
+    running.filter(workingCodexAgent).map(({ address }) => {
+      const terminal = reports.find((entry) => entry.address === address);
+      return [address, terminal?.pid, terminal?.foreground?.pid, terminal?.created_ms, terminal?.state, terminal?.report?.state];
+    }).sort(),
+  ]);
+}
 
 // What a run of `queue.mjs menus` printed, as `{ menus }`, the `{ items, problems }` it read, each item a waiting menu with
 // the fields the inbox finds it by, or `{ failure }`, why the panel cannot read it.
@@ -420,7 +432,7 @@ function waitedText(item) {
   return `waiting since ${isToday(item.askedAt) ? clock(item.askedAt) : datedClock(item.askedAt)}`;
 }
 
-// The kind chip, the folder and card, and its wait time, which lead a row and an open card.
+// The kind chip, the item's reference and its wait time, which lead a row and an open card.
 function cardHeading(t, item) {
   return h_flex().items_center().gap(8).child(kindChip(t, item, false))
     .child(h_flex().text_size(11).text_color(t.muted).child(div().child(cardRef(item))).child(div().child(`, ${waitedText(item)}`)));
@@ -1092,7 +1104,7 @@ export default class Queue extends View {
     this.mergedExpanded = false;
     this.mergedMore = null;
     // The inbox's waiting menus: what the latest `queue.mjs menus` read printed (null before one lands or where it failed),
-    // why the latest read or a watch failed, the blocked sessions the latest read was given (null before the first), whether
+    // why the latest read or a watch failed, the eligible sessions the latest read was given (null before the first), whether
     // a read runs and whether a change during it asks for one more; and the watches it keeps, which `close` cancels.
     /** @type {{ items: any[], problems: any[] } | null} */
     this.menus = null;
@@ -1101,7 +1113,7 @@ export default class Queue extends View {
     /** @type {string | null} */
     this.watchFailure = null;
     /** @type {string | null} */
-    this.menusBlocked = null;
+    this.menusReadKey = null;
     this.menusReading = false;
     this.menusAgain = false;
     /** @type {Set<Handle>} */
@@ -1125,17 +1137,16 @@ export default class Queue extends View {
     for (const watch of this.watches) watch.cancel();
   }
 
-  // Reads the waiting menus with `queue.mjs menus` and Herdr's terminal list, noting the blocked sessions it was given. A read
-  // asked for while one runs runs once that one ends, since that one may have begun before the change.
-  readAsks(cx) {
+  // A second request during a read runs after it, to observe a change the first request might have missed.
+  readAsks(cx, inbox = inboxAgents(), reports = menuTerminalReports()) {
     if (this.menusReading) {
       this.menusAgain = true;
       return;
     }
     this.menusReading = true;
-    this.menusBlocked = blockedKey(inboxAgents().blocked);
+    this.menusReadKey = menuReadKey(inbox, Array.isArray(reports) ? reports : []);
     cx.spawn(async (cx) => {
-      const { failure, stdout } = await this.run("menus", terminalList());
+      const { failure, stdout } = await this.run("menus", JSON.stringify(reports));
       const read = failure === null ? readMenusOutput(stdout) : { failure };
       this.menusFailure = read.failure ?? null;
       this.menus = read.menus ?? null;
@@ -1316,7 +1327,7 @@ export default class Queue extends View {
     if (this.refreshing) return;
     this.refreshing = true;
     cx.spawn(async (cx) => {
-      this.refreshFailure = (await this.run("refresh", terminalList())).failure;
+      this.refreshFailure = (await this.run("refresh", JSON.stringify(menuTerminalReports()))).failure;
       if (this.refreshFailure !== null) this.boardMoved = null;
       await this.load();
       this.readMerges(cx);
@@ -1781,7 +1792,7 @@ export default class Queue extends View {
     const send = item.category === "menu" ? (cx) => this.sendMenu(item, this.menuEntries(item), SEND_LABEL, cx) : (cx) => this.send(item, cx);
     return h_flex().w_full().items_stretch().gap(6)
       .child(this.answerInput(t, key, label))
-      .child(pressedBy(Button.new(`fabraik-queue-answer-${item.key}`).accessibility_label(`Send answer for card ${item.card}`).w(28).flex_none()
+      .child(pressedBy(Button.new(`fabraik-queue-answer-${item.key}`).accessibility_label(`Send answer for ${menuRecipient(item)}`).w(28).flex_none()
         .flex().items_center().justify_center().rounded(6).border_1().border_color(t.border)
         .focus((s) => s.border_color(t.foreground)).disabled(off), inert ? null : (_event, cx) => send(cx))
         .when(!off && !inert, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)))
@@ -1845,16 +1856,22 @@ export default class Queue extends View {
   // the approving one solid, beside the answer box; several questions or a multi-select: a group of toggles and a box for
   // each question and one Send answers. Where it was sent or could not be delivered, the line saying so.
   menuResponses(item, t, local) {
+    const session = menuSession(item);
     if (item.delivery === "undelivered") {
       const words = item.words === undefined ? "" : ` Your answer: ${item.words}.`;
-      return { lines: [problemLine(t, `Not delivered: ${item.cause}.${words} Answer in the job's tab or send again.`)], buttons: [local("dismiss", "Dismiss", RECEIPTS.dismissed)] };
+      return { lines: [problemLine(t, `Not delivered: ${item.cause}.${words} Answer in the ${session}'s tab or send again.`)], buttons: [local("dismiss", "Dismiss", RECEIPTS.dismissed)] };
     }
-    if (item.delivery === "sent" || this.sent.has(item.askId)) return { lines: [mutedLine(t, MENU_SENT)], buttons: [] };
+    if (item.delivery === "sent-to-codex") return { lines: [mutedLine(t, "Sent to Codex")], buttons: [] };
+    if (item.delivery === "queued" || item.delivery === "sent" || this.sent.has(item.askId)) {
+      return { lines: [mutedLine(t, isCodexMenu(item) ? "Answer queued" : `Sent; waiting for the ${session} to take it`)], buttons: [] };
+    }
     if (!item.answerable) return { lines: [], buttons: [] };
     const form = menuForm(item);
-    const approving = (form[0].options.find((option) => APPROVING.includes(option.label)) ?? form[0].options[0]).label;
+    const preferred = isCoordinatorMenu(item) || isCodexMenu(item) ? undefined : form[0].options.find((option) => APPROVING.includes(option.label));
+    const approving = (preferred ?? form[0].options[0]).label;
+    const recipient = menuRecipient(item);
     const choice = ({ label }, index) => this.response(t, item, `choice-${index}`, label,
-      (_event, cx) => this.sendMenu(item, [{ choices: [label] }], label, cx), label === approving).accessibility_label(`${label} for card ${item.card}`);
+      (_event, cx) => this.sendMenu(item, [{ choices: [label] }], label, cx), label === approving).accessibility_label(`${label} for ${recipient}`);
     if (isDeliver(item)) {
       const merge = mergeOf(this.cachedItems(), item);
       if (!askedAbout(merge, item)) {
@@ -1870,12 +1887,13 @@ export default class Queue extends View {
     }
     if (!isSimple(item)) {
       const complete = this.menuEntries(item).every((entry) => Object.keys(entry).length > 0);
+      const send = this.response(t, item, "send", MENU_SEND_ALL, (_event, cx) => this.sendMenu(item, this.menuEntries(item), MENU_SEND_ALL, cx), true, !complete);
       return {
         lines: form.map((q, index) => this.menuGroup(t, item, q, menuDraftKey(item, index))),
-        buttons: [this.response(t, item, "send", MENU_SEND_ALL, (_event, cx) => this.sendMenu(item, this.menuEntries(item), MENU_SEND_ALL, cx), true, !complete)],
+        buttons: [send.when(isCoordinatorMenu(item) || isCodexMenu(item), (el) => el.accessibility_label(`${MENU_SEND_ALL} for ${recipient}`))],
       };
     }
-    const label = `Other answer for card ${item.card}`;
+    const label = `Other answer for ${recipient}`;
     return {
       lines: [div().child(label), this.answerBox(t, item, label, menuDraftKey(item, 0))],
       buttons: form[0].options.map(choice),
@@ -1889,7 +1907,7 @@ export default class Queue extends View {
     const picked = this.chosen.get(key) ?? new Set();
     const toggle = ({ label }, index) => {
       const on = picked.has(label);
-      return Toggle.new(`fabraik-queue-choice-${index}-${key}`).pressed(on).disabled(off).accessibility_label(`${label} for card ${item.card}`)
+      return Toggle.new(`fabraik-queue-choice-${index}-${key}`).pressed(on).disabled(off).accessibility_label(`${label} for ${menuRecipient(item)}`)
         .h(24).min_w(24).px(8).flex().items_center().rounded(6).border_1().border_color(on ? t.accent : t.muted)
         .focus((s) => s.border_color(t.foreground)).text_color(off ? t.dim : t.foreground)
         .when(on, (el) => el.bg(t.accent + CHIP_ALPHA))
@@ -1903,7 +1921,7 @@ export default class Queue extends View {
       .when(q.multiSelect, (el) => el.child(mutedLine(t, MENU_SEVERAL)))
       .child(h_flex().flex_wrap().gap(6).children(q.options.map(toggle)))
       .child(div().child(label))
-      .child(this.answerInput(t, key, label));
+      .child(this.answerInput(t, key, isCoordinatorMenu(item) || isCodexMenu(item) ? `${label} for ${menuRecipient(item)}` : label));
   }
 
   // The lines and buttons that answer an item; the solid button is its main answer and comes first.
@@ -1990,7 +2008,8 @@ export default class Queue extends View {
   receipt(item, mark, t) {
     const refused = this.failures.get(item.key);
     const undoable = mark.local || Boolean(mark.record);
-    const why = item.category === "menu" ? NO_UNDO_MENU : mark.action !== "answer" ? `No Undo: ${folderName(item.repository)}'s queue reader predates it`
+    const why = item.category === "menu" ? `No Undo: the ${menuSession(item)} may already have acted, so correct it in its tab`
+      : mark.action !== "answer" ? `No Undo: ${folderName(item.repository)}'s queue reader predates it`
       : NO_UNDO_COORDINATOR;
     return v_flex().w_full().gap(4).px(12).py(10).rounded(10).border_1().border_color(t.border)
       .child(h_flex().w_full().items_center().gap(8)
@@ -1998,15 +2017,17 @@ export default class Queue extends View {
         .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(`${cardRef(item)}, ${titleOf(item)}`))
         .when(undoable, (el) => el.child(this.response(t, item, "undo", "Undo", (_event, cx) => (mark.local
           ? this.unmark(item, cx) : this.press(item, "Undo", ["undo", item.key, mark.action, mark.record], null, cx)))
-          .accessibility_label(`Undo for card ${item.card}`))))
+          .accessibility_label(`Undo for ${menuRecipient(item)}`))))
       .child(div().w_full().min_w(0).child(mark.receipt))
       .when(Boolean(refused), (el) => el.child(problemLine(t, refused).w_full().min_w(0)))
       .when(!undoable, (el) => el.child(mutedLine(t, why).w_full().min_w(0).text_size(12)));
   }
 
-  // The mark of a handled item: the owner's own, or, for a waiting menu, the job's signal that it took the answer.
+  // A handled item has a local mark or a receipt from its own runtime hook.
   handledMark(item) {
-    return this.marks.get(versioned(item)) ?? (item.delivery === "delivered" ? { receipt: MENU_DELIVERED, local: false } : undefined);
+    const receipt = item.delivery === "sent-to-codex" ? "Sent to Codex"
+      : item.delivery === "delivered" ? `Delivered to the ${menuSession(item)}` : undefined;
+    return this.marks.get(versioned(item)) ?? (receipt === undefined ? undefined : { receipt, local: false });
   }
 
   // The digest box; each line is a button that opens its merge's sheet.
@@ -2719,33 +2740,57 @@ export default class Queue extends View {
     }
   }
 
-  // A blocked session's card: the blocked marker bar, its program, its project and tab, Open, and what answers it.
-  needsCard(t, agent) {
+  // The existing Needs you card also holds a working Codex session's unanswered question.
+  needsCard(t, agent, ask) {
+    const source = ask && isCoordinatorMenu(ask) ? menuRecipient(ask) : `${agent.space_name}, ${agent.tab_name}`;
     return h_flex().w_full().items_stretch().rounded(10).bg(t.raised).border_1().border_color(t.border).overflow_hidden()
       .child(div().flex_none().w(3).bg(t.blocked))
       .child(v_flex().flex_1().min_w(0).px(12).py(10).gap(6)
         .child(h_flex().w_full().justify_between().items_start().gap(8)
           .child(v_flex().min_w(0)
             .child(div().text_size(13.5).child(agent.program.name))
-            .child(div().text_size(12).text_color(t.muted).child(`${agent.space_name}, ${agent.tab_name}`)))
+            .child(div().text_size(12).text_color(t.muted).child(source)))
           .child(this.goControl(t, agent)))
-        .children(this.askLines(t, this.askOf(agent.address))));
+        .children(this.askLines(t, ask)));
   }
 
-  runningLine(t, agent) {
-    return h_flex().w_full().items_center().gap(8)
+  runningLine(t, agent, ask) {
+    const row = h_flex().w_full().items_center().gap(8)
       .child(div().flex_none().size(6).rounded(3).bg(t.working))
       .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(`${agent.program.name}, ${agent.space_name}, ${agent.tab_name}`))
       .child(this.goControl(t, agent));
+    if (ask === undefined || this.marks.has(versioned(ask))) return row;
+    const { lines, buttons } = this.responses(ask, t);
+    return v_flex().w_full().gap(6).child(row).children(lines)
+      .when(buttons.length > 0, (el) => el.child(h_flex().flex_wrap().gap(6).children(buttons)));
   }
 
-  // The inbox's lines: why waiting menus or sessions could not be read, then Needs you and Running. Needs you is not drawn
-  // empty while a session is unreadable, since that session may need the owner. A change in the blocked
-  // sessions since the last read of the waiting menus reads them again, since an ask is answerable only once its session is
-  // blocked; Herdr's next and previous agent follow the drawn order.
-  inboxLines(t, { blocked, running, unreadable }, cx) {
-    if (this.menusBlocked !== null && blockedKey(blocked) !== this.menusBlocked) this.readAsks(cx);
-    setAgentOrder([...blocked, ...running].map((agent) => agent.address));
+  // The header, the two sections and Herdr's agent navigation use the same partition.
+  inboxItems(cx) {
+    const inbox = inboxAgents();
+    const reports = inbox.running.some(workingCodexAgent) ? menuTerminalReports() : undefined;
+    const local = Array.isArray(reports) ? reports : [];
+    if (this.menusReadKey !== null && menuReadKey(inbox, local) !== this.menusReadKey) this.readAsks(cx, inbox, reports);
+    const needs = inbox.blocked.map((agent) => {
+      const ask = this.askOf(agent.address);
+      return { agent, ask: isCodexMenu(ask) ? undefined : ask };
+    });
+    const running = [];
+    for (const agent of inbox.running) {
+      const latest = workingCodexAgent(agent) ? this.askOf(agent.address) : undefined;
+      const terminal = isCodexMenu(latest) ? local.find((entry) => entry.address === agent.address) : undefined;
+      const pid = latest?.role === "coordinator" ? terminal?.foreground?.pid : terminal?.pid;
+      const ask = terminal?.report?.app === "codex" && terminal.report.state === "working"
+        && pid === latest.terminalPid && terminal.created_ms === latest.terminalCreatedMs
+        && (terminal.state === undefined || terminal.state === "live") ? latest : undefined;
+      (ask?.answerable && !this.sent.has(ask.askId) ? needs : running).push({ agent, ask });
+    }
+    return { needs, running, unreadable: inbox.unreadable };
+  }
+
+  // A session the app could not read may still need the owner, so the empty state requires a complete read.
+  inboxLines(t, { needs, running, unreadable }) {
+    setAgentOrder([...needs, ...running].map(({ agent }) => agent.address));
     const heading = (text) => div().font_semibold().child(text);
     return [
       ...(this.menusFailure ? [problemLine(t, `Waiting menus unread: ${this.menusFailure}`)] : []),
@@ -2753,9 +2798,9 @@ export default class Queue extends View {
       ...(this.menus?.problems ?? []).map((text) => problemLine(t, text)),
       ...(this.state.kind === "unreadable" ? [problemLine(t, `Queue cache unreadable: ${this.state.error}`)] : []),
       ...(unreadable > 0 ? [problemLine(t, `Herdr reported ${plural(unreadable, "session")} this panel cannot read`)] : []),
-      ...(blocked.length === 0 && unreadable > 0 ? [] : [v_flex().gap(8).child(heading("Needs you"))
-        .children(blocked.length === 0 ? [mutedLine(t, `Nobody needs you. ${running.length} running.`)] : blocked.map((agent) => this.needsCard(t, agent)))]),
-      ...(running.length === 0 ? [] : [v_flex().gap(8).child(heading("Running")).children(running.map((agent) => this.runningLine(t, agent)))]),
+      ...(needs.length === 0 && unreadable > 0 ? [] : [v_flex().gap(8).child(heading("Needs you"))
+        .children(needs.length === 0 ? [mutedLine(t, `Nobody needs you. ${running.length} running.`)] : needs.map(({ agent, ask }) => this.needsCard(t, agent, ask)))]),
+      ...(running.length === 0 ? [] : [v_flex().gap(8).child(heading("Running")).children(running.map(({ agent, ask }) => this.runningLine(t, agent, ask)))]),
     ];
   }
 
@@ -2820,17 +2865,17 @@ export default class Queue extends View {
         .when(this.sheetOpen, (el) => el.children(this.sheet(t, cache, readAge)));
     }
     const viewControl = (view, label) => controlButton(t, `fabraik-queue-open-${view}`, label, () => openView(view));
-    const inbox = inboxAgents();
+    const inbox = this.inboxItems(cx);
     return page
       .child(h_flex().flex_none().px(12).py(10).gap(8).justify_between().items_center()
         .child(h_flex().min_w(0).items_center().gap(8)
           .child(div().text_size(13.5).font_semibold().child("Inbox"))
           // No zero count while a session is unreadable, since that session may need the owner.
-          .when(inbox.blocked.length > 0 || inbox.unreadable === 0, (el) => el.child(mutedLine(t, `${inbox.blocked.length} need you`))))
+          .when(inbox.needs.length > 0 || inbox.unreadable === 0, (el) => el.child(mutedLine(t, `${inbox.needs.length} need you`))))
         .child(h_flex().items_center().gap(8)
           .child(viewControl("decisions", "Decisions"))
           .child(viewControl("floor", "Floor"))))
       .child(v_flex().id("fabraik-queue-list").flex_1().min_h(0).overflow_y_scrollbar().px(10).pb(12).gap(16)
-        .children(this.inboxLines(t, inbox, cx)));
+        .children(this.inboxLines(t, inbox)));
   }
 }

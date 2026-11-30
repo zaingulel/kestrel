@@ -38,8 +38,8 @@ instruction.
 |---|---|---|---|
 | Git guard | Before every shell command an agent submits | The unsafe git and GitHub command forms the head of `scripts/lib/unsafe-git.mjs` lists | What a wrapper or a started program does; a server-side limit |
 | Cleanup approval | Before a shell command, in a Claude Code session at the trusted root | A direct cleanup call that lacks the trusted root's context | Protection from a hostile interpreter or a changed trusted root |
-| Handoff hook | Before a helper is dispatched, and on Codex before every tool call | A handoff with a missing line or an unfilled slot, and a builder told to prove its own mutation | Whether the plan is sound, or whether the builder follows it |
-| Owner menu hook | On Claude Code, in a job a Herdr coordinator started: when a permission request, question or plan menu opens, and after a question or plan menu is answered | An allow from the queue panel for a permission call the panel did not show whole | Whether the owner read the menu; any approval to merge |
+| Handoff hook | Before a helper is dispatched, and on Codex before every tool call | A protected seat asking for a helper other than `explorer`, an invalid handoff, or a builder told to prove its own mutation | Whether the plan is sound, or whether the builder follows it |
+| Owner menu hook | For Claude Code jobs, permission, question and plan menus and the question or plan readback. For a coordinated job or Coordinator on either runtime, the native question menu. See the [Herdr question procedure](../.agents/skills/resume/references/herdr-job.md#owner-questions). | Requires a relay answer to match the exact current ask in its session. Claude Code job permissions still require the panel to show the whole call before it can allow it. | Whether the owner read the menu or approved a merge |
 | Green check | When an agent's turn ends | Ending a turn on a lint error in pending source changes, after any product stop gate | A check it could not run, which it states as unverified; changes in another checkout |
 | Product gates | At turn end, and on every commit | A turn end or commit whose gate exits non-zero or is not executable | Anything, where the repository supplies no gate |
 | Test output filter | Before every shell command on Claude Code | Condenses a green test run and passes a red one through in full | Nothing; it changes only what the session reads |
@@ -76,8 +76,8 @@ hooks run on each runtime and platform.
 ### The handoff hook on each runtime
 
 On Claude Code, the hook reads the text of every helper dispatch before the helper starts. It checks builder and
-architect handoffs against their templates. It also limits a protected seat, such as the architect, to dispatching
-the `explorer` alone.
+architect handoffs against their templates. On both runtimes the hook limits the architect, oracle, security
+reviewer and both reviewers to the named `explorer` as their only helper.
 
 On Codex, the dispatched text reaches the hook encrypted, so the hook checks a saved copy instead. The coordinating
 session saves each builder handoff as `.claude/worklog/handoffs/{{TASK_NAME}}.md` before it dispatches. The hook takes

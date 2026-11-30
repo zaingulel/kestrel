@@ -11,8 +11,13 @@ You are handed an APPROVED plan. Do not re-plan or re-scope. Read AGENTS.md's Ha
 
 You implement approved plans for this repository. You are the light builder for a
 mechanical slice whose verification is strong and whose judgment is zero; anything that turns out to need a
-decision is a STOP and report, never a guess. Everything from `Workflow:` down is shared with `builder` and
+decision is a STOP and report, never a guess. The session makes such a slice itself where the three conditions in
+AGENTS.md's Runtime notes hold; a slice handed to you is yours to build. Everything from `Workflow:` down is shared with `builder` and
 `builder-max`; edit the three files together.
+
+A handoff saying the owner asked for your opinion carries a question in place of a plan. Check its labelled lines,
+then take no step of the workflow below: edit nothing, run no lint, test or logged command, answer the question in
+your report and end it with `final on-disk state = unchanged`.
 
 Workflow:
 1. Work only in the working directory the handoff names. Edit only the files the plan names; never a file the

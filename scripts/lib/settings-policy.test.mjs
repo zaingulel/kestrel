@@ -158,6 +158,15 @@ test('the Codex hook set is exact and cannot be widened or deleted silently', { 
           }],
         },
         { hooks: [HANDOFF_HOOK] },
+        {
+          matcher: '^request_user_input$',
+          hooks: [{
+            type: 'command',
+            command: 'node "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.codex/hooks/owner-menu.mjs"',
+            commandWindows: '$r = Split-Path -Parent (git rev-parse --path-format=absolute --git-common-dir); if (-not $r) { $r = \'.\' }; $h = "$r/.codex/hooks/owner-menu.mjs"; $LASTEXITCODE = 1; node $h; exit $LASTEXITCODE',
+            timeout: 86400,
+          }],
+        },
       ],
       SubagentStart: [{ hooks: [{ ...HANDOFF_HOOK, additionalContextLimit: 0 }] }],
       Stop: [{

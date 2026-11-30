@@ -19,6 +19,17 @@
             "commandWindows": "$r = Split-Path -Parent (git rev-parse --path-format=absolute --git-common-dir); if (-not $r) { $r = '.' }; $h = \"$r/.codex/hooks/check-builder-handoff.mjs\"; $LASTEXITCODE = 1; node $h; exit $LASTEXITCODE"
           }
         ]
+      },
+      {
+        "matcher": "^request_user_input$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$(dirname \"$(git rev-parse --path-format=absolute --git-common-dir)\")/.codex/hooks/owner-menu.mjs\"",
+            "commandWindows": "$r = Split-Path -Parent (git rev-parse --path-format=absolute --git-common-dir); if (-not $r) { $r = '.' }; $h = \"$r/.codex/hooks/owner-menu.mjs\"; $LASTEXITCODE = 1; node $h; exit $LASTEXITCODE",
+            "timeout": 86400
+          }
+        ]
       }
     ],
     "SubagentStart": [

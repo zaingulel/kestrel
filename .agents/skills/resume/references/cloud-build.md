@@ -106,9 +106,13 @@ authorisation answers no permission prompt or safety check from the runtime: eac
    `reviewer` seat, before the draft opens, a repair that adds no factual claim included. The plan review settles before
    any builder starts, as "4. Plan" says. Where a review needs `plan-reviewer`, `reviewer` or `security-reviewer` and
    that seat cannot be dispatched in the cloud, the build stops and the owner is told: no review is left to the local
-   session. Visual work is left to the local session. The platform also runs its own turn-end hook, which asks for
-   untracked files to be committed and pushed; the session commits and pushes only as step 3 says, from the job
-   worktree.
+   session.
+   For a mockup-led card, apply the [planning](visual.md#plan-from-a-mockup) and
+   [presentation](visual.md#show-the-preview-before-build) steps before build. If either step is unavailable
+   or the local session cannot access the settled preview for final verification, stop before build and tell
+   the local session what is missing. The local session drives final visual verification.
+   The platform also runs its own turn-end hook, which asks for untracked files to be committed and pushed; the
+   session commits and pushes only as step 3 says, from the job worktree.
 3. **The draft.** Commit after every green slice as "5. Build" says, and push `job/<issue>` before waiting on the owner:
    a reclaimed cloud machine keeps nothing that was not pushed, and a session reopened after one creates its worktree
    again from `origin/job/<issue>` and continues. Before opening the draft, run `git fetch --no-prune origin main`, then

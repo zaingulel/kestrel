@@ -623,7 +623,7 @@ const MEMBERSHIP_PAGE_SIZE = 100;
 // How many omitted items one read by id asks for.
 const OMITTED_ITEM_BATCH_SIZE = 20;
 
-// A closed card stays on the board as Done until the auto-archive rule (docs/AI-WORKFLOW-board.md) removes it
+// A closed card stays on the board as Done until the GitHub Projects auto-archive rule removes it
 // two weeks after its last update, and GitHub documents only that archiving may be delayed. The recently updated walk
 // reads the issues updated within twice that, so a Done card the listing drops is still recovered.
 const RECENTLY_CLOSED_WINDOW_DAYS = 28;

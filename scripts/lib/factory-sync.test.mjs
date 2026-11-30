@@ -1082,12 +1082,6 @@ test('render refuses the canonical repository and invalid settings and writes no
       /^Error: \.claude\/agents\/explorer\.md: setting effort is not carried exactly once/,
     ],
     [
-      'the costliest Claude model on the builder',
-      { claude: { builder: { model: 'fable' } } },
-      /\.claude\/agents\/builder\.md.*the costliest Claude model may sit only on the oracle seat/,
-      NAMED_AFTER_UPDATE,
-    ],
-    [
       'a turn limit of 120 on the oracle',
       { claude: { oracle: { maxTurns: 120 } } },
       /\.claude\/agents\/oracle\.md.*the turn limit of this seat must be one line maxTurns: N with N a whole number from 1 to 90/,

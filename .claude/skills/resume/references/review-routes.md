@@ -19,7 +19,9 @@ reason. An undeclared single-family review is a skip.
 ## The review of the final tree
 
 For each primary-only dispatch here, use `cross-review` section 1's frozen inputs, pending list and validation,
-with one fresh native context and the primary seat's configured settings. No paired barrier applies to these routes.
+with one fresh native context and the primary seat's configured settings. For a Codex primary, use the
+[named read-only seat launcher](codex.md#named-read-only-seat-launcher) with the frozen review dispatch from
+`cross-review` section 1. These routes proceed on the one validated result.
 
 When the other family's primary `reviewer` seat cannot be reached because its provider is out of usage,
 unauthenticated or failing, use the [Codex primary fallback](#codex-primary-fallback) where eligible. For other
@@ -58,16 +60,20 @@ that pass plus that record, both declared.
 
 ### Codex primary fallback
 
-On the already-authorized dual-runtime route for a `code` tier change, use this fallback only when the actual
-Claude Code primary attempt reports a usage limit, a login failure or a service interruption. Run one fresh,
-independent native Codex `reviewer` pass on the frozen final tree and validate the completed verdict under
-`cross-review` section 1. That primary is the only pass on this route. Record the verdict and each finding's
-disposition in Review findings. Settle the review with zero deferred findings. A skipped or declined review, a capped pass, a bad invocation, unresolved findings
-or unavailability of only the supplemental seat follows its existing route.
+Use this fallback on the already-authorized dual-runtime route when the actual Claude Code primary dispatch reports
+a usage limit, a login failure or a service interruption. Run one fresh, independent native Codex `reviewer` pass on
+the frozen final tree and validate the completed verdict under `cross-review` section 1. One primary pass satisfies
+this route's reviewer requirement. Record the verdict and each finding's disposition in Review findings, with zero
+deferred findings.
+A skipped or declined review, a capped pass, a bad invocation, unresolved findings or unavailability of only the
+supplemental seat follows its existing route. The `code` tier uses the declaration below. For the `sign-off` tier,
+use the [owner-skip conditions](#sign-off-fallback-with-an-owner-skip) when Greptile is on and the
+[add-on-off conditions](#sign-off-fallback-with-the-add-on-off) when it is off.
 
 In the saved write-up's `## Review`, put one visible, unindented declaration after the settled review line and
-before the first `<details>`. Use plain text outside HTML comments and code fences. This is the only declaration
-in that slot. Publish the same line verbatim in the pull request body. For a usage limit, the line reads:
+before the first `<details>`. Use plain text outside HTML comments and code fences. For the `code` tier this is the
+only declaration in that slot. Publish the same line verbatim in the pull request body. For a usage limit, write
+this declaration.
 
 ```text
 Primary review fallback: completed=codex unavailable=claude-code cause=quota evidence=Claude Code reported its usage limit on dispatch.
@@ -79,3 +85,30 @@ Keep the review line in the template's base or add-on form as applicable. In the
 review counts are zero. The classifier validates the shape of this account-controlled declaration and the reviewer
 verifies the underlying evidence and verdict. The [check contract](merge-on-evidence.md#7-push-authorisation-merging-on-evidence)
 governs when this declaration clears the review hold.
+
+For either `sign-off` form, put exactly one visible, unindented `Reviewed commit: <full lowercase commit ID>`
+in `## Evidence` of each copy, outside comments, code fences and collapsed sections. Name the current job head,
+which must match the pull request head at ready and merge. Follow the governing review-carry checks when a clean
+final rebase moves the reviewed head. The fallback settles only the reviewer part of `check`. The applicable
+security review, owner and sign-off approvals, required checks, screenshots and owner holds still apply under the
+delivery route.
+
+#### Sign-off fallback with an owner skip
+
+Use this route for a pull request when fetched `main` has the external review add-on enabled and the owner's scoped skip
+covers the head at delivery under [Deliver step 2](deliver.md#delivery). In both the saved
+write-up and the pull request body, the settled `sign-off` review line uses the add-on form with
+`greptile_rounds=0 greptile_raised=0 greptile_true=0`. In `## Review`, write the fallback declaration followed by
+`Greptile review: skipped by owner`. Keep both lines visible, unindented and verbatim in both copies, between the
+review line and the findings block. Use each declaration once in `## Review` and keep that slot to those two lines.
+
+#### Sign-off fallback with the add-on off
+
+Use this route for a pull request when validated fetched `main` settings leave Greptile off. A `greptile` value of
+`false`, an omitted key in valid settings or a verified absent settings file means off. Unavailable or invalid
+settings hold delivery.
+
+In both copies, start `## Review` with the same visible, settled six-field `sign-off` review line with `deferred=0`.
+Copy it verbatim. Put the single visible outage declaration immediately after it and before the collapsed findings.
+Start the observation after `evidence=` with a visible letter or number.
+Keep that slot to the outage declaration alone and leave `## Review` free of `Greptile review:` declarations.

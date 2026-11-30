@@ -1,6 +1,7 @@
 // Merge-on-evidence policy for a run session's own open, claimed card and origin repository. The board reads
-// heldReasons for its wait listing. The publication guard checks the live delivery route and its approval witness:
-// card comments for an ordinary run; a Herdr job on either runtime has none, since only its card's marker holds it.
+// heldReasons for its wait listing. For readiness and pull request merges, the guard checks the saved review
+// and published pull request evidence against the card's wait policy. A direct push to main checks the saved
+// review against the applicable wait policy.
 // Git and GitHub reads are injected at the command boundary and default to a 15 s timeout per read.
 
 import { execFileSync } from 'node:child_process';
@@ -99,7 +100,7 @@ const COMMIT = new RegExp(`^${COMMIT_TEXT}$`);
 // it. With `herdr`, the same settings must also turn the Herdr add-on on. `workflowPin` is the job's verified workflow
 // version where the guard runs from one.
 /** @param {{ git: (args: string[]) => string, herdr?: boolean, workflowPin?: WorkflowPin }} options */
-function readFetchedSettings({ git, herdr = false, workflowPin }) {
+export function readFetchedSettings({ git, herdr = false, workflowPin }) {
   let oid;
   let text;
   try {
@@ -152,14 +153,17 @@ function evidenceLevel(settings) {
 
 export const trackerLine = (tracker) => `a run needs GitHub issues; this repository's tracker is ${tracker}`;
 
-// The runner throws on its first call, naming the missing executable, when the lookup found none.
-/** @type {(file: string | null, name: string, options: { cwd?: string, env?: NodeJS.ProcessEnv, strictUtf8?: boolean }) => (args: string[]) => string} */
+// The runner throws on its first call when lookup found no executable. A permissive read can retain bytes for later validation.
+/** @type {(file: string | null, name: string, options: { cwd?: string, env?: NodeJS.ProcessEnv, strictUtf8?: boolean }) => (args: string[], captureBytes?: (bytes: Buffer) => void) => string} */
 export function defaultRunner(file, name, { cwd, env, strictUtf8 = false }) {
-  return (args) => {
+  return (args, captureBytes) => {
     if (!file) throw new Error(`found no ${name} in an absolute PATH entry`);
     try {
-      const result = execFileSync(file, args, { cwd, env, encoding: strictUtf8 ? 'buffer' : 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15_000, maxBuffer: MAX_OUTPUT_BYTES });
-      return typeof result === 'string' ? result : STRICT_UTF8.decode(result);
+      const result = execFileSync(file, args, { cwd, env, encoding: strictUtf8 || captureBytes ? 'buffer' : 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15_000, maxBuffer: MAX_OUTPUT_BYTES });
+      if (typeof result === 'string') return result;
+      if (strictUtf8) return STRICT_UTF8.decode(result);
+      captureBytes?.(result);
+      return result.toString('utf8');
     } catch (error) {
       throw Object.assign(new Error(/** @type {{ stderr?: string | Buffer }} */ (error).stderr?.toString().trim() || /** @type {Error} */ (error).message), { status: /** @type {{ status?: number | null }} */ (error).status });
     }
@@ -404,8 +408,11 @@ const COUNT = String.raw`(0|[1-9]\d*)`;
 const REVIEW_LINE = new RegExp(`^Review: tier=(document|code|sign-off) rounds=${COUNT} raised=${COUNT} fixed=${COUNT} dismissed=${COUNT} deferred=${COUNT}`
   + `(?: greptile_rounds=${COUNT} greptile_raised=${COUNT} greptile_true=${COUNT})?$`);
 const FALLBACK_LINE = /^Primary review fallback: completed=codex unavailable=claude-code cause=(?:quota|login|service) evidence=([\s\S]*)$/u;
+const GREPTILE_OWNER_SKIP = 'Greptile review: skipped by owner';
 const INVISIBLE_EVIDENCE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
 const VISIBLE_EVIDENCE = /[^\p{White_Space}\p{Default_Ignorable_Code_Point}]/u;
+// A plain opening character keeps hidden markup from standing in for an outage observation.
+const PLAIN_EVIDENCE_START = /^\p{White_Space}*(?!\p{Default_Ignorable_Code_Point})[\p{L}\p{N}]/u;
 const DETAILS_TAG = /<(\/)details[ \t\n\f\r]*>|<details(?:[ \t\n\f\r](?:[^"'<>]|"[^"]*"|'[^']*')*)?\/?>/gi;
 
 // The write-up with its fenced code blocks taken out, line by line; an unclosed fence runs to the end.
@@ -490,48 +497,67 @@ function* activeDetailsTags(text) {
   }
 }
 
-// A fallback heading inside collapsed content cannot disclose the fallback visibly.
-const detailsBalancedBeforeReview = (text) => {
+// Evidence inside collapsed content cannot disclose the fallback or its reviewed head visibly.
+/** @param {string} [line] */
+const detailsBalancedBefore = (text, name, line) => {
   const sections = text.split(SECTION_START);
-  const reviewHeading = sections.findIndex((section, index) => index > 0 && sectionName(section) === 'Review');
-  const prefix = sections.slice(0, reviewHeading).join('## ');
+  const heading = sections.findIndex((section, index) => index > 0 && sectionName(section) === name);
+  if (heading === -1) return false;
+  const prefix = sections.slice(0, heading);
+  if (line !== undefined) {
+    const lines = sections[heading].split(/\r?\n/);
+    const at = lines.indexOf(line, 1);
+    if (at === -1) return false;
+    prefix.push(lines.slice(0, at).join('\n'));
+  }
   let depth = 0;
-  for (const closing of activeDetailsTags(prefix)) {
+  for (const closing of activeDetailsTags(prefix.join('## '))) {
     depth += closing ? -1 : 1;
     if (depth < 0) return false;
   }
   return depth === 0;
 };
 
-// Report whether the review settled and carry its validated fallback line for comparison with the published body.
-const reviewSettled = (text, source) => {
+// Carry the validated fallback declarations for comparison between the saved and published bodies.
+/** @param {boolean} [greptile] */
+const reviewSettled = (text, source, greptile) => {
   const lines = sectionLines(text, 'Review', source) ?? [];
   const reviewLines = lines.filter((line) => line.startsWith('Review: '));
   const fields = reviewLines.length === 1 ? REVIEW_LINE.exec(reviewLines[0].trimEnd()) : null;
-  if (!fields) return { settled: false, fallback: undefined };
-  const [rounds, raised, fixed, dismissed, deferred, onRounds = 0, onRaised = 0, onTrue = 0] = fields.slice(2).filter((count) => count !== undefined).map(Number);
+  if (!fields) return { settled: false };
+  const [rounds, raised, fixed, dismissed, deferred, onRounds = 0n, onRaised = 0n, onTrue = 0n] = fields.slice(2).filter((count) => count !== undefined).map(BigInt);
   const nested = onRounds <= rounds && onTrue <= onRaised && onTrue <= fixed + deferred
-    && onRaised - onTrue <= dismissed && (onRounds > 0 || onRaised === 0);
-  if (rounds < 1 || raised !== fixed + dismissed + deferred || deferred !== 0 || !nested) {
-    return { settled: false, fallback: undefined };
+    && onRaised - onTrue <= dismissed && (onRounds > 0n || onRaised === 0n);
+  if (rounds < 1n || raised !== fixed + dismissed + deferred || deferred !== 0n || !nested) {
+    return { settled: false };
   }
 
-  const after = lines.slice(lines.indexOf(reviewLines[0]) + 1);
-  const collapsed = after.findIndex((line) => line.startsWith('<details>'));
-  const declarations = (collapsed === -1 ? after : after.slice(0, collapsed)).filter((line) => line.trim() !== '');
+  const reviewLine = reviewLines[0];
+  const after = lines.indexOf(reviewLine) + 1;
+  const collapsed = lines.findIndex((line, at) => at >= after && line.startsWith('<details>'));
+  const declarations = lines.slice(after, collapsed === -1 ? undefined : collapsed).filter((line) => line.trim() !== '');
   // Scan the whole section so a duplicate or misplaced declaration cannot pass as an ordinary review.
   const markers = lines.filter((line) => line.trimStart().startsWith('Primary review fallback:')).length;
-  if (declarations.length === 0 && markers === 0) return { settled: true, fallback: undefined };
-  // The nested counts already require zero add-on findings when there are zero add-on rounds.
-  if (declarations.length === 1 && markers === 1 && fields[1] === 'code' && onRounds === 0) {
-    const fallback = declarations[0];
-    const evidence = FALLBACK_LINE.exec(fallback)?.[1];
-    if (evidence && VISIBLE_EVIDENCE.test(evidence) && !INVISIBLE_EVIDENCE.test(evidence)
-      && lines.find((line) => line.trim() !== '') === reviewLines[0] && detailsBalancedBeforeReview(text)) {
-      return { settled: true, fallback };
-    }
+  const signOff = fields[1] === 'sign-off';
+  const greptileMarkers = signOff ? lines.filter((line) => line.trimStart().startsWith('Greptile review:')) : [];
+  if (declarations.length === 0 && markers === 0 && !greptileMarkers.some((line) => line.trim() === GREPTILE_OWNER_SKIP)) {
+    return { settled: true };
   }
-  return { settled: false, fallback: undefined };
+  // The nested counts already require zero add-on findings when there are zero add-on rounds.
+  const [fallback, greptileSkip] = declarations;
+  const addOnFields = fields[7] !== undefined;
+  const eligible = signOff
+    ? greptile === true && addOnFields && declarations.length === 2
+        && greptileMarkers.length === 1 && greptileSkip === GREPTILE_OWNER_SKIP
+      || greptile === false && !addOnFields && declarations.length === 1 && greptileMarkers.length === 0
+    : fields[1] === 'code' && declarations.length === 1;
+  const evidence = eligible && markers === 1 && onRounds === 0n && FALLBACK_LINE.exec(fallback)?.[1];
+  if (evidence && VISIBLE_EVIDENCE.test(evidence) && !INVISIBLE_EVIDENCE.test(evidence)
+    && (!signOff || greptile !== false || PLAIN_EVIDENCE_START.test(evidence))
+    && lines.find((line) => line.trim() !== '') === reviewLine && detailsBalancedBefore(text, 'Review')) {
+    return { settled: true, reviewLine, fallback, greptileSkip, acceptedSignOffFallback: signOff };
+  }
+  return { settled: false };
 };
 
 // The values of the write-up's `<label>:` lines; a write-up with none is unreadable, never clear.
@@ -540,13 +566,28 @@ const lineValues = (text, label, source) => {
   if (values.length === 0) throw new Error(`${source} has no ${label}: line`);
   return values;
 };
-// The commit the write-up's one `Reviewed commit: C` line in its Evidence section names, C a full commit ID, or
-// undefined where that section has no such line, more than one, or one in any other form. `text` is already readable.
-const reviewedCommit = (text, source) => {
+const reviewedCommitLine = (text, source) => {
   const lines = (sectionLines(text, 'Evidence', source) ?? []).filter((line) => line.trimStart().startsWith('Reviewed commit:'));
-  const commit = lines.length === 1 ? /^Reviewed commit: (\S+)$/.exec(lines[0].trimEnd())?.[1] : undefined;
+  return lines.length === 1 ? lines[0] : undefined;
+};
+
+// The full commit ID named by the assessed text's single Reviewed commit line under Evidence.
+const reviewedCommit = (text, source) => {
+  const line = reviewedCommitLine(text, source);
+  const commit = line === undefined ? undefined : /^Reviewed commit: (\S+)$/.exec(line.trimEnd())?.[1];
   return commit !== undefined && COMMIT.test(commit) ? commit : undefined;
 };
+
+// Mask comments to keep their contents from joining pieces of a declaration into a line the reader never saw.
+const signOffFallbackVisible = (body, text, source, review, greptile) => {
+  const literal = withoutFences(body.replace(HTML_COMMENT, (comment) => comment.replace(/[^\r\n]/g, ' ')));
+  const { reviewLine, fallback, greptileSkip } = reviewSettled(literal, source, greptile);
+  const headLine = reviewedCommitLine(literal, source);
+  return reviewLine === review.reviewLine && fallback !== undefined && fallback === review.fallback
+    && greptileSkip === review.greptileSkip && headLine !== undefined && headLine === reviewedCommitLine(text, source)
+    && activeDetailsTags(fallback).next().done === true && detailsBalancedBefore(literal, 'Evidence', headLine);
+};
+
 // The refusal a Herdr publication of `head` meets where `source` names, as `reviewed`, no single reviewed commit or
 // another commit, or undefined where it names `head`.
 const reviewLapse = (source, reviewed, head) => {
@@ -567,7 +608,12 @@ export function waitReasons(body, screenshots, source = SAVED_WRITE_UP) {
   return assessReviewBody(body, screenshots, source).reasons;
 }
 
-function assessReviewBody(body, screenshots, source = SAVED_WRITE_UP) {
+/** @typedef {{ greptile: boolean, head?: string }} SignOffFallback */
+
+// A fallback without a known delivery head is a historical candidate whose delivery eligibility is unproven.
+/** @param {{ signOffFallback?: SignOffFallback }} options */
+export function assessReviewBody(body, screenshots, source = SAVED_WRITE_UP, options = {}) {
+  const { signOffFallback } = options;
   if (body.replace(HTML_COMMENT, '').includes('<!--')) throw new Error(`${source} has an unclosed HTML comment`);
   const text = readable(body);
   const failed = lineValues(text, 'Failed', source);
@@ -576,9 +622,13 @@ function assessReviewBody(body, screenshots, source = SAVED_WRITE_UP) {
   if (!undo.every((value) => /^(?:easy|hard)\b/.test(value))) throw new Error(`${source} has an Undo: line that is neither easy nor hard`);
   const notDone = sectionLines(text, 'Not done', source);
   if (notDone === undefined) throw new Error(`${source} has no Not done section`);
-  // Read for its throw: a doubled or misheaded Evidence section is unreadable, so saysNoVisualChange reads the one safely.
-  sectionLines(text, 'Evidence', source);
-  const { settled, fallback } = reviewSettled(text, source);
+  const reviewed = reviewedCommit(text, source);
+  const historical = signOffFallback !== undefined && signOffFallback.head === undefined && reviewed !== undefined && body.isWellFormed();
+  const current = signOffFallback?.head !== undefined && reviewed === signOffFallback.head;
+  const greptile = current || historical ? signOffFallback?.greptile : undefined;
+  let review = reviewSettled(text, source, greptile);
+  if (review.acceptedSignOffFallback && !signOffFallbackVisible(body, text, source, review, greptile)) review = { settled: false };
+  const { settled, reviewLine, fallback, greptileSkip, acceptedSignOffFallback } = review;
   const onScreen = !saysNoVisualChange(text);
   const held = new Set();
   if (!failed.every(isNone) || !untested.every(isNone) || !settled) held.add('check');
@@ -586,7 +636,8 @@ function assessReviewBody(body, screenshots, source = SAVED_WRITE_UP) {
   if (notDone.join('\n').trim() !== 'Nothing') held.add('beyond-card');
   if (/^Review: tier=sign-off /m.test(text)) held.add('sign-off');
   if (undo.some((value) => value.startsWith('hard'))) held.add('hard-to-undo');
-  return { reasons: WAIT_REASONS.filter((reason) => held.has(reason)), fallback, onScreen, reviewed: reviewedCommit(text, source) };
+  return { reasons: WAIT_REASONS.filter((reason) => held.has(reason)), reviewLine, fallback, greptileSkip, onScreen, reviewed,
+    acceptedSignOffFallback, unprovenSignOffFallback: historical && acceptedSignOffFallback === true };
 }
 
 // The screenshot files among `names`, in numeric order.
@@ -598,34 +649,51 @@ function unattachedAlt(published, screenshots, hashes) {
   return screenshots.map((name, at) => `${name.slice(0, name.lastIndexOf('.'))} ${hashes[at]}`).find((alt) => !alts.has(alt));
 }
 
-// The published body of pull request #`number`, or a throw naming why it could not be read.
+// Capture the response used to read the body so the sign-off exception can verify it without a second read.
 function publishedBody(number, exec) {
   let body;
+  /** @type {Buffer | undefined} */
+  let bytes;
   try {
-    body = JSON.parse(exec(['pr', 'view', number, '--json', 'body'])).body;
+    body = JSON.parse(exec(['pr', 'view', number, '--json', 'body'], (response) => { bytes = response; })).body;
   } catch (error) {
     throw new Error(`could not read the published body of pull request #${number}: ${/** @type {Error} */ (error).message}`);
   }
   if (!isText(body)) throw new Error(`the published body of pull request #${number} is not text`);
-  return body;
+  return { body, bytes };
 }
 
 // The review folder of card `card` at `head`, relative to the session's working directory, where the saved card is.
 const reviewFolder = (card, head) => `.claude/worklog/job_${card}-review-${head}`;
 
+/** @param {Buffer | string} value */
+export function decodeReviewText(value, source) {
+  try {
+    if (typeof value !== 'string') return STRICT_UTF8.decode(value);
+    if (value.isWellFormed()) return value;
+  } catch {
+    // The source is safe to report without printing the corrupt response.
+  }
+  throw new Error(`${source} is not valid UTF-8`);
+}
+
 // Read the saved card's review folder, screenshot names and body assessment for the given head.
-function savedCard(card, cwd, head) {
+/** @param {SignOffFallback} [signOffFallback] */
+function savedCard(card, cwd, head, signOffFallback) {
   const folder = reviewFolder(card, head);
-  let writeUp;
+  const bodyFile = join(cwd, folder, 'body.md');
+  let bytes;
   let names;
   try {
-    writeUp = readFileSync(join(cwd, folder, 'body.md'), 'utf8');
+    bytes = readFileSync(bodyFile);
     names = readdirSync(join(cwd, folder));
   } catch (error) {
     throw new Error(`${folder} holds no readable saved write-up (${/** @type {NodeJS.ErrnoException} */ (error).code ?? /** @type {Error} */ (error).message})`);
   }
   const screenshots = screenshotNames(names);
-  return { folder, screenshots, ...assessReviewBody(writeUp, screenshots) };
+  const review = assessReviewBody(bytes.toString('utf8'), screenshots, SAVED_WRITE_UP, { signOffFallback });
+  if (review.acceptedSignOffFallback) decodeReviewText(bytes, `saved write-up ${bodyFile}`);
+  return { folder, screenshots, ...review };
 }
 
 // The identity of the saved card of card `card` at `head` in `cwd`: the `git hash-object --no-filters` values of its
@@ -637,32 +705,42 @@ export function savedIdentity(card, cwd, head, git) {
   return git(['hash-object', '--no-filters', '--', ...files.map((name) => `${folder}/${name}`)]).trim().split(/\r?\n/).join(',');
 }
 
-// The reasons the saved write-up of card `card` at HEAD in `cwd` holds its finished work for the owner, as waitReasons
-// gives them, read from the review folder `.claude/worklog/job_<card>-review-<head>/` with its `screenshot-<n>` files.
-// Given `pull`, { number, headRefOid }, its head must be HEAD, the reasons waitReasons finds in its published body, read
-// once, hold too, since the owner and the review read that body. A mismatch in fallback declarations also holds
-// under check. Work on screen, declared by either copy, waits under screenshot while an image
+// The holds in the saved write-up of card `card` at HEAD in `cwd`, read with the `screenshot-<n>` files from
+// `.claude/worklog/job_<card>-review-<head>/`.
+// The sign-off fallback follows fetched main's Greptile setting and its reviewed commit must match HEAD.
+// Given `pull`, { number, headRefOid }, its head must be HEAD and reasons in the published body hold too, since the
+// owner and the review read that body. A mismatch in fallback declarations or in the sign-off fallback Review line
+// with Greptile off also holds under check. Work on screen, declared by either copy, waits under screenshot while an image
 // `screenshot-<k> <hash>` of the folder is missing from that body, as unattachedAlt reads it. The work is on screen
 // where the write-up, or given `pull` either copy, does not say no visual change. withHolds adds what wait level
 // `level` and whether the card carries the marker, `marked`, hold, in Herdr mode where `herdr` is set. It throws for a
 // folder with no readable write-up, a head other than HEAD, a published body it cannot fetch, or a write-up or
-// published body waitReasons cannot read.
-/** @type {(card, cwd, runners: { git, exec? }, pull, options: { level, marked, herdr?: boolean }) => string[]} */
-export function heldReasons(card, cwd, { git, exec }, pull, { level, marked, herdr }) {
+// published body the assessor cannot read.
+/** @type {(card, cwd, runners: { git, exec? }, pull, options: { level, marked, herdr?: boolean, greptile?: boolean }) => string[]} */
+export function heldReasons(card, cwd, { git, exec }, pull, { level, marked, herdr, greptile }) {
   const head = git(['rev-parse', 'HEAD']).trim();
   if (pull && pull.headRefOid !== head) throw new Error(`pull request #${pull.number} head ${pull.headRefOid} does not match the checked HEAD ${head}`);
-  const saved = savedCard(card, cwd, head);
+  const signOffFallback = greptile === undefined ? undefined : { greptile, head };
+  const saved = savedCard(card, cwd, head, signOffFallback);
   if (!pull) return withHolds(saved.reasons, { level, marked, herdr, onScreen: saved.onScreen });
   const published = publishedBody(pull.number, exec);
-  return pullReviewHolds(saved, published, pull.number, { level, marked, herdr }, () =>
+  return pullReviewHolds(saved, published, pull.number, { level, marked, herdr }, signOffFallback, () =>
     git(['hash-object', '--no-filters', '--', ...saved.screenshots.map((name) => `${saved.folder}/${name}`)]).trim().split(/\r?\n/));
 }
 
-function pullReviewHolds(saved, published, number, { level, marked, herdr }, screenshotHashes) {
+function pullReviewHolds(saved, { body: published, bytes }, number, { level, marked, herdr }, signOffFallback, screenshotHashes) {
   const { reasons, screenshots } = saved;
-  const publishedReview = assessReviewBody(published, screenshots, `the published body of pull request #${number}`);
+  const source = `the published body of pull request #${number}`;
+  const publishedReview = assessReviewBody(published, screenshots, source, { signOffFallback });
+  // Ordinary delivery checks encoding for this exception; pinned delivery checks every body before head validation.
+  if (publishedReview.acceptedSignOffFallback) {
+    if (bytes !== undefined) decodeReviewText(bytes, source);
+    decodeReviewText(published, source);
+  }
   const held = new Set([...reasons, ...publishedReview.reasons]);
-  if (saved.fallback !== publishedReview.fallback) held.add('check');
+  if (saved.fallback !== publishedReview.fallback || saved.greptileSkip !== publishedReview.greptileSkip) held.add('check');
+  if (signOffFallback?.greptile === false && (saved.acceptedSignOffFallback || publishedReview.acceptedSignOffFallback)
+    && saved.reviewLine !== publishedReview.reviewLine) held.add('check');
   const onScreen = saved.onScreen || publishedReview.onScreen;
   if (screenshots.length > 0 && onScreen && unattachedAlt(published, screenshots, screenshotHashes()) !== undefined) held.add('screenshot');
   return withHolds(held, { level, onScreen, marked, herdr });
@@ -689,7 +767,8 @@ export function boundedBytes(file) {
 }
 
 // Hash the bytes already captured for the review, without asking Git to reopen the saved files.
-function deliveryReview(card, cwd, head, git, objects) {
+/** @param {SignOffFallback} [signOffFallback] */
+function deliveryReview(card, cwd, head, git, objects, signOffFallback) {
   const format = git(['rev-parse', '--show-object-format']).trim();
   if (format !== 'sha1' && format !== 'sha256') throw new Error('unreadable Git object format for the native delivery version');
   const width = format === 'sha1' ? 40 : 64;
@@ -701,19 +780,13 @@ function deliveryReview(card, cwd, head, git, objects) {
     throw new Error(`${folder} is not a physical saved review directory`);
   }
   const bodyFile = join(folder, 'body.md');
-  const body = boundedBytes(bodyFile);
-  let writeUp;
-  try {
-    writeUp = STRICT_UTF8.decode(body);
-  } catch {
-    throw new Error(`saved write-up ${bodyFile} is not valid UTF-8`);
-  }
+  const writeUp = decodeReviewText(boundedBytes(bodyFile), `saved write-up ${bodyFile}`);
   const screenshots = screenshotNames(readdirSync(folder));
   if (width + screenshots.length * (width + 1) > MAX_REVIEW_HASH_BYTES) throw new Error('saved review holds more screenshots than its size limit allows');
   const blob = (bytes) => createHash(format).update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
   const hashes = screenshots.map((name) => blob(boundedBytes(join(folder, name))));
   if (realpathSync.native(folder) !== folder) throw new Error(`${folder} changed during saved review capture`);
-  return { ...assessReviewBody(writeUp, screenshots), screenshots, hashes };
+  return { ...assessReviewBody(writeUp, screenshots, SAVED_WRITE_UP, { signOffFallback }), screenshots, hashes };
 }
 
 // The version deliver.md's squash showed, read in the session checkout by `git` with replacement refs disabled, as the
@@ -847,7 +920,7 @@ function requiredChecksLapse(number, baseRefName, exec) {
 /** @typedef {{ env?: NodeJS.ProcessEnv, exec?, git?, platform?: NodeJS.Platform, exists?: typeof existsSync, executable?: (path: string) => boolean, listHooks?: (folder: string) => { name: string, file: boolean, executable?: boolean }[] }} PublicationObservations */
 /** @typedef {PublicationObservations & { start, tracker, boundCard?, coordinated?: boolean, appJob?, codexHerdr?: CodexDeliveryBinding, pinnedMerge?: { head: string, number: string }, pinnedSource?: string, workflowPin?: WorkflowPin, cwd }} PublicationOptions */
 
-// The guard checks its existing route restrictions before accepting held work on its runtime's approval witness.
+// The guard refuses readiness, merge or a direct push to main while the applicable wait reasons hold.
 // Withdrawal to draft need not satisfy the publication policy.
 /** @type {(kind, segment, options: PublicationOptions) => string} */
 export function publishCheck(kind, segment, options) {
@@ -992,22 +1065,23 @@ function publicationDecision(kind, segment, { start, tracker, boundCard, coordin
         const localHead = runners.git(['rev-parse', 'HEAD']).trim();
         if (pr.headRefOid !== localHead) throw new Error(`pull request #${number} head ${pr.headRefOid} does not match the checked HEAD ${localHead}`);
         const shown = { head: localHead, base: pr.baseRefOid };
-        const review = deliveryReview(card, readCwd, localHead, runners.git, [localHead, shown.base]);
+        const signOffFallback = { greptile: settings.greptile, head: localHead };
+        const review = deliveryReview(card, readCwd, localHead, runners.git, [localHead, shown.base], signOffFallback);
         const published = publishedBody(number, runners.exec);
-        if (!published.isWellFormed()) throw new Error(`the published body of pull request #${number} is not valid UTF-8`);
-        // The saved write-up and the published body each name the one commit their review covered, and it is HEAD.
         const publishedSource = `the published body of pull request #${number}`;
+        decodeReviewText(published.body, publishedSource);
+        // The saved write-up and the published body each name the one commit their review covered, and it is HEAD.
         const lapse = reviewLapse(SAVED_WRITE_UP, review.reviewed, localHead)
-          ?? reviewLapse(publishedSource, reviewedCommit(readable(published), publishedSource), localHead);
+          ?? reviewLapse(publishedSource, reviewedCommit(readable(published.body), publishedSource), localHead);
         if (lapse) return refuse(lapse);
-        const holds = pullReviewHolds(review, published, number, policy, () => review.hashes);
+        const holds = pullReviewHolds(review, published, number, policy, signOffFallback, () => review.hashes);
         const savedHolds = withHolds(review.reasons, { ...policy, onScreen: review.onScreen });
         if (holds.some((reason) => !savedHolds.includes(reason))) {
           return refuse(`${heldAction}: ${holds.join(', ')}, and the published body adds a wait reason absent from the saved review`);
         }
         if (holds.length) return refuse(`${heldAction}: ${holds.join(', ')}`);
       } else {
-        const held = heldReasons(card, cwd, runners, { number, headRefOid: pr.headRefOid }, policy);
+        const held = heldReasons(card, cwd, runners, { number, headRefOid: pr.headRefOid }, { ...policy, greptile: settings.greptile });
         if (held.length > 0) return refuse(`${heldAction}: ${held.join(', ')}`);
       }
       if (pinnedMerge) {

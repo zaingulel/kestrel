@@ -155,7 +155,7 @@ node scripts/board.mjs --intake <scratch>/intake > <scratch>/board-intake.txt
   says.
 - A card is held for the owner while any of its comments begins `Needs owner:`, whoever posted it, and a card whose title begins `Proposed: ` is a suggested card held for the owner; neither is ever a candidate. One line above the table, or above the line naming the card taken, names each held card with the account that posted that comment, where its section gives one, and the comment's first line, and each suggested card with its title. Read [references/held-cards.md](references/held-cards.md) whole before answering, returning or taking up such a card. A card whose `Returned:`
   comment names a `Job:` is not startable here with that machine as the reason, and is taken up only on that machine
-  as the parked-job paragraph at the end of this skill says. Where a picked card's section shows a `Returned:` comment, read [references/held-cards.md](references/held-cards.md) whole before any further step.
+  as "Parking: a parked job comes back" in that file says. Where a picked card's section shows a `Returned:` comment, read [references/held-cards.md](references/held-cards.md) whole before any further step.
 - If the Conventions table in `.agents/REPOSITORY.md` marks the documentation routines active and the repository's
   settings file, `.agents/factory-settings.json`, does not hold `"docSweep": false`, intake sweep-triage tasks and
   findings source reports as `docs/SWEEP-TRIAGE.md` describes. Where that file is absent, holds no such key or holds
@@ -254,10 +254,11 @@ startable cards build meanwhile.
   default folder differs.
   Use the fetched commit or its selected verifier where a step requires current `main`. Follow the named runtime
   setup, guard and closeout steps in their own checkout contexts.
-- Every file a job writes outside its commits, scratch, plan, handoff, result and review files alike, goes in the job
-  worktree's ignored .claude/worklog/ folder, never outside it. Retain artifacts needed for unfinished work or
-  handoff. Apply routine scratch cleanup through [closeout step 5](../closeout/SKILL.md) under closeout's
-  [Disposable job cleanup](../closeout/SKILL.md#disposable-job-cleanup) authority.
+- Keep plans, handoffs, results, reviews, logs and large scratch in the job's ignored .claude/worklog/.
+  Create test copies there and follow the [visual guidance](references/visual.md) for saved captures. Small transient
+  files may use system temp.
+  Keep needed handoff evidence and follow [closeout step 5](../closeout/SKILL.md) under
+  [Disposable job cleanup](../closeout/SKILL.md#disposable-job-cleanup).
 - Builders work inside the job worktree, one at a time. Two slices with disjoint files may run at once: from the
   job worktree, give the second its own branch and worktree with
   `git worktree add -b slice/<issue>-<name> <path> job/<issue>`, since git refuses to check the job branch out in a
@@ -270,15 +271,16 @@ startable cards build meanwhile.
 ## 4. Plan
 
 - Plan-first surfaces are the Surfaces table's `plan-first` row. They get an `architect` plan and one read-only
-  plan review before any build. Any other card with design choices still open after work-pick gets an
-  `architect` plan. Everything else gets a short plan in the pull request body.
+  plan review before any build. Any other card whose design comes from a mockup or whose design choices are still open
+  after work-pick gets an `architect` plan. Everything else gets a short plan in the pull request body.
+- For a mockup-led card, complete [mockup planning](references/visual.md#plan-from-a-mockup) before any required plan review.
 - The plan review is dispatched only after reading [references/review-and-push.md](references/review-and-push.md) whole.
 - Every plan follows `docs/CODING-STANDARDS.md`, the session's own short plan for a card without an architect
-  included. Clerical corrections follow **Clerical corrections** under "5. Build".
+  included. Clerical corrections follow **Strict construction and clerical corrections** under "5. Build".
 - Where the project has a user interface, a plan with a user-facing change, the session's own short plan included, reads
   `docs/DESIGN-SYSTEM.md` first: it owns the tokens and component patterns the plan builds to.
-- **Visual direction.** A plan for a change to how the interface looks, the architect's or the session's own short plan,
-  is written only after reading [references/visual.md](references/visual.md) whole.
+- **Visual direction.** For a mockup-led card or any change to how the interface looks, read
+  [references/visual.md](references/visual.md) whole before writing the plan.
 - Every plan, the architect's and the session's own short plan alike, first considers doing less or a native feature,
   then weighs a mechanism's recurring run time and upkeep against the failure it prevents, states that cost for any
   new or extended test or tooling, and names existing machinery the change makes unnecessary. A plan that sets the
@@ -287,21 +289,20 @@ startable cards build meanwhile.
   own rule: cost and latency break only equal-reliability ties. Use `builder` for bounded substantive
   implementation, `builder-max` from the outset when uncertainty or failure consequence warrants deeper reasoning, and
   `builder-lite` only for mechanical edits with strong verification and no remaining judgment.
-- An `architect` dispatch carries completed findings or, on Claude Code, a bounded unresolved lookup that its charter
-  permits it to send only to `explorer`; the architect waits for completed findings before planning. Each explorer
-  writes completed findings with `file:line` references and explicit unresolved gaps to its own distinct named findings
-  file, such as `.claude/worklog/<branch>-discovery-<name>.md`. The handoff's `Discovery:` line carries every findings
-  file path or, for the Claude lookup branch, the bounded question and its named findings-file destination. The
-  session's own findings use the same references and gaps. An unbounded list of places to search is insufficient. On an
-  unplanned return, the coordinating session completes the missing discovery under this rule, then redispatches the
-  architect; that return is not a capped architect.
-- Every `architect` dispatch is a filled copy of `.agents/templates/planner-handoff.md` whose `Deliverable:` line
-  names the plan file, `.claude/worklog/<branch>-plan.md`.
-- **Capped seats.** An `architect`, `oracle` or `security-reviewer` reply that does not end with its finish line, `plan delivered in full`, `brief delivered in full` or `security review delivered in full`, is capped: read [references/exceptions.md](references/exceptions.md) whole before acting on it.
-- Every `oracle` dispatch names its result file, `.claude/worklog/<branch>-oracle-<name>.md`, and carries an
-  `explorer`'s completed findings, with each findings-file path as above. On Claude Code it may instead carry a
-  bounded unresolved lookup and named findings-file destination: the oracle sends only that lookup to `explorer`
-  and waits for completed findings before reasoning.
+- Give the `architect` or `oracle` completed findings with `file:line` references and gaps or a bounded
+  lookup. The seat dispatches its own `explorer` for the unresolved lookup and verifies the findings before
+  judging. A Claude Code lookup names a distinct findings file such as `.claude/worklog/<branch>-discovery-<name>.md`.
+  For Codex dispatches, including security review, read [the specialist route](references/codex.md#4-plan).
+- Fill `.agents/templates/planner-handoff.md` for every `architect` dispatch. The plan goes in
+  `.claude/worklog/<branch>-plan.md` and the oracle brief in `.claude/worklog/<branch>-oracle-<name>.md`.
+  Give the path for those deliverables to the seat on Claude Code or to the authorized writer on Codex.
+- **Unplanned and capped seats.** Accept `Unplanned: <reason>` only for an early return the charter allows, with
+  a specific reason and no finish line. Record no deliverable and resolve the reason before any redispatch.
+  An incomplete reply from the specialist itself, missing the finish line for its requested deliverable, takes
+  capped-seat recovery.
+  For a named Codex launcher failure, use capped-seat recovery only when the attempt identifies an actual
+  capped specialist. For another launcher failure, record its cause and diagnose the attempt before retrying.
+  Read [references/exceptions.md](references/exceptions.md) whole before acting on a cap.
 - A plan names its scope: the files each slice changes and the claim each slice proves, never a line estimate.
   Size is the owner's judgment before work-pick, through the `to-tickets` size signals; after work-pick no seat
   splits, stops or replans work for its estimated or actual size. An architect's finding that the card holds more
@@ -338,7 +339,7 @@ startable cards build meanwhile.
     where the repository has a settings file, whatever folder it is run from, and
     `git show origin/main:.agents/factory-settings.json` then prints that file. The gate is off where the first
     command exits 0 and prints nothing, or where the file is one JSON object that holds no `planApproval` key or
-    holds `false`: go on to "5. Build" with no owner step. It is on where the file holds `"planApproval": true`. A
+    holds `false`: go on to "5. Build" with no plan approval step. It is on where the file holds `"planApproval": true`. A
     command that fails, a file that is not one JSON object, any other value, or a key spelt nearly like it leaves
     the gate unknown, which is never off: build nothing and tell the owner what the commands printed.
   - **Its other steps,** where the gate is on, are in [references/plan-approval.md](references/plan-approval.md): read
@@ -346,18 +347,22 @@ startable cards build meanwhile.
 
 ## 5. Build
 
+- For a mockup-led card, complete the [preview presentation and handoff](references/visual.md#show-the-preview-before-build)
+  before the first builder dispatch.
 - Every edit goes to `builder-lite`, `builder`, or `builder-max` through `.agents/templates/builder-handoff.md`; the
-  session never builds (AGENTS.md, Runtime notes), except that it makes a wording-only change itself. A change is
-  wording-only when it touches no code, test, hook, guard or setting and its plan, after the plan review of "4. Plan",
-  fixes every replacement sentence word for word before any edit; a plan that owes no plan review gets that same
-  review first. Builders never run the full suite, never commit.
+  session never builds (AGENTS.md, Runtime notes), except that it makes a wording-only change and a mechanical change
+  itself. A change is wording-only when it touches no code, test, hook, guard or setting and its plan, after the plan
+  review of "4. Plan", fixes every replacement sentence word for word before any edit; a plan that owes no plan review
+  gets that same review first. Builders never run the full suite, never commit.
+- **Mechanical changes.** The session makes a change itself when it is mechanical as the `builder-lite` charter
+  defines, touches only files it has already read in this job, and one run of the slice's check proves it. A
+  failed run gets no second attempt: that change, and every slice carrying a `strict-tdd` claim, goes to a builder
+  seat through the usual handoff.
 - **Strict construction and clerical corrections.** Read
   [references/strict-construction.md](references/strict-construction.md) whole before the first handoff of any
   `strict-tdd` claim or of a review repair to one, and before authorizing any clerical correction.
-- Commit on the job branch after every green slice. Uncommitted files survive a crash but not a stray checkout,
-  and the next session reads the branch, not the worktree, to see what was already green. A local commit needs
-  no authorisation; only the push does. Commit green work before any stop, handoff, replan or split proposal as
-  well, so nothing green waits uncommitted in the worktree.
+- Commit on the job branch after every green slice, and commit green work before any stop, handoff, replan or split
+  proposal as well. A local commit needs no authorisation; only the push does.
 - **Tester.** Read [references/tester.md](references/tester.md) whole before the first slice of a job that changes code.
 - Wrap every executed check in `node scripts/run-log.mjs <label words> -- <command>` (plain unquoted label,
   then a bare `--`) so the exit code is recorded by a script, not asserted: focused tests, the discrimination
@@ -375,30 +380,29 @@ startable cards build meanwhile.
   deadlines remain the procedure. Internal process polling inside one awaited cell is not repeated model polling. An
   all-results barrier must not hide failure, completion or owner/helper interruption. Where no shorter active deadline
   applies, use the longest supported interruptible interval. Where behavior is unknown, use a documented supported
-  bounded wait. Every session the coordinator starts, or takes over from the owner, is launched or taken over as a
-  native awaited operation or as a named session whose completion wakes the coordinator, which carries the owner's
-  questions, widened as "Owner gates" in `AGENTS.md` says, and answers to and from it by message, the receiver acting on
-  one only when the sender shown is the session that started it or took it over, or the session it started or took over
-  (no hook sees a message, so this rests on the receiver); a push yes reaches a job only in the chat of the session that
-  delivers it, as the owner's own words there or the queue panel answer the coordinator receives, as
-  [references/owner-answer.md](references/owner-answer.md) gives for its route, never as a card record or another
-  session's message, and a Herdr job takes none, its owner removing the marker, so a job
-  whose named session still runs is shown and delivered by the coordinator itself as **Batch review** under "7. Push
-  authorisation" says, an owner gate's yes still counting only where `AGENTS.md` says; a terminal tab is only for the
-  owner to watch.
+  bounded wait.
+  - **Coordinated sessions.** Every session the coordinator starts, or takes over from the owner, is launched or taken
+    over as a native awaited operation or as a named session whose completion wakes the coordinator, which carries the
+    owner's questions, widened as "Owner gates" in `AGENTS.md` says, and answers to and from it by message, the
+    receiver acting on one only when the sender shown is the session that started it or took it over, or the session
+    it started or took over (no hook sees a message, so this rests on the receiver), an owner gate's yes still
+    counting only where `AGENTS.md` says; a terminal tab is only for the owner to watch.
+  - **Push yes.** A push yes reaches a job only as [references/owner-answer.md](references/owner-answer.md) gives, so a
+    job whose named session still runs is shown and delivered by the coordinator itself as **Batch review** under "7.
+    Push authorisation" says.
   - On Codex, use the forms in [references/codex.md](references/codex.md).
   - On Claude Code, use `Bash` with `run_in_background: true` and its completion notification, while meeting active
     communication obligations. A one-shot session has no later turn for a notification to wake, and Claude Code ends a
     print-mode session's background work 10 minutes after its last turn. Such a session runs each helper with
     `run_in_background: false` and each command in the foreground with the `Bash` timeout at its 600000 maximum, and
     never ends its turn while a helper or command it started still runs.
-- **A merged job.** When a job the coordinator started or took over reports that its work has merged, the
-  coordinator runs [Update local main](../closeout/references/update-local-main.md) on the root checkout before it
-  starts or answers any other job.
+- **A merged job.** When a job the coordinator started or took over reports its merge, follow
+  [A merged job](references/herdr-lead.md#a-merged-job) before starting or answering another job.
 
 ## 6. Verify and review
 
-Read [references/review-and-push.md](references/review-and-push.md) whole before the first review dispatch of the job, the plan review of "4. Plan" included. It holds this section and "7. Push authorisation".
+Read [references/review-and-push.md](references/review-and-push.md) whole before the first review dispatch of the job, the plan review of "4. Plan" included. It holds this section and "7. Push authorisation". Before settling each
+review's findings, reread its **Repair** and **Repair stop** bullets.
 
 ## 7. Push authorisation (owner gate two)
 

@@ -5,7 +5,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -255,6 +255,47 @@ test("ANTI-REGRESSION: a strict-tdd implementation handoff without a recorded fa
   }
 });
 
+test("ANTI-REGRESSION: a refused strict-tdd implementation handoff prints a passing Red receipt line for each unmatched frozen test", (t) => {
+  // The line form the run log writes, each value only a real run supplies left as a <name> placeholder. The command
+  // fields are worked by hand from the run log's escaping: JSON, then each pipe and backtick as its JSON unicode escape.
+  const lineForm = (field) => `Red receipt: - <started> | <label> | \`${field}\` | exit <nonzero> | completed=<completed> | elapsedMs=<elapsed> | rerunReason=\`<reason>\` | temp=<temp> | scope=root | head=<head> tree=<tree> diff=<diff>`;
+  const plain = "scripts/lib/plain.test.mjs :: a plain frozen title";
+  const plainForm = lineForm('["node","--test","--test-name-pattern=^a plain frozen title$","scripts/lib/plain.test.mjs"]');
+  const marked = "scripts/lib/marked.test.mjs :: a title (with parens), a | and a ` tick";
+  const markedForm = lineForm('["node","--test","--test-name-pattern=^a title \\\\(with parens\\\\), a \\\\\\u007c and a \\u0060 tick$","scripts/lib/marked.test.mjs"]');
+  const run = { started: "2026-11-22T10:00:00.000Z", label: "red", nonzero: "1", completed: "2026-11-22T10:00:01.000Z", elapsed: "12", reason: "null", temp: "removed", head: "abc1234", tree: "clean", diff: "none" };
+  // The run-log line a printed form becomes once a run fills its placeholders, and nothing else of it.
+  const filled = (form) => form.slice("Red receipt: ".length).replace(/<([a-z]+)>/g, (_, name) => run[name]);
+  const printedForms = (reason) => [.../** @type {string} */ (reason).matchAll(/'(Red receipt: - <started> .*? diff=<diff>)'/g)].map((match) => match[1]);
+  const lint = receiptLine(["npm", "run", "lint"]);
+  const root = runLogRepo(t, `${lint}\n${filled(plainForm)}`);
+  const handoff = (receipts) => [
+    withLine(withLine(GOOD_BUILDER, "Construction mode", "Construction mode: strict-tdd"), "Working directory", `Working directory: ${root}`),
+    "Stage: implementation",
+    `Frozen test: ${plain}`,
+    `Frozen test: ${marked}`,
+    ...receipts.map((receipt) => `Red receipt: ${receipt}`),
+  ].join("\n");
+  const refusedForms = (receipts, label) => {
+    const result = checkHandoff({ subagent_type: "builder", prompt: handoff(receipts) });
+    assert.equal(result.ok, false, label);
+    return printedForms(result.reason);
+  };
+
+  assert.deepEqual(refusedForms([lint], "a failing receipt naming neither frozen test"), [plainForm, markedForm]);
+  assert.deepEqual(refusedForms([], "no Red receipt: line"), [plainForm, markedForm]);
+  assert.deepEqual(refusedForms([filled(plainForm)], "one frozen test matched, one not"), [markedForm]);
+
+  const both = handoff([filled(plainForm), filled(markedForm)]);
+  assert.deepEqual(checkHandoff({ subagent_type: "builder", prompt: both }), { ok: true }, "each printed form, filled, names its frozen test");
+  const unlogged = recordedRedProblem(both, { worktree: root, branch: "job/1" });
+  assert.equal(typeof unlogged, "string", "a matching receipt absent from the run log");
+  assert.ok(/** @type {string} */ (unlogged).includes(runLogPath(root)), /** @type {string} */ (unlogged));
+  assert.deepEqual(printedForms(unlogged), [markedForm]);
+  writeFileSync(runLogPath(root), `${filled(plainForm)}\n${filled(markedForm)}\n`);
+  assert.equal(recordedRedProblem(both, { worktree: root, branch: "job/1" }), null);
+});
+
 test("a strict-tdd implementation handoff naming its frozen file by the job-worktree glob passes", (t) => {
   const frozenFile = "scripts/lib/unsafe-git.test.mjs";
   for (const [title, pattern, glob] of [
@@ -466,6 +507,8 @@ test("ANTI-REGRESSION: protected Claude seats may delegate only to explorer", ()
     ["architect", "architect may start only explorer helpers"],
     ["oracle", "oracle may start only explorer helpers"],
     ["security-reviewer", "security-reviewer may start only explorer helpers"],
+    ["reviewer", "reviewer may start only explorer helpers"],
+    ["reviewer-supplemental", "reviewer-supplemental may start only explorer helpers"],
   ]) {
     for (const hasCallerId of [true, false]) {
       for (const [label, toolInput, allowed] of children) {
@@ -489,7 +532,7 @@ test("ANTI-REGRESSION: protected Claude seats may delegate only to explorer", ()
   }
 
   const ordinary = [undefined, {}, { callerType: undefined, hasCallerId: false }, { callerType: "", hasCallerId: false }];
-  for (const callerType of ["reviewer", "builder", "Explore", "plugin:reviewer", "Architect"]) {
+  for (const callerType of ["builder", "Explore", "plugin:reviewer", "Architect"]) {
     for (const hasCallerId of [true, false]) ordinary.push({ callerType, hasCallerId });
   }
   for (const callerContext of ordinary) {
@@ -518,11 +561,15 @@ test("Claude handoff wire allows a protected explorer", { skip: withoutClaude },
   assert.equal(run.stderr, "");
 });
 
-test("Claude handoff wire refuses a protected builder despite a spoofed inner caller", { skip: withoutClaude }, () => {
-  const run = runHook(JSON.stringify({ agent_type: "architect", agent_id: "synthetic-caller", tool_input: { agent_type: "reviewer", subagent_type: "builder", prompt: GOOD_BUILDER } }));
+test("Claude handoff wire refuses a reviewer starting a non-Explorer despite a spoofed inner caller", { skip: withoutClaude }, () => {
+  const run = runHook(JSON.stringify({
+    agent_type: "reviewer-supplemental",
+    agent_id: "synthetic-caller",
+    tool_input: { agent_type: "coordinator", subagent_type: "oracle" },
+  }));
   assert.equal(run.status, 2, run.stderr);
   assert.equal(run.stdout, "");
-  assert.equal(run.stderr, "Blocked: architect may start only explorer helpers.\n");
+  assert.equal(run.stderr, "Blocked: reviewer-supplemental may start only explorer helpers.\n");
 });
 
 test("Claude handoff wire allows an ordinary valid builder", { skip: withoutClaude }, () => {
@@ -550,6 +597,28 @@ test("Claude handoff wire refuses a strict-tdd implementation without a recorded
   assert.equal(run.stdout, "");
   assert.match(run.stderr, /^Blocked: /);
   assert.ok(run.stderr.includes(runLogPath(root)), run.stderr);
+});
+
+// A reader that has not yet read leaves the hook's pipe full; a hook that ends its process at once then loses the
+// rest of a long reason. The reader here starts only after the hook has written and had time to end.
+test("ANTI-REGRESSION: Claude handoff wire delivers a refusal longer than its pipe's buffer whole", { skip: withoutClaude }, async () => {
+  const prompt = [
+    withLine(GOOD_BUILDER, "Construction mode", "Construction mode: strict-tdd"),
+    "Stage: implementation",
+    ...Array.from({ length: 4000 }, (_, index) => `Frozen test: scripts/lib/long.test.mjs :: a frozen title number ${index}`),
+  ].join("\n");
+  const expected = `Blocked: ${checkHandoff({ subagent_type: "builder", prompt }).reason}.\n`;
+  assert.ok(expected.length > 2 ** 20, `the refusal is ${expected.length} bytes, too short to fill the pipe`);
+  const child = spawn(process.execPath, [resolve(ROOT, ".claude/hooks/check-builder-handoff.mjs")], { cwd: ROOT, stdio: ["pipe", "ignore", "pipe"] });
+  const exited = new Promise((done) => child.once("exit", done));
+  child.stdin.end(JSON.stringify({ tool_input: { subagent_type: "builder", prompt } }));
+  await new Promise((done) => child.stderr.once("readable", done));
+  await Promise.race([exited, new Promise((done) => setTimeout(done, 1000).unref())]);
+  let stderr = "";
+  child.stderr.setEncoding("utf8");
+  for await (const chunk of child.stderr) stderr += chunk;
+  assert.equal(await exited, 2);
+  assert.ok(stderr === expected, `${stderr.length} of ${expected.length} bytes of the refusal arrived`);
 });
 
 // existing behaviour: the hook reads the run log of the worktree the runtime verifies (the envelope cwd).

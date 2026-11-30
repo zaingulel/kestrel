@@ -64,7 +64,7 @@
 import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { main as moveCard } from '../board-move.mjs';
-import { COMMIT_TEXT, HERDR_HOLDS, HTML_COMMENT, readable, readCard, readWaitLevel, REPLY_MAX, redact, saysNoVisualChange, SCREENSHOT, SHOW_FIRST, showFirstAmong, waitReasons, withBodyFile, withHolds } from './merge-evidence.mjs';
+import { assessReviewBody, COMMIT_TEXT, decodeReviewText, HERDR_HOLDS, HTML_COMMENT, readable, readCard, readFetchedSettings, REPLY_MAX, redact, saysNoVisualChange, SCREENSHOT, SHOW_FIRST, showFirstAmong, withBodyFile, withHolds } from './merge-evidence.mjs';
 import { addIssueToBoard } from './board-add.mjs';
 import * as boardConfig from './board-config.mjs';
 import { lookupIssueBoardItem, moveCards, optionIdFor, parseSingleSelectField, placeCardAfter, singleSelectFieldQuery } from './board-move.mjs';
@@ -114,6 +114,7 @@ const CREDENTIAL_REPLY = 'it looks like it holds a credential: answer in chat an
 const NO_ORDER = 'this tracker\'s board carries no owner-set order';
 
 // What `read(path)` returns, or null where the file does not exist; any other failure is the caller's.
+/** @template T @param {(path: string) => T} read @param {string} path */
 function readIfPresent(read, path) {
   try {
     return read(path);
@@ -141,7 +142,7 @@ function attempt(sources, name, read) {
 
 const manifestRelease = (root, readFile) => {
   const manifest = readIfPresent(readFile, join(root, '.agents', 'factory-manifest.json'));
-  return manifest === null ? null : (JSON.parse(manifest).release?.tag ?? null);
+  return manifest === null ? null : (JSON.parse(manifest.toString()).release?.tag ?? null);
 };
 
 // Each `job/<card>` branch → the worktree that has it checked out.
@@ -182,7 +183,7 @@ function recordedVersion(number, cardBody) {
 // proof it was judged on: the job worktree's head and, once the saved write-up passed, the `git hash-object
 // --no-filters` identities of its body.md and then each screenshot in numeric order, comma-separated as a waiting line
 // names them. A complete item carries that proof as its `head` and `identity`.
-function mergeItem({ number, title, labels }, { comments, body: cardBody, claim }, { tracker, worktrees, run, readFile, listFolder, hostname, waitLevel }) {
+function mergeItem({ number, title, labels }, { comments, body: cardBody, claim }, { tracker, worktrees, run, readFile, listFolder, hostname, fetchedSettings }) {
   const item = { card: number, title, category: 'merge' };
   const proof = {};
   const missing = (fact, next) => ({ item: { ...item, missing: { fact, next } }, proof });
@@ -203,32 +204,35 @@ function mergeItem({ number, title, labels }, { comments, body: cardBody, claim 
   const folder = join(worktree, ...review.split('/'));
   const saved = readIfPresent(readFile, join(folder, 'body.md'));
   if (saved === null) return missing('no saved write-up for its worktree\'s head', REOPEN);
+  const writeUp = saved.toString();
   // Comments go first: the template's own instructions say "no visual change" and name the Decision card.
-  const body = saved.replace(HTML_COMMENT, '');
+  const body = writeUp.replace(HTML_COMMENT, '');
   const card = decisionCard(body);
   if (card === null) return missing('its saved write-up has no decision card', REOPEN);
   const screenshots = listFolder(folder).filter((name) => SCREENSHOT.test(name)).sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
   // Read as the guard reads it: a "no visual change" line quoted in a fenced code block is not the write-up saying it.
-  const noVisualChange = saysNoVisualChange(readable(saved));
+  const noVisualChange = saysNoVisualChange(readable(writeUp));
   let complete;
   if (noVisualChange) complete = { ...item, decisionCard: card, visual: 'none' };
   else if (screenshots.length === 0) return missing('its write-up has no screenshot and does not say no visual change', REOPEN);
   else complete = { ...item, decisionCard: card, screenshots: screenshots.map((name) => join(folder, name)) };
-  let reasons;
+  const settings = fetchedSettings();
+  const signOffFallback = settings.value && { greptile: settings.value.greptile, head };
+  let reviewBody;
   try {
-    reasons = waitReasons(body, screenshots);
+    reviewBody = assessReviewBody(writeUp, screenshots, undefined, { signOffFallback });
+    if (reviewBody.acceptedSignOffFallback) decodeReviewText(saved, 'the saved write-up');
   } catch (error) {
     return missing(cause(error), REOPEN);
   }
-  const level = waitLevel();
-  if (level.error !== undefined) return missing(level.error, 'Fetch origin, then refresh the queue.');
+  if (settings.error !== undefined) return missing(settings.error, 'Fetch origin, then refresh the queue.');
   let marked;
   try {
     marked = showFirstAmong(number, labels);
   } catch (error) {
     return missing(cause(error), 'Check the card\'s labels on the board, then refresh the queue.');
   }
-  const held = withHolds(reasons, { level: level.value, onScreen: !noVisualChange, marked });
+  const held = withHolds(reviewBody.reasons, { level: settings.value.waitForOwner, onScreen: !noVisualChange, marked });
   if (held.length > 0) {
     const { free, dependent } = splitByRoute(held);
     complete.reason = [...free, ...dependent.length > 0 ? [`outside a Herdr job also: ${dependent.join(', ')}`] : []].join('; ');
@@ -433,7 +437,7 @@ function notificationEvidence({ tracker, login, hostname, items, shown, executor
  *   root: string, tracker: keyof import('./board-read.mjs').IdentifierByTracker, executor: import('./board-read.mjs').GhExecutor,
  *   linear?: import('./board-read.mjs').LinearExecutor, jira?: import('./board-read.mjs').RequestExecutor,
  *   azure?: import('./board-read.mjs').RequestExecutor, pause?: (ms: number) => void,
- *   run: (args: string[]) => string, readFile: (path: string) => string, listFolder: (path: string) => string[],
+ *   run: (args: string[]) => string, readFile: (path: string) => string | Buffer, listFolder: (path: string) => string[],
  *   fileTime: (path: string) => string, hostname: string, login: string | null,
  * }} QueueReaders
  */
@@ -459,20 +463,20 @@ function readQueue({ root, tracker, executor, linear, jira, azure, pause, run, r
   }
   const readableCards = problem === null && details !== undefined ? cards.filter((card) => !unread.includes(card)) : [];
   const worktrees = attempt(sources, 'worktrees', () => jobWorktrees(run(['worktree', 'list', '--porcelain'])));
-  // The wait level on fetched main, read at the first waiting merge; a failed read is listed once in `sources`.
-  let level;
-  const waitLevel = () => {
-    if (level === undefined) {
+  // Fetched main settings are shared by waiting merges; a failed read is listed once in `sources`.
+  let settings;
+  const fetchedSettings = () => {
+    if (settings === undefined) {
       try {
-        level = { value: readWaitLevel({ git: run }) };
+        settings = { value: readFetchedSettings({ git: run }) };
       } catch (error) {
-        level = { error: cause(error) };
-        sources.push({ name: 'wait level', ok: false, error: level.error });
+        settings = { error: cause(error) };
+        sources.push({ name: 'wait level', ok: false, error: settings.error });
       }
     }
-    return level;
+    return settings;
   };
-  const context = { tracker, worktrees, run, readFile, listFolder, hostname, waitLevel };
+  const context = { tracker, worktrees, run, readFile, listFolder, hostname, fetchedSettings };
   const githubWithLogin = tracker === 'github' && login !== null;
   let repository;
   const repositoryOf = () => (repository ??= configuredRepository(executor));
@@ -931,16 +935,15 @@ function mergedCard(pull, { tracker, executor, repository }) {
   }
 }
 
-// The wait level in the settings file at the first parent of merge `sha`: always where that commit has none. This
-// repeats readWaitLevel's read, which reads only fetched main and sits in a guard-loaded module. A failed read or a file
-// the validator refuses throws one cause without git's or the file's text, which can carry credentials or untrusted values.
-function levelAtFirstParent(run, sha) {
+// The settings at the first parent of merge `sha`, with the usual defaults where that commit has no settings file.
+// A failed read or refused file throws one cause without git's or the file's potentially untrusted text.
+function settingsAtFirstParent(run, sha) {
   try {
     const parent = run(['rev-parse', '--verify', '--quiet', `${sha}^1^{commit}`]).trim();
     if (!COMMIT.test(parent)) throw new Error('invalid first parent');
     const mode = run(['ls-tree', '--full-tree', '--format=%(objectmode)', parent, '--', SETTINGS_PATH]).trim();
     if (mode !== '' && mode !== '100644' && mode !== '100755') throw new Error('nonregular settings entry');
-    return readSettingsHeader(mode === '' ? undefined : run(['show', `${parent}:${SETTINGS_PATH}`]), SETTINGS_PATH).waitForOwner;
+    return readSettingsHeader(mode === '' ? undefined : run(['show', `${parent}:${SETTINGS_PATH}`]), SETTINGS_PATH);
   } catch {
     throw new Error(`the wait level at the first parent of ${sha} cannot be read: fetch origin, then open the report again`);
   }
@@ -987,8 +990,9 @@ function labelsAtMerge(number, names, merged, { executor, repository }) {
 }
 
 // Why the merge did or did not wait, from its records: the newest `Waiting for you:` first line its card got from the
-// window's opening to the merge, else the deliver step's judgement run again at the level of the merge's first parent,
-// `nothing` where it holds nothing and `disagrees` where it holds something no waiting record answers. The window opens
+// window's opening to the merge, else the deliver step's judgement run again under the merge's first-parent settings,
+// `nothing` where it holds nothing and `disagrees` where it finds a hold on every route. A fallback without verifiable
+// delivery evidence is unread. The window opens
 // at the card's newest `Claim:` comment made no later than the merge, since a card's work starts at its claim, which can
 // come before the pull request opens, and its earlier pull requests' records come before that claim; where there is no
 // such comment it opens with the pull request. The judgement reads the card's labels as they stood at the merge, as the
@@ -1004,14 +1008,17 @@ function mergeOutcome(pull, read, { sha, run, alts, noScreen, executor, reposito
     .findLast(({ line, at }) => line.startsWith(WAITING) && at >= opened && at <= merged)?.line;
   if (waiting !== undefined) return { outcome: 'waited', waiting };
   try {
-    const reasons = waitReasons(pull.body, alts, `pull request #${pull.number}`);
-    const level = levelAtFirstParent(run, sha);
+    const { waitForOwner: level, greptile } = settingsAtFirstParent(run, sha);
+    const { reasons, unprovenSignOffFallback } = assessReviewBody(pull.body, alts, `pull request #${pull.number}`, { signOffFallback: { greptile } });
     const atMerge = labelsAtMerge(read.card.number, labelNames(read.card.number, read.issue), merged, { executor, repository });
     const marked = showFirstAmong(read.card.number, atMerge);
     const holds = withHolds(reasons, { level, onScreen: !noScreen, marked });
-    if (holds.length === 0) return { outcome: 'nothing', level };
     const { free, dependent } = splitByRoute(holds);
     if (free.length > 0) return { outcome: 'disagrees', level, holds };
+    if (unprovenSignOffFallback) {
+      return { outcome: 'unread', lasting: true, cause: 'the saved sign-off fallback and the reviewed pull request head at delivery cannot be verified from this merge report' };
+    }
+    if (holds.length === 0) return { outcome: 'nothing', level };
     return { outcome: 'unread', cause: `this merge's route cannot be read: a Herdr job merges past ${dependent.join(', ')}, other routes wait for them`, lasting: true };
   } catch (error) {
     return { outcome: 'unread', cause: cause(error) };

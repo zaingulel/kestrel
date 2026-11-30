@@ -19,9 +19,30 @@ shared file edited without its manifest hash following fails the contract test. 
 symlinks, since a symlink reaches a Windows checkout as plain text: a skill lives in `.agents/skills/` and is copied
 whole to `.claude/skills/`, and each hook directory carries its own `.gitattributes` so hooks keep LF endings wherever
 line endings are converted; the contract test fails on a symlink, a copy that differs from its source, or a missing
-rule. A git hook's run permission is its committed file mode. The skills vendored from upstream repositories, each
-repository's kept with its licence in its own folder under `.agents/upstream/`, are verbatim copies: they are never
-edited in place, and an update replaces the vendored source and every copy of it whole.
+rule. A git hook's run permission is its committed file mode. For upstream pins and licences, see
+[Vendored skills and libraries](#vendored-skills-and-libraries).
+
+## Vendored skills and libraries
+
+Some skills come whole from other repositories. Each upstream repository has its own folder under `.agents/upstream/`,
+a verbatim copy kept with its licence. The canonical repository copies each installed skill whole from that folder. So
+you invoke a vendored skill by the same name, and reach it by the same path, as a first-party one. Seventeen skills
+come from upstream this way.
+
+| Upstream repository | Commit | What it supplies | Kept in |
+|---|---|---|---|
+| mattpocock/skills | 24fe0ef7737efae15c87225755e9f6f5965e4888 | Thirteen skills | `.agents/upstream/mattpocock-skills/` |
+| anthropics/claude-plugins-official | 44490cccaf6d9f82fdeec9416fbf7c9bd72575dc | `frontend-design`, from its `plugins/frontend-design/skills/frontend-design/` folder | `.agents/upstream/anthropics-claude-plugins-official/` |
+| anthropics/knowledge-work-plugins | 2d6f7e22dd25593f0f748010430ef86f19659735 | `accessibility-review`, from its `design/skills/accessibility-review/` folder, with the licence from that repository's root `LICENSE` | `.agents/upstream/anthropics-knowledge-work-plugins/` |
+| `supabase/agent-skills` | c9be0e931b7930f7d02126d04774d904c381e7d7 | `supabase` and `supabase-postgres-best-practices`, from its `skills/` folder, the complete skill trees with the repository's root MIT `LICENSE` | `.agents/upstream/supabase-agent-skills/` |
+| squirrelchat/smol-toml, version 1.9.1 from its npm package | None: taken from the package | The TOML parser's CommonJS build, `dist/index.cjs`, with its BSD-3-Clause `LICENSE`. The closeout cleanup helper loads it to read Codex's settings | `.agents/upstream/squirrelchat-smol-toml/` |
+
+Nobody edits a vendored copy. An upgrade replaces the upstream folder and every copy of it whole.
+
+The accessibility skill links to a `CONNECTORS.md` two folders up from itself. Upstream keeps that file at
+`design/CONNECTORS.md`, to explain the plugin's placeholders for connected tools. It is an optional reference the
+workflow does not carry, so the link resolves to nothing by intent. From each of the skill's three copies it would
+point outside the vendored folder, at a different place each time. The accessibility audit follows no connector note.
 
 ## Canonical recording
 
@@ -67,14 +88,26 @@ it again to the release's bytes, so a setting the adopter does not name follows 
 one stays.
 The settings file, the seat files and the manifest are committed together; the contract test refuses a seat that
 differs from the shared file anywhere but in a named value. An override changes a value the seat already carries. It
-may raise or lower any seat's effort, put a cheaper model on a seat or lower a turn limit. It may never put the
-costliest Claude or Codex model on a seat other than the ones `AGENTS.md` names for it under "Runtime notes", raise the
-turn limit of the `oracle` seat above 90 or of the `security-reviewer` seat above 150, or leave a seat's model to the
+may raise or lower any seat's effort, put any model the agent check knows on any seat, the costliest included, or
+lower a turn limit: the model limits `AGENTS.md` gives under "Runtime notes" are defaults the settings file overrides.
+It may never raise the turn limit of the `oracle` seat above 90 or of the `security-reviewer` seat above 150, or leave a seat's model to the
 session with `inherit`; a release update and `--render` refuse such a settings file before they write anything. Both
 judge only the values the settings file names: a release update judges them with the validator of the Fabraik
 distribution that invokes it, and `--render` with the copy of the workflow the repository has installed, so a value only
 a newer copy admits can be named after the release update that installs it. Where a skill, a guide page or a seat's own
 description names a seat's model or effort, it names the canonical default.
+
+**Model defaults.** The model limits `AGENTS.md` gives under "Runtime notes" are cost defaults, and the owner's choice
+of model wins over them: an owner instruction naming a model for a session, a job, a seat or a question, or an entry in
+the seat settings file, is followed as given. Without one, no session or seat reaches a costliest model on its own
+initiative, and a session never overrides a seat's configured model or effort. An owner instruction naming another
+model for a seat replaces the configured model wherever a skill says to dispatch or verify that seat as configured; its
+effort stays as configured. When the owner asks for a named seat's or model's opinion, the session obtains it: it
+dispatches that seat, or for a named model the read-only seat that best fits the question at that model, with the
+question and the statement that the owner asked for it, and a seat answers such a question whatever its usual trigger.
+The handoff check admits a builder or the architect only on its handoff form, so the session puts the question on
+that form: the architect's as its Decision, and a builder's as its Claim, with no file to edit and a verification
+command that changes nothing. Each seat's charter says how it answers.
 
 **How a repository names its runtimes.** The same settings file may carry `runtimes`, a list naming `claude`, `codex` or
 both; without it the repository runs both. Everything shared under `.claude/`, and `CLAUDE.md`, belongs to Claude Code;
@@ -140,6 +173,12 @@ scheduled. The sweep is chosen at install, by the `docSweep` answer of
 `fabraik init`, which an answers file for a GitHub board may leave out to turn it on, as a settings file without the
 key does, and changed later the same way as the runtimes; the update writes or removes the sweep's shared files to
 match, while the two manuals and the format pages are the repository's own files, which no update writes or removes.
+
+**How a repository chooses workflow guides.** The same settings file may carry `workflowGuides`. Omission and
+`true` keep the seven workflow explanation guides. `false` leaves them out. The manifest retains all seven entries.
+The workflow instructions stay installed. At install, use the `workflowGuides` key in an answers file.
+To change the selection after install, use “Change the workflow guide selection” in the destination distribution's
+update guide before editing settings. That procedure covers the customer links and the release update.
 
 **How a repository turns the docs site on.** The same settings file may carry `docsSite`, `off`, `local` or
 `online`; without it, as with `off`, the docs site is off, and the settings check refuses any other value. The docs
@@ -272,9 +311,12 @@ A coordinated Claude Code Herdr job is pinned to the workflow version recorded w
 run that version's copy, as `$FABRAIK_WORKFLOW_ROOT/.claude/hooks/<x>`, and its publication and merge-watch commands
 run only from that copy, as [Deliver](../resume/references/deliver.md#delivery) spells them. The pin covers the
 `hooks` of `.claude/settings.json`, `scripts/lib/workflow-pin.mjs` and the delivery-lane contract, the blob of
-its test file. An update whose changed paths name any of them defers and reports
-while a Herdr job record of the repository, a `ready.json` reservation or a watcher record, live or retained,
-exists; a lane change also defers on a retained receipt and goes to the owner. Codex jobs are not pinned.
+its test file. Before applying an update that changes any of them, defer and report while any live or retained Herdr
+job record, `ready.json` reservation or watcher record for the repository exists. For a named release update that replaces
+or removes the installed lane contract, follow the delivery drain in the destination distribution's update guide.
+Once that drain leaves only a receipt, run the destination updater on the original delivery host, under the original
+account and merge-watch state directory. The updater archives the receipt only after verifying its exact pull request
+merged or closed and its holder exited. Codex jobs are not pinned.
 
 Two limits stay accepted. A pinned job checks itself, so a frozen copy replaced by accident, the owner-menu writer
 included, is caught only at the next start or resume, where it is repaired. A bypassed drain can briefly split the

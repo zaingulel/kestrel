@@ -2,7 +2,7 @@
 // project's Herdr space, lists the startable Ready cards and the unfinished jobs, and starts one card's job as a kept Claude session running the
 // resume skill, in its own tab `job N`, under its run mark and bound to its one card, as the coordinator's own hc child.
 //
-// The library cases run openCoordinator, listCards, listUnfinished and startJob with an injected git, a fake herdrApp and a fake
+// The openCoordinator, listCards, listUnfinished and startJob cases use an injected git, a fake herdrApp and a fake
 // hc, each answering { code, stdout, stderr }, so they reach no Herdr; the git fake serves the fetch, the fetched-main settings
 // read, so the settings come through the real readCoordinator, and the job branch and worktree reads. The tracker cases hand
 // listCards, listUnfinished and startJob a fake raw `gh` behind the real tracker gate, so they reach no GitHub. The
@@ -16,7 +16,7 @@ import { createHash } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync,
   rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
-import { hostname, tmpdir } from 'node:os';
+import { hostname, tmpdir, userInfo } from 'node:os';
 import { basename, delimiter, dirname, join, relative, sep, win32 } from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
@@ -27,7 +27,7 @@ import { KIND_TYPES } from './board.mjs';
 import { boardReadExec, boardRequestKind, issueItemReply, issuesPage, leanBoardPage, leanNode, membership, onePageAtATime } from './board-fixtures.mjs';
 import { wakeCoordinator as wakeAfterMove } from './board-move.mjs';
 import { coordinatorTerminals, forwardedNotes, forwardNotes, jobPrompt, launchCoordinator, listCards, listUnfinished, openCoordinator, sameLaunchFolder, startForwarder, startJob, wakeCoordinator } from './coordinator.mjs';
-// relayToCoordinator through the namespace, so the file still loads where the export is missing.
+// Read followMain at test time so the absent operation does not prevent test collection.
 import * as coordinator from './coordinator.mjs';
 import { installFakeGh } from './fake-gh.mjs';
 import { runGh } from './gh-exec.mjs';
@@ -46,7 +46,7 @@ const OFF_LINUX = process.platform === 'linux' ? undefined : `the coordinator st
 const NO_EXTENSIONLESS_FAKES = process.platform === 'win32' && 'the fixture\'s fake git and hc are extensionless #! scripts on a colon-separated PATH, which Windows cannot run';
 
 const prompt = (login) => `Coordinate this project from its Herdr space: read .agents/skills/resume/references/herdr-lead.md whole and follow its "Coordinator" section.\n{"login":"${login}"}`;
-const argvFor = (model, effort, login) => ['/usr/bin/env', `ANTHROPIC_MODEL=${model}`, `CLAUDE_CODE_EFFORT_LEVEL=${effort}`, 'claude',
+const argvFor = (model, effort, login) => ['/usr/bin/env', `ANTHROPIC_MODEL=${model}`, `CLAUDE_CODE_EFFORT_LEVEL=${effort}`, 'FABRAIK_COORDINATED_COORDINATOR=1', 'claude',
   '--permission-mode', 'auto', '--', prompt(login)];
 
 const OID = 'a'.repeat(40);
@@ -106,11 +106,17 @@ function flagsOf(args) {
   return flags;
 }
 
-// A hc whose `get` answers the record `records` holds by address, or fails where there is none, recording every call.
+// A hc whose `get` fills missing addresses from the request, preserves explicit addresses, and records every call.
 function hcFor(records, calls) {
   return async (args) => {
     calls.push(args);
-    if (args[0] === 'get') return records[args[1]] === undefined ? { code: 1, stdout: '', stderr: 'no such terminal' } : { code: 0, stdout: JSON.stringify(records[args[1]]), stderr: '' };
+    if (args[0] === 'get') {
+      const record = records[args[1]];
+      if (record === undefined) return { code: 1, stdout: '', stderr: 'no such terminal' };
+      const reply = record !== null && typeof record === 'object' && !Array.isArray(record) && !Object.hasOwn(record, 'address')
+        ? { ...record, address: args[1] } : record;
+      return { code: 0, stdout: JSON.stringify(reply), stderr: '' };
+    }
     return { code: 0, stdout: '', stderr: '' };
   };
 }
@@ -450,6 +456,7 @@ function jobFixture({ root = ROOT, spaces, pages, refuseDetails, refuseOlder, de
   };
   const git = gitFor(settingsText({ coordinator: { model: 'sonnet', effort: 'high' } }), [], { root, branches, worktrees });
   // The options a coordinator wires beyond the tracker tools are typed loosely so the fake hands startJob what the command does.
+  fixture.herdrApp = herdrApp;
   fixture.hc = hc;
   fixture.start = (card, options = {}) => startJob(/** @type {any} */ ({ root, login: 'owner', card, herdrApp, hc, parent: 't0', ...tracker.options, now: () => Date.parse(RUN_AT),
     newSessionId: () => SESSION, hostname: 'here', transcript: () => undefined, cap: () => 10, capLock: (work) => work(), git,
@@ -484,7 +491,7 @@ const jobRunArgs = (name, card, tab, root) => {
   const main = pinGit(root, 'rev-parse', 'refs/heads/main');
   return ['run', '--bg', '--keep', '--parent', 't0', '--outlive-parent', '--name', name, '--cwd', root,
     '--label', 'herdr.space=spproject1', '--label', `herdr.tab=${tab}`, '--label', 'fabraik.role=job', '--label', 'fabraik.space=spproject1',
-    '--label', `fabraik.card=${card}`, '--label', `fabraik.session=${SESSION}`, '--label', `fabraik.workflow=${main}`, '--label', `fabraik.runstart=${RUN_AT}`,
+    '--label', `fabraik.card=${card}`, '--label', `fabraik.session=${SESSION}`, '--label', `fabraik.workflow=${main}`, '--label', 'fabraik.model=sonnet', '--label', 'fabraik.effort=high', '--label', `fabraik.runstart=${RUN_AT}`,
     '--json', '--', '/usr/bin/env', `PRE_APPROVED_RUN_SESSION=${RUN_AT}`, `PRE_APPROVED_RUN_CARD=${card}`, 'FABRAIK_COORDINATED_JOB=1', pinMark(root, main),
     'ANTHROPIC_MODEL=sonnet', 'CLAUDE_CODE_EFFORT_LEVEL=high', 'claude', '--permission-mode', 'auto', '--session-id', SESSION, '--', JOB_PROMPT(card)];
 };
@@ -515,7 +522,7 @@ test('coordinator starts card N as a kept Claude session running resume in its t
   assert.equal(flagsOf(tabNews[0]).name, 'job 5');
   assert.deepEqual(opens.runs(), [jobRunArgs('fabraik-job-5', 5, 'tb-job-5', root)]);
   assert.equal(opens.calls.at(-1)?.[0], 'run', 'the run is the last hc call');
-  assert.deepEqual(opens.lines, [`Card 5's job session fabraik-job-5 is starting in tab job 5 with session ${SESSION}, not yet confirmed: hc get fabraik-job-5 --json shows it.`]);
+  assert.deepEqual(opens.lines, [`Card 5's job session fabraik-job-5 is starting in tab job 5 with session ${SESSION}, requesting model sonnet at effort high, not yet confirmed: hc get fabraik-job-5 --json shows it.`]);
   assert.deepEqual(opens.tracker.log.gh, START_READS, 'one board read per start');
 
   // Tab job 6 is open already with no job terminal in it: it is reused, not refused, and no second tab opens.
@@ -869,6 +876,83 @@ test('coordinator lists and starts only the cards the lead\'s candidate rule tak
   assert.ok(started.app.some((args) => args[1] === 'tab.new'), 'card 5 opens its tab');
 });
 
+test('1126 an active Codex question frees a running place', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const root = fabraikRepository(t);
+  const other = join(dirname(root), 'palette');
+  const state = join(dirname(root), 'question-state');
+  const home = join(dirname(root), 'question-herdr');
+  const bindDir = join(state, 'fabraik-lead', 'codex-delivery');
+  mkdirSync(other);
+  mkdirSync(bindDir, { recursive: true, mode: 0o700 });
+  for (const [name, value] of Object.entries({ XDG_STATE_HOME: state, HERDR_APP_HOME: home })) {
+    const original = process.env[name];
+    process.env[name] = value;
+    t.after(() => {
+      if (original === undefined) delete process.env[name];
+      else process.env[name] = original;
+    });
+  }
+
+  const address = 't21';
+  const created = 1_795_000_000_100;
+  const parent = 't19';
+  const runStart = '2026-11-19T15:01:00Z';
+  const bindingKey = createHash('sha256').update(other + '\0t21').digest('hex');
+  writeFileSync(join(bindDir, 'bind-' + bindingKey + '.json'), JSON.stringify({
+    version: 1, root: other, repositoryId: 'R_palette', card: 21, runStart,
+    terminalAddress: 't21', terminalCreatedMs: 1_795_000_000_100, parentAddress: 't19',
+    threadId: 'd5f5b050-364c-4c87-b7bf-1539dcbc2dc9',
+  }), { mode: 0o600 });
+
+  const id = '1f2e3d4c5b6a79880123456789abcdef';
+  const folder = join(home, 'data', 'fabraik-asks', address, id);
+  mkdirSync(folder, { recursive: true });
+  const at = Date.now();
+  const ask = {
+    format: 1, id, terminal: 't21', pid: process.pid, repository: other, worktree: join(dirname(root), 'job-21'),
+    card: '21', role: 'job', kind: 'question', toolName: 'request_user_input', terminalPid: 1021,
+    terminalCreatedMs: 1_795_000_000_100, askedAt: at - 1000, deadline: at + 60_000,
+    questions: [{ id: 'palette', header: 'Palette', question: 'Which palette?', options: [{ label: 'Blue', description: 'Cool shades' }] }],
+  };
+  const start = async () => {
+    const job = jobFixture({ root, spaces: [space('spproject1', 'fabraik', [['tb1', '1']], null, root)], pages: READY_BOARD() });
+    job.addJob(address, 21, 'codex', 'working', { 'fabraik.space': 'sppalette', 'fabraik.runtime': 'codex', 'fabraik.runstart': runStart });
+    const launch = ['/usr/bin/env', 'PRE_APPROVED_RUN_SESSION=2026-11-19T15:01:00Z', 'PRE_APPROVED_RUN_CARD=21',
+      'FABRAIK_COORDINATED_JOB=1', 'codex', '--no-daemon', '--enable', 'default_mode_request_user_input'];
+    Object.assign(job.details[address], {
+      cwd: other, parent, created_ms: created, argv: launch,
+      foreground: { name: 'codex', pid: 1021, argv: ['codex', '--no-daemon'], cwd: other },
+      status: { app: 'codex', state: 'working' },
+    });
+    Object.assign(job.terminals[0], { cwd: other, parent, agent: 'codex' });
+    const code = await job.start(5, { cap: () => 1, now: () => at });
+    return { code, runs: job.runs(), said: job.lines.join('\n') };
+  };
+
+  writeFileSync(join(folder, 'ask.json'), JSON.stringify(ask));
+  const available = await start();
+  assert.equal(available.code, 0, 'the other project has an active unanswered question: ' + available.said);
+  assert.equal(available.runs.length, 1);
+
+  for (const [why, fields] of Object.entries({
+    invalid: { questions: [] },
+    expired: { deadline: at - 1 },
+    repository: { repository: root },
+    generation: { terminalCreatedMs: created + 1 },
+    answered: {},
+  })) {
+    writeFileSync(join(folder, 'ask.json'), JSON.stringify({ ...ask, ...fields }));
+    if (why === 'answered') writeFileSync(join(folder, 'answer.json'), JSON.stringify({
+      format: 1, askId: id, by: 'panel', answers: { palette: { choices: ['Blue'] } },
+    }));
+    const occupied = await start();
+    assert.equal(occupied.code, 1, why);
+    assert.deepEqual(occupied.runs, [], why);
+    assert.match(occupied.said, /1 of 1 running places are taken \(cards 21\)/, why);
+  }
+});
+
 test('a coordinator start counts running places from Herdr, and a job waiting on the owner takes none', async (t) => {
   if (OFF_LINUX) return t.skip(OFF_LINUX);
   const root = fabraikRepository(t);
@@ -1049,7 +1133,7 @@ function launchesReplacement(job, address, labels) {
 // the real repository `root` under the workflow version `commit`.
 const resumeRunArgs = (card, tab, root, commit) => ['run', '--bg', '--keep', '--parent', 't0', '--outlive-parent', '--name', `fabraik-job-${card}`, '--cwd', root,
   '--label', 'herdr.space=spproject1', '--label', `herdr.tab=${tab}`, '--label', 'fabraik.role=job', '--label', 'fabraik.space=spproject1',
-  '--label', `fabraik.card=${card}`, '--label', `fabraik.session=${KEPT_SESSION}`, '--label', `fabraik.workflow=${commit}`, '--label', `fabraik.runstart=${KEPT_RUN}`,
+  '--label', `fabraik.card=${card}`, '--label', `fabraik.session=${KEPT_SESSION}`, '--label', `fabraik.workflow=${commit}`, '--label', 'fabraik.model=sonnet', '--label', 'fabraik.effort=high', '--label', `fabraik.runstart=${KEPT_RUN}`,
   '--json', '--', '/usr/bin/env', `PRE_APPROVED_RUN_SESSION=${KEPT_RUN}`, `PRE_APPROVED_RUN_CARD=${card}`, 'FABRAIK_COORDINATED_JOB=1', pinMark(root, commit),
   'ANTHROPIC_MODEL=sonnet', 'CLAUDE_CODE_EFFORT_LEVEL=high', 'claude', '--permission-mode', 'auto', '--resume', KEPT_SESSION, '--', RESUME_PROMPT(card)];
 
@@ -1088,6 +1172,243 @@ test('a coordinator start resumes a job whose kept terminal lost its session, un
   assert.match(said, /resuming/i);
   assert.match(said, /not yet confirmed/i);
   assert.doesNotMatch(said, /\bresumed\b/i);
+});
+
+// new behaviour
+test('1159 a resumed job relaunches on its recorded model and effort, not the settings or a named choice', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  // The kept record says fable at low; the settings say sonnet at high and the start names haiku at max.
+  const root = fabraikRepository(t);
+  const main = pinGit(root, 'rev-parse', 'refs/heads/main');
+  const recorded = { 'fabraik.model': 'fable', 'fabraik.effort': 'low' };
+  const job = resumeFixture(root);
+  addKept(job, 't11', 5, 'live', { ...keptLabels(5), ...recorded });
+  launchesReplacement(job, 't20', { ...workflowLabels(main), ...recorded });
+  assert.equal(await job.start(5, { cap: () => 1, ...resumeOptions('file'), jobChoice: { model: 'haiku', effort: 'max', runtime: 'claude' } }), 0, job.lines.join('\n'));
+  const [args] = job.runs();
+  const labels = args.filter((_, i) => args[i - 1] === '--label');
+  assert.ok(args.includes('ANTHROPIC_MODEL=fable') && args.includes('CLAUDE_CODE_EFFORT_LEVEL=low'), args.join(' '));
+  assert.ok(labels.includes('fabraik.model=fable') && labels.includes('fabraik.effort=low'), labels.join(' '));
+  assert.ok(!args.some((word) => /^(ANTHROPIC_MODEL|CLAUDE_CODE_EFFORT_LEVEL)=(sonnet|high|haiku|max)$/.test(word)), args.join(' '));
+  assert.ok(job.lines.join('\n').includes('Card 5 keeps the model and effort it started on; a named choice applies only to a job that starts fresh.'), job.lines.join('\n'));
+});
+
+// new behaviour
+test('1159 a resume whose recorded effort label is malformed is refused and its record kept', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const root = fabraikRepository(t);
+  const main = pinGit(root, 'rev-parse', 'refs/heads/main');
+  const job = resumeFixture(root);
+  addKept(job, 't11', 5, 'live', { ...keptLabels(5), 'fabraik.model': 'fable', 'fabraik.effort': 'extreme' });
+  launchesReplacement(job, 't20', workflowLabels(main));
+  assert.equal(await job.start(5, { cap: () => 1, ...resumeOptions('file') }), 1, job.lines.join('\n'));
+  const [, cause] = job.lines.join('\n').trim().match(unresumable(5, KEPT_SESSION, 't11')) ?? [];
+  assert.ok(cause, `the refusal line: ${job.lines.join('\n')}`);
+  assert.match(cause, /fabraik\.effort/);
+  assert.deepEqual(job.calls.filter(([kind]) => ['kill', 'run', 'rm'].includes(kind)), [], 'nothing is ended, launched or removed');
+});
+
+// new behaviour
+test('1159 a resume whose records carry different model labels is refused and its records kept', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const root = fabraikRepository(t);
+  const main = pinGit(root, 'rev-parse', 'refs/heads/main');
+  const job = resumeFixture(root);
+  addKept(job, 't11', 5, 'live', { ...keptLabels(5), 'fabraik.model': 'fable', 'fabraik.effort': 'low' });
+  addKept(job, 't12', 5, 'finished', { ...keptLabels(5), 'fabraik.model': 'sonnet', 'fabraik.effort': 'low' });
+  launchesReplacement(job, 't20', workflowLabels(main));
+  assert.equal(await job.start(5, { cap: () => 1, ...resumeOptions('file') }), 1, job.lines.join('\n'));
+  const said = job.lines.join('\n');
+  assert.match(said, /^Card 5's session .+ could not be resumed: its records carry different fabraik\.model labels \(fable, sonnet\); nothing was started\./, said);
+  assert.deepEqual(job.calls.filter(([kind]) => ['kill', 'run', 'rm'].includes(kind)), [], 'nothing is ended, launched or removed');
+});
+
+// new behaviour
+test('1159 a legacy record kept beside its labelled replacement resumes on the replacement\'s model and effort', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  // Both records carry card 5's session and run start; only the later one carries the model and effort it was started on.
+  const root = fabraikRepository(t);
+  const main = pinGit(root, 'rev-parse', 'refs/heads/main');
+  const job = resumeFixture(root);
+  addKept(job, 't11', 5, 'live', keptLabels(5));
+  addKept(job, 't12', 5, 'finished', { ...keptLabels(5), 'fabraik.model': 'fable', 'fabraik.effort': 'low' });
+  job.details.t12.argv = legacyArgv('ANTHROPIC_MODEL=fable', 'CLAUDE_CODE_EFFORT_LEVEL=low');
+  launchesReplacement(job, 't20', { ...workflowLabels(main), 'fabraik.model': 'fable', 'fabraik.effort': 'low' });
+  assert.equal(await job.start(5, { cap: () => 1, ...resumeOptions('file') }), 0, job.lines.join('\n'));
+  const [args] = job.runs();
+  assert.ok(args.includes('ANTHROPIC_MODEL=fable') && args.includes('CLAUDE_CODE_EFFORT_LEVEL=low'), args.join(' '));
+});
+
+// new behaviour
+test('1159 a legacy record whose launch arguments disagree with its labelled replacement is refused and both kept', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const root = fabraikRepository(t);
+  const main = pinGit(root, 'rev-parse', 'refs/heads/main');
+  const job = resumeFixture(root);
+  addKept(job, 't11', 5, 'finished', keptLabels(5));
+  job.details.t11.argv = legacyArgv('ANTHROPIC_MODEL=sonnet', 'CLAUDE_CODE_EFFORT_LEVEL=high');
+  addKept(job, 't12', 5, 'finished', { ...keptLabels(5), 'fabraik.model': 'fable', 'fabraik.effort': 'low' });
+  job.details.t12.argv = legacyArgv('ANTHROPIC_MODEL=fable', 'CLAUDE_CODE_EFFORT_LEVEL=low');
+  launchesReplacement(job, 't20', { ...workflowLabels(main), 'fabraik.model': 'fable', 'fabraik.effort': 'low' });
+  assert.equal(await job.start(5, { cap: () => 1, ...resumeOptions('file') }), 1, job.lines.join('\n'));
+  assert.ok(job.lines.join('\n').includes('its fabraik.model and fabraik.effort labels fable and low disagree with its launch arguments sonnet and high'), job.lines.join('\n'));
+  assert.deepEqual(job.runs(), [], 'nothing is launched');
+  assert.deepEqual(job.calls.filter(([kind]) => ['kill', 'run', 'rm'].includes(kind)), [], 'nothing is ended, launched or removed');
+});
+
+// new behaviour
+test('1159 a Claude record whose launch sets its model twice is refused and kept', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const root = fabraikRepository(t);
+  const main = pinGit(root, 'rev-parse', 'refs/heads/main');
+  const job = resumeFixture(root);
+  addKept(job, 't11', 5, 'finished', { ...keptLabels(5), 'fabraik.model': 'fable', 'fabraik.effort': 'low' });
+  job.details.t11.argv = legacyArgv('ANTHROPIC_MODEL=fable', 'ANTHROPIC_MODEL=sonnet', 'CLAUDE_CODE_EFFORT_LEVEL=low');
+  launchesReplacement(job, 't20', { ...workflowLabels(main), 'fabraik.model': 'fable', 'fabraik.effort': 'low' });
+  assert.equal(await job.start(5, { cap: () => 1, ...resumeOptions('file') }), 1, job.lines.join('\n'));
+  assert.ok(job.lines.join('\n').includes('its launch arguments carry ANTHROPIC_MODEL more than once'), job.lines.join('\n'));
+  assert.deepEqual(job.runs(), [], 'nothing is launched');
+  assert.deepEqual(job.calls.filter(([kind]) => ['kill', 'run', 'rm'].includes(kind)), [], 'nothing is ended, launched or removed');
+});
+
+// new behaviour
+test('1159 a job recorded before model labels resumes on the settings even with a named choice', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const root = fabraikRepository(t);
+  const main = pinGit(root, 'rev-parse', 'refs/heads/main');
+  const job = resumeFixture(root);
+  addKept(job, 't11', 5, 'live', keptLabels(5));
+  launchesReplacement(job, 't20', workflowLabels(main));
+  assert.equal(await job.start(5, { cap: () => 1, ...resumeOptions('file'), jobChoice: { model: 'haiku', effort: 'max', runtime: 'claude' } }), 0, job.lines.join('\n'));
+  const [args] = job.runs();
+  assert.ok(args.includes('ANTHROPIC_MODEL=sonnet') && args.includes('CLAUDE_CODE_EFFORT_LEVEL=high'), args.join(' '));
+  assert.ok(!args.some((word) => /haiku|max/.test(word)), args.join(' '));
+  const said = job.lines.join('\n');
+  assert.ok(said.includes('Card 5 started before its model and effort were recorded, so it resumes on sonnet at effort high; a named choice applies only to a job that starts fresh.'), said);
+  assert.ok(!said.includes('keeps the model and effort it started on'), said);
+});
+
+// A legacy job's record as Herdr keeps it: the argv of the real Claude launch, carrying the pair `entries`.
+const legacyArgv = (...entries) => ['/usr/bin/env', `PRE_APPROVED_RUN_SESSION=${KEPT_RUN}`, 'PRE_APPROVED_RUN_CARD=5', 'FABRAIK_COORDINATED_JOB=1', ...entries,
+  'claude', '--permission-mode', 'auto', '--resume', KEPT_SESSION, '--', RESUME_PROMPT(5)];
+
+// new behaviour
+test('1159 a job recorded before model labels resumes on the model and effort its launch carried', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  // The launch carried sonnet at high; the settings now say opus at medium and the start names fable at low.
+  const root = fabraikRepository(t);
+  const main = pinGit(root, 'rev-parse', 'refs/heads/main');
+  const job = resumeFixture(root);
+  addKept(job, 't11', 5, 'finished', keptLabels(5));
+  job.details.t11.argv = legacyArgv('ANTHROPIC_MODEL=sonnet', 'CLAUDE_CODE_EFFORT_LEVEL=high');
+  launchesReplacement(job, 't20', { ...workflowLabels(main), 'fabraik.model': 'sonnet', 'fabraik.effort': 'high' });
+  const git = gitFor(settingsText({ coordinator: { model: 'opus', effort: 'medium' } }), [], { root, branches: [5] });
+  assert.equal(await job.start(5, { git, cap: () => 1, ...resumeOptions('file'), jobChoice: { model: 'fable', effort: 'low', runtime: 'claude' } }), 0, job.lines.join('\n'));
+  const [args] = job.runs();
+  const labels = args.filter((_, i) => args[i - 1] === '--label');
+  assert.ok(args.includes('ANTHROPIC_MODEL=sonnet') && args.includes('CLAUDE_CODE_EFFORT_LEVEL=high'), args.join(' '));
+  assert.ok(labels.includes('fabraik.model=sonnet') && labels.includes('fabraik.effort=high'), labels.join(' '));
+  assert.ok(!args.some((word) => /^(ANTHROPIC_MODEL|CLAUDE_CODE_EFFORT_LEVEL)=(opus|medium|fable|low)$/.test(word)), args.join(' '));
+  assert.ok(job.lines.join('\n').includes('Card 5 keeps the model and effort it started on; a named choice applies only to a job that starts fresh.'), job.lines.join('\n'));
+});
+
+// new behaviour
+test('1159 a legacy resume whose launches carried different models or a half pair is refused and its records kept', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const root = fabraikRepository(t);
+  const main = pinGit(root, 'rev-parse', 'refs/heads/main');
+  const pair = (model, effort) => legacyArgv(`ANTHROPIC_MODEL=${model}`, `CLAUDE_CODE_EFFORT_LEVEL=${effort}`);
+  for (const { records, cause } of [
+    { records: [pair('sonnet', 'high'), pair('haiku', 'low')], cause: 'its records were launched on different models and efforts (sonnet at high, haiku at low)' },
+    { records: [legacyArgv('ANTHROPIC_MODEL=sonnet')], cause: 'its launch arguments carry ANTHROPIC_MODEL but no CLAUDE_CODE_EFFORT_LEVEL' },
+  ]) {
+    const job = resumeFixture(root);
+    records.forEach((argv, i) => {
+      const address = `t${11 + i}`;
+      addKept(job, address, 5, 'finished', keptLabels(5));
+      job.details[address].argv = argv;
+    });
+    launchesReplacement(job, 't20', workflowLabels(main));
+    assert.equal(await job.start(5, { cap: () => 1, ...resumeOptions('file') }), 1, job.lines.join('\n'));
+    assert.ok(job.lines.join('\n').includes(cause), `${cause}: ${job.lines.join('\n')}`);
+    assert.deepEqual(job.calls.filter(([kind]) => ['kill', 'run', 'rm'].includes(kind)), [], 'nothing is ended, launched or removed');
+  }
+});
+
+// new behaviour
+test('1159 a resumed replacement whose model label differs from its record is refused', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const root = fabraikRepository(t);
+  const main = pinGit(root, 'rev-parse', 'refs/heads/main');
+  const job = resumeFixture(root);
+  addKept(job, 't11', 5, 'live', { ...keptLabels(5), 'fabraik.model': 'fable', 'fabraik.effort': 'low' });
+  launchesReplacement(job, 't20', { ...workflowLabels(main), 'fabraik.model': 'sonnet', 'fabraik.effort': 'low' });
+  assert.equal(await job.start(5, { cap: () => 1, ...resumeOptions('file') }), 1, job.lines.join('\n'));
+  const said = job.lines.join('\n');
+  assert.ok(said.startsWith(`Card 5's session ${KEPT_SESSION} could not be resumed: `), said);
+  assert.match(said, /fabraik\.model/);
+  assert.deepEqual(job.calls.filter(([kind]) => kind === 'rm').map(([, target]) => target), ['t20'], 'only the replacement is removed');
+  assert.ok(job.terminals.some(({ address }) => address === 't11'), 'the old record is kept');
+});
+
+// new behaviour
+test('1159 a resumed replacement whose effort label differs from its record is refused', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const root = fabraikRepository(t);
+  const main = pinGit(root, 'rev-parse', 'refs/heads/main');
+  const job = resumeFixture(root);
+  addKept(job, 't11', 5, 'live', { ...keptLabels(5), 'fabraik.model': 'fable', 'fabraik.effort': 'low' });
+  launchesReplacement(job, 't20', { ...workflowLabels(main), 'fabraik.model': 'fable', 'fabraik.effort': 'high' });
+  assert.equal(await job.start(5, { cap: () => 1, ...resumeOptions('file') }), 1, job.lines.join('\n'));
+  const said = job.lines.join('\n');
+  assert.ok(said.startsWith(`Card 5's session ${KEPT_SESSION} could not be resumed: `), said);
+  assert.match(said, /fabraik\.effort/);
+  assert.deepEqual(job.calls.filter(([kind]) => kind === 'rm').map(([, target]) => target), ['t20'], 'only the replacement is removed');
+  assert.ok(job.terminals.some(({ address }) => address === 't11'), 'the old record is kept');
+});
+
+// new behaviour
+test('1159 a resume whose record carries only one of the model and effort labels is refused', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const root = fabraikRepository(t);
+  const main = pinGit(root, 'rev-parse', 'refs/heads/main');
+  const job = resumeFixture(root);
+  addKept(job, 't11', 5, 'live', { ...keptLabels(5), 'fabraik.model': 'fable' });
+  launchesReplacement(job, 't20', workflowLabels(main));
+  assert.equal(await job.start(5, { cap: () => 1, ...resumeOptions('file') }), 1, job.lines.join('\n'));
+  const [, cause] = job.lines.join('\n').trim().match(unresumable(5, KEPT_SESSION, 't11')) ?? [];
+  assert.ok(cause, `the refusal line: ${job.lines.join('\n')}`);
+  assert.match(cause, /fabraik\.effort/);
+  assert.deepEqual(job.calls.filter(([kind]) => ['kill', 'run', 'rm'].includes(kind)), [], 'nothing is ended, launched or removed');
+});
+
+// new behaviour
+test('1159 a Claude resume whose labels disagree with its own launch arguments is refused and its record kept', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const root = fabraikRepository(t);
+  const main = pinGit(root, 'rev-parse', 'refs/heads/main');
+  const job = resumeFixture(root);
+  addKept(job, 't11', 5, 'finished', { ...keptLabels(5), 'fabraik.model': 'sonnet', 'fabraik.effort': 'high' });
+  job.details.t11.argv = legacyArgv('ANTHROPIC_MODEL=fable', 'CLAUDE_CODE_EFFORT_LEVEL=low');
+  launchesReplacement(job, 't20', workflowLabels(main));
+  assert.equal(await job.start(5, { cap: () => 1, ...resumeOptions('file') }), 1, job.lines.join('\n'));
+  const [, cause] = job.lines.join('\n').trim().match(unresumable(5, KEPT_SESSION, 't11')) ?? [];
+  assert.equal(cause, 'its fabraik.model and fabraik.effort labels sonnet and high disagree with its launch arguments fable and low', job.lines.join('\n'));
+  assert.deepEqual(job.calls.filter(([kind]) => ['kill', 'run', 'rm'].includes(kind)), [], 'nothing is ended, launched or removed');
+});
+
+test('1159 a Claude resume whose labels have no pair in its own launch arguments is refused and its record kept', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const root = fabraikRepository(t);
+  const main = pinGit(root, 'rev-parse', 'refs/heads/main');
+  const job = resumeFixture(root);
+  addKept(job, 't11', 5, 'finished', { ...keptLabels(5), 'fabraik.model': 'sonnet', 'fabraik.effort': 'high' });
+  job.details.t11.argv = legacyArgv();
+  launchesReplacement(job, 't20', workflowLabels(main));
+  assert.equal(await job.start(5, { cap: () => 1, ...resumeOptions('file') }), 1, job.lines.join('\n'));
+  const [, cause] = job.lines.join('\n').trim().match(unresumable(5, KEPT_SESSION, 't11')) ?? [];
+  assert.equal(cause, 'its fabraik.model and fabraik.effort labels sonnet and high disagree with its launch arguments, which carry none', job.lines.join('\n'));
+  assert.deepEqual(job.calls.filter(([kind]) => ['kill', 'run', 'rm'].includes(kind)), [], 'nothing is ended, launched or removed');
 });
 
 // new behaviour: a Herdr job waits in Awaiting push only for the show-me-first marker, so a restart resumes a card there
@@ -1135,7 +1456,7 @@ function writable(path) {
   for (const name of readdirSync(path)) writable(join(path, name));
 }
 function workflowRepository(t) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'coordinator-pin-')));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'coordinator-pin-')));
   t.after(() => {
     writable(root);
     rmSync(root, { recursive: true, force: true });
@@ -1167,7 +1488,7 @@ const pinMark = (root, commit) => `FABRAIK_WORKFLOW_ROOT=${pinnedRoot(root, comm
 // The argv Herdr retains for a Claude job of card 5 launched with the extra launch marks `marks`.
 const retainedArgv = (marks) => ['/usr/bin/env', `PRE_APPROVED_RUN_SESSION=${KEPT_RUN}`, 'PRE_APPROVED_RUN_CARD=5', 'FABRAIK_COORDINATED_JOB=1', ...marks,
   'ANTHROPIC_MODEL=sonnet', 'CLAUDE_CODE_EFFORT_LEVEL=high', 'claude', '--permission-mode', 'auto', '--resume', KEPT_SESSION, '--', RESUME_PROMPT(5)];
-const workflowLabels = (commit) => ({ ...keptLabels(5), 'fabraik.workflow': commit });
+const workflowLabels = (commit) => ({ ...keptLabels(5), 'fabraik.workflow': commit, 'fabraik.model': 'sonnet', 'fabraik.effort': 'high' });
 // Adds card 5's finished kept terminal `address`, whose Claude exited, with its retained `argv` and `labels`.
 function addRetained(job, address, argv, labels) {
   addKept(job, address, 5, 'finished', labels);
@@ -1187,6 +1508,1060 @@ const endsLaunchesOrRemoves = (job) => job.calls.filter(([kind]) => ['kill', 'ru
 // Everything a start told the coordinator or the job: its printed lines, the launched prompts and any text sent.
 const toldOf = (job) => [...job.lines, ...job.runs().map((run) => run.at(-1)),
   ...job.calls.filter(([kind]) => kind === 'send').map((args) => args.slice(2).join(' '))].join('\n');
+
+const ROOT_ADVANCED = /\b(?:advanced|fast-forwarded)\b/i;
+function assertRootFollowReport(line, reason) {
+  assert.match(line, /^[^\r\n]+\r?\n?$/);
+  assert.match(line, reason);
+}
+
+test('coordinator keeps the root while a project job runs and catches up when idle', async (t) => {
+  const root = workflowRepository(t);
+  pinGit(root, 'config', 'core.autocrlf', 'false');
+  const notes = join(root, 'notes.txt');
+  const workflowPin = join(root, 'scripts', 'lib', 'workflow-pin.mjs');
+  const localOid = pinGit(root, 'rev-parse', 'refs/heads/main');
+  const fetchedOid = advanceMain(root, 'M2');
+  const fetchedNotes = readFileSync(notes);
+  pinGit(root, 'reset', '--hard', localOid);
+  const otherRoot = dirname(root);
+  const job = jobFixture({ root, spaces: [
+    space('spproject1', basename(root), [], null, root),
+    space('spother', 'Other project', [], null, otherRoot),
+  ], pages: [] });
+  const posix = process.platform !== 'win32';
+  const pidFor = (address) => 1000 + 2 * Number(address.slice(1));
+  const nativeRoots = new Map();
+  const holderPid = 80;
+  const callerPid = 101;
+  const socket = '/tmp/fixture-herdr.sock';
+  const created = Date.parse('2026-11-27T10:00:00Z');
+  if (posix) {
+    job.details.t1 = { ...job.details.t0, address: 't1', pid: pidFor('t1'), created_ms: created };
+    job.coordinatorAddresses = ['t1'];
+    job.terminals.push({ address: 't1', cwd: root, state: 'live' });
+  }
+  /** @param {string} address @param {string} cwd @param {string[]} [terminalArgv] @param {string} [executable] */
+  const setNative = (address, cwd, terminalArgv, executable) => {
+    const pid = pidFor(address);
+    const foregroundPid = terminalArgv ? pid : pid + 1;
+    nativeRoots.set(pid, { address, cwd, foregroundPid, terminalArgv, executable });
+  };
+  if (posix) setNative('t1', root, ['/bin/bash', '-i'], '/bin/bash');
+  const processes = () => [
+    { pid: holderPid, parent: 1, group: holderPid, fg: -1, tty: '?', session: holderPid, device: 0, tick: 100, time: '09:59:59' },
+    { pid: callerPid, parent: pidFor('t1'), group: callerPid, fg: -1, tty: '?', session: callerPid, device: 0, tick: 300, time: '10:00:01' },
+    ...[...nativeRoots].flatMap(([pid, { foregroundPid }]) => {
+      const terminal = { pid, parent: holderPid, group: pid, fg: foregroundPid, tty: `pts/${pid}`,
+        session: pid, device: 34816 + pid, tick: 200, time: '10:00:00' };
+      return foregroundPid === pid ? [terminal] : [terminal, { ...terminal, pid: foregroundPid, parent: pid,
+        group: foregroundPid, tick: 300, time: '10:00:01' }];
+    }),
+  ];
+  const manualProcessOps = {
+    socket, callerPid,
+    run(tool, argv) {
+      if (tool !== 'ps') throw new Error('unexpected native process tool');
+      const fields = 'pid= ppid= pgid= tpgid= tty= lstart=';
+      const global = argv.join(' ') === '-ww -A -o pid= -o ppid= -o pgid= -o tpgid= -o tty= -o lstart=';
+      const scoped = argv[0] === '-ww' && argv[1] === '-p' && argv.filter((_, index) => index > 3 && index % 2 === 0).join(' ') === fields;
+      if (!global && !scoped) throw new Error('unexpected native process arguments');
+      const requested = new Set(scoped ? argv[2].split(',').map(Number) : []);
+      const stdout = processes().filter(({ pid }) => global || requested.has(pid)).map(({ pid, parent, group, fg, tty, time }) =>
+        `${pid} ${parent} ${group} ${fg} ${tty} Fri Nov 27 ${time} 2026\n`).join('');
+      return { status: 0, stdout, stderr: '' };
+    },
+    openProcess(pid) {
+      if (!processes().some((entry) => entry.pid === pid)) throw new Error('unexpected native process');
+      return {
+        readFile(field) {
+          const row = processes().find((entry) => entry.pid === pid);
+          if (!row) throw new Error('native identity disappeared');
+          if (field === 'stat') {
+            const stat = ['S', row.parent, row.group, row.session, row.device, row.fg, ...Array(13).fill(0), row.tick];
+            return Buffer.from(`${pid} (command) ${stat.join(' ')}\n`);
+          }
+          const terminal = nativeRoots.get(pid);
+          if (field === 'environ' && terminal) return Buffer.from(`HC_TERMINAL_ID=${terminal.address}\0HC_TERMINAL_SOCKET=${socket}\0`);
+          if (field === 'cmdline' && terminal?.terminalArgv) return Buffer.from(`${terminal.terminalArgv.join('\0')}\0`);
+          throw new Error('unexpected scoped process file read');
+        },
+        readLink(field) {
+          const terminal = [...nativeRoots.values()].find(({ foregroundPid }) => foregroundPid === pid);
+          if (field === 'cwd' && terminal) return terminal.cwd;
+          if (field === 'exe' && terminal?.executable) return terminal.executable;
+          throw new Error('unexpected scoped process link');
+        },
+        close() {},
+      };
+    },
+  };
+  const accountHome = win32.normalize(otherRoot);
+  const interpreter = win32.join(accountHome, '.local', 'share', 'fabraik', 'root-observer', 'Scripts', 'python.exe');
+  const windowsProcessOps = {
+    accountHome: () => accountHome,
+    resolveWindowsPath(path, kind) {
+      if (kind === 'directory') return win32.normalize(realpathSync.native(path));
+      assert.equal(win32.normalize(path), interpreter);
+      return interpreter;
+    },
+    /** @param {string} tool @param {string[]} argv @param {string} [input] */
+    run(tool, argv, input) {
+      assert.equal(tool, interpreter);
+      assert.deepEqual(argv.slice(0, 4), ['-I', '-B', '-S', '-c']);
+      assert.equal(argv.length, 5);
+      assert.ok(argv[4].trim());
+      assert.ok(typeof input === 'string');
+      const { holders, terminals } = JSON.parse(input);
+      assert.deepEqual(holders, [holderPid]);
+      const before = [];
+      const roots = [];
+      const directories = [];
+      for (const { address, pid } of terminals) {
+        const nativeRoot = nativeRoots.get(pid);
+        assert.ok(nativeRoot?.address === address, 'unexpected native terminal root');
+        const image = nativeRoot.executable ? win32.basename(nativeRoot.executable) : 'node.exe';
+        const idle = image === 'powershell.exe';
+        before.push({ rootPid: pid, pid, ppid: holderPid, birth: 200, image });
+        roots.push({ pid, creatorPid: holderPid, creatorBirth: 100, verified: true, idle });
+        if (!idle) directories.push({ pid, path: win32.normalize(nativeRoot.cwd) });
+      }
+      return { status: 0, stdout: JSON.stringify({ before, after: before, roots, directories }), stderr: '' };
+    },
+  };
+  const hc = async (args) => args.join(' ') === 'server status --json'
+    ? { code: 0, stdout: JSON.stringify({ holders: [{ pid: holderPid, instance: 'fixture-holder', current: true }] }), stderr: '' }
+    : job.hc(args);
+  const addLive = (address, cwd, labels = {}, state = 'working') => {
+    job.terminals.push({ address, cwd, state: 'live' });
+    const pid = pidFor(address);
+    const record = liveRecord({ status: { state }, pid, foregroundPid: pid + 1 });
+    const detail = { ...record, address, cwd, ...(posix ? { created_ms: created } : {}), foreground: { ...record.foreground, cwd }, labels };
+    job.details[address] = detail;
+    return detail;
+  };
+  const remove = (address) => {
+    nativeRoots.delete(pidFor(address));
+    job.terminals = job.terminals.filter((terminal) => terminal.address !== address);
+    delete job.details[address];
+  };
+  const active = /\b(?:running|live|active|blocked)\b.*\b(?:job|terminal|holder)\b|\b(?:job|terminal|holder|worktree)\b.*\b(?:running|live|active|blocked|in use)\b/i;
+  const followMain = Reflect.get(coordinator, 'followMain');
+  /** @param {number} code @param {RegExp} reason @param {{ target?: string, recordedLocalOid?: string, beforeLock?: () => void }} [options] */
+  const expect = async (code, reason, { target = fetchedOid, recordedLocalOid, beforeLock = () => {} } = {}) => {
+    const mainBefore = pinGit(root, 'rev-parse', 'refs/heads/main');
+    const fetchedBefore = pinGit(root, 'rev-parse', 'refs/remotes/origin/main');
+    const statusBefore = pinGit(root, 'status', '--porcelain');
+    const notesBefore = readFileSync(notes);
+    const pinBefore = readFileSync(workflowPin);
+    const lines = [];
+    const mergeLockStates = [];
+    let locked = false;
+    const capLock = async (work) => {
+      beforeLock();
+      locked = true;
+      try {
+        return await work();
+      } finally {
+        locked = false;
+      }
+    };
+    const git = (args) => {
+      if (args[0] === 'merge') mergeLockStates.push(locked);
+      return execFileSync('git', args, { cwd: root, env: gitEnvironment(), encoding: 'utf8', stdio: 'pipe' });
+    };
+    const result = await followMain({
+      root, herdrApp: job.herdrApp, hc, parent: posix ? 't1' : 't0', capLock, git, print: (line) => lines.push(line),
+      platform: posix ? 'linux' : process.platform, localOid: recordedLocalOid ?? mainBefore, fetchedOid: target,
+      manualProcessOps: posix ? manualProcessOps : windowsProcessOps,
+    });
+    assert.equal(result, code, lines.join('\n'));
+    assert.equal(lines.length, 1);
+    assertRootFollowReport(lines[0], reason);
+    assert.deepEqual(mergeLockStates, code === 0 ? [true] : [], 'merge only on advance and while the cap lock is held');
+    assert.equal(pinGit(root, 'rev-parse', 'refs/heads/main'), code === 0 ? target : mainBefore);
+    assert.equal(pinGit(root, 'rev-parse', 'refs/remotes/origin/main'), fetchedBefore);
+    assert.equal(pinGit(root, 'status', '--porcelain'), code === 0 ? '' : statusBefore);
+    assert.deepEqual(readFileSync(notes), code === 0 ? fetchedNotes : notesBefore);
+    assert.deepEqual(readFileSync(workflowPin), pinBefore);
+  };
+
+  addLive('t6', otherRoot, { ...keptLabels(6), 'fabraik.space': 'spother', 'herdr.space': 'spother' });
+  setNative('t6', otherRoot);
+  addLive('t5', root, workflowLabels(localOid), 'blocked');
+  await expect(7, active);
+  remove('t5');
+  await expect(0, ROOT_ADVANCED);
+  await expect(7, /\b(?:stale|moved|changed)\b|no longer match/i, { recordedLocalOid: localOid });
+  pinGit(root, 'reset', '--hard', localOid);
+
+  job.replies.ls = { code: 0, stdout: '{"terminals":null}', stderr: '' };
+  await expect(1, /\bunavailable\b|\bunreadable\b|\b(?:could not|cannot) (?:read|list)\b/i);
+  delete job.replies.ls;
+
+  const worktree = realpathSync.native(mkdtempSync(join(tmpdir(), 'coordinator-follow-job-')));
+  t.after(() => rmSync(worktree, { recursive: true, force: true }));
+  pinGit(root, 'worktree', 'add', '-b', 'job/9', worktree);
+  const jobFolder = join(worktree, 'scripts');
+  addLive('t9', jobFolder);
+  setNative('t9', jobFolder);
+  await expect(7, active);
+  remove('t9');
+  // A holder appears at lock entry, after any unlocked observation would have seen an idle project.
+  await expect(7, active, {
+    beforeLock: () => {
+      addLive('t7', jobFolder);
+      setNative('t7', jobFolder);
+    },
+  });
+  remove('t7');
+
+  const restoreAfter = (child, address) => {
+    child.after(() => {
+      remove(address);
+      pinGit(root, 'reset', '--hard', localOid);
+    });
+  };
+  await t.test('a foreground holder entering the worktree under the lock holds main', async (child) => {
+    restoreAfter(child, 't7');
+    await expect(7, active, {
+      beforeLock: () => {
+        const holder = addLive('t7', otherRoot);
+        holder.foreground.cwd = jobFolder;
+        setNative('t7', jobFolder);
+      },
+    });
+  });
+
+  await t.test('a worktree command with the terminal PID holds main but an idle shell allows catch-up', async (child) => {
+    restoreAfter(child, 't8');
+    const holder = addLive('t8', jobFolder);
+    const command = [process.execPath, 'task.mjs'];
+    setNative('t8', jobFolder, command, process.execPath);
+    Object.assign(holder, {
+      argv: command, status: null,
+      foreground: { name: basename(process.execPath), pid: holder.pid, cwd: jobFolder, argv: command },
+    });
+    try {
+      await expect(7, active);
+    } finally {
+      // A failed hold can advance main, so the idle shell still needs the original tip.
+      pinGit(root, 'reset', '--hard', localOid);
+      const shell = posix ? ['/bin/bash', '-i'] : ['powershell.exe', '-NoExit'];
+      setNative('t8', jobFolder, shell, shell[0]);
+      Object.assign(holder, {
+        argv: shell,
+        foreground: { ...holder.foreground, name: basename(shell[0]), argv: shell },
+      });
+      await expect(0, ROOT_ADVANCED);
+    }
+  });
+
+  writeFileSync(notes, 'local changes\n');
+  await expect(7, /\b(?:dirty|uncommitted)\b|local changes|not clean/i);
+  pinGit(root, 'commit', '-am', 'Local changes');
+  await expect(7, /\bdiverg(?:e[ds]?|ent|ence)\b|not (?:an? )?ancestor/i);
+  pinGit(root, 'reset', '--hard', localOid);
+
+  pinGit(root, 'update-ref', 'refs/remotes/origin/main', localOid);
+  await expect(7, /\b(?:stale|moved|changed)\b|no longer match/i);
+
+  writeFileSync(workflowPin, '// changed pin contract\n');
+  pinGit(root, 'commit', '-am', 'Change the pin contract');
+  const pinTarget = pinGit(root, 'rev-parse', 'refs/heads/main');
+  pinGit(root, 'update-ref', 'refs/remotes/origin/main', pinTarget);
+  pinGit(root, 'reset', '--hard', localOid);
+  const retained = keptTerminal('t5', 5, 'finished', workflowLabels(localOid));
+  job.terminals.push({ ...retained.entry, cwd: root });
+  job.details.t5 = { ...retained.record, pid: pidFor('t5'), cwd: root, argv: retainedArgv([pinMark(root, localOid)]) };
+  await expect(7, /\b(?:retained|kept|finished)\b.*\b(?:job|terminal|record)\b|\b(?:job|terminal|record)\b.*\b(?:retained|kept|finished)\b/i,
+    { target: pinTarget });
+});
+
+// new behaviour: manual worktree activity is decided by the native foreground observed at the write.
+test('coordinator holds main for an uncached POSIX worktree command', async (t) => {
+  if (process.platform === 'win32') return t.skip('requires a POSIX fixture host');
+  const root = workflowRepository(t);
+  const localOid = pinGit(root, 'rev-parse', 'refs/heads/main');
+  const fetchedOid = advanceMain(root, 'M2');
+  const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'coordinator-manual-')));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+  const worktree = join(scratch, 'job');
+  pinGit(root, 'branch', 'job/9', localOid);
+  const address = 't9';
+  const coordinatorPid = 100;
+  const holderPid = 80;
+  const callerPid = 101;
+  const shell = ['/bin/bash', '-i'];
+  const shellPid = 4100;
+  const commandPid = 4101;
+  const shellLink = `/proc/${shellPid}/cwd`;
+  const commandLink = `/proc/${commandPid}/cwd`;
+  const socket = '/tmp/fixture-herdr.sock';
+  const created = Date.parse('2026-11-27T10:00:00Z');
+  const metadataFields = ['pid=', 'ppid=', 'pgid=', 'tpgid=', 'tty=', 'lstart='];
+  const metadata = ['-ww', '-A', ...metadataFields.flatMap((field) => ['-o', field])];
+  const shellImage = ['-ww', '-p', String(shellPid), '-o', 'pid=', '-o', 'ucomm='];
+  const shellArgs = ['-ww', '-p', String(shellPid), '-o', 'pid=', '-o', 'args='];
+  const sentinel = 'token=fixture-private-manual-probe-123';
+  const unavailable = /^Root update unavailable: .+/;
+  const terminalUnavailable = /^Root update unavailable: terminal worktree activity could not be verified\.$/;
+  const holder = /\bterminal t9\b/i;
+  const cases = [
+    { name: 'stable foreground changes from outside to the worktree', code: 1, reason: terminalUnavailable, cwdChanges: true },
+    { name: 'same process runs a command after its first idle sample', code: 1, reason: terminalUnavailable, idleChanges: true },
+    { name: 'active executable carries a shell-shaped title', code: 7, reason: holder, falseShell: true },
+    { name: 'local terminal PID has a different native holder', code: 1, reason: terminalUnavailable, wrongHolder: true, noPrivate: true },
+    { name: 'Coordinator-only inventory omits a native holder terminal', code: 1, reason: terminalUnavailable, coordinatorOnly: true, noPrivate: true },
+    { name: 'holder child carries the wrong terminal marker', code: 1, reason: terminalUnavailable, wrongMarker: true },
+    { name: 'Linux process identity changes between census and descriptor reads', code: 1, reason: terminalUnavailable, linuxReplaced: true, noPrivate: true },
+    { name: 'verified idle shell has an unreadable directory', code: 0, reason: ROOT_ADVANCED, idle: true, missingCwd: true },
+    { name: 'active command has an unreadable directory', code: 1, reason: terminalUnavailable, missingCwd: true },
+    { name: 'Darwin verifies a live foreground with a shell title and a different image', code: 7, reason: /^Root update held: .+/, darwin: true, falseShell: true },
+    { name: 'Darwin holder has an unlisted native terminal', code: 1, reason: terminalUnavailable, darwin: true, extraRoot: true, noPrivate: true },
+    { name: 'Darwin private read would target a changed native process', code: 1, reason: terminalUnavailable, darwin: true, falseShell: true, darwinReplaced: true },
+    { name: 'Darwin second inventory reveals a pending newly registered root', code: 1, reason: terminalUnavailable, darwin: true, pendingRoot: true, noPrivate: true },
+    { name: 'Darwin caller belongs outside the excluded Coordinator ancestry', code: 1, reason: terminalUnavailable, darwin: true, wrongCaller: true, noPrivate: true },
+    { name: 'early project inventory failure stays private', code: 1, reason: unavailable, earlyFailure: 'app' },
+    { name: 'early terminal list failure stays private', code: 1, reason: unavailable, earlyFailure: 'ls' },
+    { name: 'early terminal detail failure stays private', code: 1, reason: unavailable, earlyFailure: 'get' },
+    { name: 'cached outside while a command enters the worktree', code: 7, reason: holder },
+    { name: 'terminal and worktree appear at ancestry completion', code: 7, reason: holder, newCandidate: true },
+    { name: 'cached inside after the command ends', code: 0, reason: ROOT_ADVANCED, idle: true },
+    { name: 'live command stays outside', code: 0, reason: ROOT_ADVANCED, outside: true },
+    { name: 'outside command changes birth identity', code: 1, reason: unavailable, outside: true, changedBirth: true },
+    { name: 'native observer fails', code: 1, reason: unavailable, probeFails: true },
+  ];
+  const followMain = Reflect.get(coordinator, 'followMain');
+  const rootState = () => ({
+    local: pinGit(root, 'rev-parse', 'refs/heads/main'),
+    fetched: pinGit(root, 'rev-parse', 'refs/remotes/origin/main'),
+    status: pinGit(root, 'status', '--porcelain'),
+  });
+  const snapshots = [];
+  for (const scenario of cases) {
+    pinGit(root, 'reset', '--hard', localOid);
+    const job = jobFixture({ root, spaces: [space('spproject1', basename(root), [], null, root)], pages: [] });
+    const noReply = { code: 1, stdout: '', stderr: sentinel };
+    job.details.t1 = { ...job.details.t0, address: 't1', created_ms: created };
+    job.coordinatorAddresses = ['t1'];
+    job.terminals.push({ address: 't1', cwd: root, state: 'live' });
+    if (scenario.earlyFailure === 'app') job.replies['app ls'] = noReply;
+    if (scenario.earlyFailure === 'get') job.replies.t1 = noReply;
+    if (scenario.earlyFailure === 'ls') job.replies.ls = noReply;
+
+    const addCandidate = () => {
+      pinGit(root, 'worktree', 'add', worktree, 'job/9');
+      if (scenario.coordinatorOnly) return;
+      job.terminals.push({ address, cwd: scratch, state: 'live' });
+      const detail = liveRecord({ foreground: 'bash', argv: shell, pid: shellPid, foregroundPid: shellPid, status: null });
+      const foreground = scenario.idle
+        ? { name: basename(process.execPath), pid: commandPid, cwd: worktree, argv: [process.execPath, 'task.mjs'] }
+        : { ...detail.foreground, cwd: scratch, argv: shell };
+      job.details[address] = { ...detail, address, created_ms: created, cwd: scratch, foreground, labels: {} };
+    };
+    if (!scenario.newCandidate) addCandidate();
+
+    let locked = false;
+    let metadataReads = 0;
+    let cwdReads = 0;
+    let argumentReads = 0;
+    let darwinImageRead = false;
+    const selfForeground = scenario.idle || scenario.idleChanges || scenario.falseShell;
+    const events = [];
+    const record = (kind) => events.push({ kind, locked });
+    const capLock = async (work) => {
+      locked = true;
+      try {
+        return await work();
+      } finally {
+        locked = false;
+      }
+    };
+    const git = (args) => {
+      if (args[0] === 'merge') record('merge');
+      const stdout = execFileSync('git', args, { cwd: root, env: gitEnvironment(), encoding: 'utf8', stdio: 'pipe' });
+      if (args[0] === 'merge-base' && args[1] === '--is-ancestor') {
+        record('ancestry');
+        if (scenario.newCandidate) addCandidate();
+      }
+      if (args[0] === 'worktree' && args[1] === 'list' && stdout.includes('refs/heads/job/9')) record('registered worktree');
+      return stdout;
+    };
+    const hc = async (args) => {
+      if (args.join(' ') === 'server status --json') {
+        record('holder census');
+        return { code: 0, stdout: JSON.stringify({ holders: [{ pid: holderPid, instance: 'fixture-holder', current: true }] }), stderr: '' };
+      }
+      if (scenario.pendingRoot && args[0] === 'ls' && !args.includes('--label') && metadataReads > 0 && !job.details.t10) {
+        record('pending root appears');
+        job.terminals.push({ address: 't10', cwd: worktree, state: 'live' });
+        job.details.t10 = { ...job.details[address], address: 't10', pid: null, cwd: worktree };
+      }
+      const reply = await job.hc(args);
+      if (args[0] === 'ls' && reply.code === 0 && JSON.parse(reply.stdout).terminals.some((terminal) => terminal.address === address)) record('candidate census');
+      if (args[0] === 'get' && args[1] === address) record('candidate detail');
+      return reply;
+    };
+    const processes = () => {
+      const terminal = scenario.darwin ? 'ttys007' : 'pts/7';
+      const coordinatorTerminal = scenario.darwin ? 'ttys005' : 'pts/5';
+      const shellParent = scenario.wrongHolder ? 1 : holderPid;
+      const shellGroup = selfForeground ? shellPid : commandPid;
+      const changedBirth = (scenario.changedBirth && metadataReads > 1) || (scenario.darwinReplaced && darwinImageRead);
+      const rows = [
+        { pid: holderPid, parent: 1, group: holderPid, fg: -1, tty: '?', session: holderPid, device: 0, tick: 100, time: '09:59:59' },
+        { pid: coordinatorPid, parent: holderPid, group: coordinatorPid, fg: coordinatorPid, tty: coordinatorTerminal,
+          session: coordinatorPid, device: 34821, tick: 200, time: '10:00:00' },
+        { pid: callerPid, parent: scenario.wrongCaller ? 1 : coordinatorPid, group: callerPid, fg: -1, tty: '?',
+          session: callerPid, device: 0, tick: 300, time: '10:00:01' },
+        { pid: shellPid, parent: shellParent, group: shellPid, fg: shellGroup, tty: terminal,
+          session: shellPid, device: 34823, tick: changedBirth ? 400 : 200, time: changedBirth && selfForeground ? '10:00:02' : '10:00:00' },
+      ];
+      if (!selfForeground) rows.push({ pid: commandPid, parent: shellPid, group: commandPid, fg: commandPid, tty: terminal,
+        session: shellPid, device: 34823, tick: changedBirth ? 400 : 300, time: changedBirth ? '10:00:02' : '10:00:01' });
+      if (scenario.extraRoot) rows.push({ pid: 4200, parent: holderPid, group: 4200, fg: 4200, tty: 'ttys008',
+        session: 4200, device: 34824, tick: 300, time: '10:00:01' });
+      return rows;
+    };
+    const readCwd = (pid) => {
+      record(`/proc/${pid}/cwd`);
+      if (scenario.missingCwd) throw new Error(sentinel);
+      if (pid === shellPid) return selfForeground ? worktree : scratch;
+      if (pid === commandPid) {
+        cwdReads += 1;
+        return scenario.outside || (scenario.cwdChanges && cwdReads === 1) ? scratch : worktree;
+      }
+      throw new Error('unexpected native directory read');
+    };
+    const readShellArgs = () => {
+      record('native shell arguments');
+      argumentReads += 1;
+      return scenario.idleChanges && argumentReads > 1 ? ['/bin/bash', '-c', 'task'] : shell;
+    };
+    const reply = (stdout) => ({ status: 0, stdout, stderr: '' });
+    const manualProcessOps = {
+      socket,
+      callerPid,
+      run(tool, argv) {
+        if (scenario.darwin && tool === 'lsof') {
+          record('native macOS directory');
+          const target = selfForeground ? shellPid : commandPid;
+          assert.deepEqual(argv, ['-nP', '-a', '-p', String(target), '-d', 'cwd', '-Fpcfn']);
+          return reply(`p${target}\ncnode\nfcwd\nn${worktree}\n`);
+        }
+        if (tool !== 'ps') throw new Error('unexpected native process tool');
+        const global = argv.join(' ') === metadata.join(' ');
+        const scoped = argv[0] === '-ww' && argv[1] === '-p' && argv.filter((_, index) => index > 3 && index % 2 === 0).join(' ') === metadataFields.join(' ');
+        if (global || scoped) {
+          record('native metadata');
+          metadataReads += 1;
+          if (scenario.probeFails) return { status: 1, stdout: '', stderr: sentinel };
+          const requested = new Set(scoped ? argv[2].split(',').map(Number) : []);
+          return reply(processes().filter(({ pid }) => global || requested.has(pid)).map(({ pid, parent, group, fg, tty, time }) =>
+            `${pid} ${parent} ${group} ${fg} ${tty} Fri Nov 27 ${time} 2026\n`).join(''));
+        }
+        if (argv.join(' ') === shellImage.join(' ') && scenario.darwin) {
+          record('native shell executable');
+          darwinImageRead = true;
+          return reply(`${shellPid} ${scenario.falseShell ? 'node' : 'bash'}\n`);
+        }
+        if (argv.join(' ') === shellArgs.join(' ')) return reply(`${shellPid} ${readShellArgs().join(' ')}\n`);
+        throw new Error('unexpected native process arguments');
+      },
+      openProcess(pidValue) {
+        const pid = Number(pidValue);
+        if (!processes().some((entry) => entry.pid === pid)) throw new Error('unexpected native process');
+        record(`open process ${pid}`);
+        return {
+          readFile(field) {
+            if (field === 'stat') {
+              const row = processes().find((entry) => entry.pid === pid);
+              if (!row) throw new Error('native identity disappeared');
+              const parent = scenario.linuxReplaced && pid === shellPid ? 1 : row.parent;
+              const stat = ['S', parent, row.group, row.session, row.device, row.fg, ...Array(13).fill(0), row.tick];
+              return Buffer.from(`${pid} (command name (with parentheses)) ${stat.join(' ')}\n`);
+            }
+            if (field === 'environ' && [coordinatorPid, shellPid].includes(pid)) {
+              record(`environment ${pid}`);
+              const marker = pid === coordinatorPid ? 't1' : scenario.wrongMarker ? 't10' : address;
+              return Buffer.from(`HC_TERMINAL_ID=${marker}\0HC_TERMINAL_SOCKET=${socket}\0PRIVATE=${sentinel}\0`);
+            }
+            if (field === 'cmdline' && pid === shellPid) return Buffer.from(`${readShellArgs().join('\0')}\0`);
+            throw new Error('unexpected scoped process file read');
+          },
+          readLink(field) {
+            if (field === 'cwd') return readCwd(pid);
+            if (field === 'exe' && pid === shellPid) {
+              record('native shell executable');
+              return scenario.falseShell ? process.execPath : '/bin/bash';
+            }
+            throw new Error('unexpected scoped process link');
+          },
+          close() {
+            record(`close process ${pid}`);
+          },
+        };
+      },
+    };
+    const options = {
+      root, herdrApp: job.herdrApp, hc, parent: 't1', capLock, git, print: (line) => job.lines.push(line),
+      platform: /** @type {NodeJS.Platform} */ (scenario.darwin ? 'darwin' : 'linux'), localOid, fetchedOid, manualProcessOps,
+    };
+    const result = await followMain(options);
+    snapshots.push({ scenario, result, root: rootState(), events, lines: job.lines });
+    pinGit(root, 'worktree', 'remove', worktree);
+  }
+
+  // Capture all cases before asserting so the first failure still leaves the complete baseline observation.
+  for (const { scenario, result, root: observedRoot, events } of snapshots) {
+    const tip = observedRoot.local === localOid ? 'local' : observedRoot.local === fetchedOid ? 'fetched' : 'unexpected';
+    t.diagnostic(`${scenario.name}: status ${result}, merges ${events.filter(({ kind }) => kind === 'merge').length}, tip ${tip}`);
+  }
+  for (const { scenario, result, root: observedRoot, events, lines } of snapshots) {
+    const { name, code, reason } = scenario;
+    assert.equal(result, code, name);
+    assert.equal(lines.length, 1, name);
+    assertRootFollowReport(lines[0], reason);
+    assert.ok(lines[0].length <= 300, name);
+    const merges = events.filter(({ kind }) => kind === 'merge');
+    assert.deepEqual(merges, code === 0 ? [{ kind: 'merge', locked: true }] : [], name);
+    assert.deepEqual(observedRoot, { local: code === 0 ? fetchedOid : localOid, fetched: fetchedOid, status: '' }, name);
+    if (scenario.probeFails) assert.ok(!lines[0].includes(sentinel), 'native observer output stays private');
+    assert.ok(!lines[0].includes(sentinel), `${name}: private process or Herdr data stays private`);
+
+    const ancestry = events.findIndex(({ kind }) => kind === 'ancestry');
+    const native = events.findIndex(({ kind }) => kind === 'native metadata');
+    if (scenario.earlyFailure) {
+      assert.equal(ancestry, -1, name);
+      assert.equal(native, -1, name);
+      continue;
+    }
+    assert.ok(ancestry >= 0 && native > ancestry && events[ancestry].locked, name);
+    assert.ok(events.slice(native).every(({ locked }) => locked), name);
+    const beforeNative = ['registered worktree', 'holder census'];
+    if (!scenario.coordinatorOnly) beforeNative.push('candidate census', 'candidate detail');
+    for (const kind of beforeNative) {
+      assert.ok(events.slice(ancestry + 1, native).some((event) => event.kind === kind && event.locked), `${name}: fresh ${kind}`);
+    }
+
+    const reads = events.map(({ kind }) => kind);
+    const privateReads = reads.filter((kind) => kind.startsWith('/proc/') || kind.startsWith('environment ') || kind.startsWith('native shell ') || kind === 'native macOS directory');
+    if (scenario.noPrivate) assert.deepEqual(privateReads, [], `${name}: reject before private reads`);
+    if (scenario.wrongMarker) {
+      assert.equal(privateReads.filter((kind) => kind === `environment ${shellPid}`).length, 1, `${name}: discover bad marker on the scoped root`);
+      assert.ok(privateReads.every((kind) => kind === `environment ${shellPid}` || kind === `environment ${coordinatorPid}`), `${name}: no arguments or directory after bad marker`);
+    }
+    if (scenario.pendingRoot) assert.ok(reads.includes('pending root appears'), name);
+    if (scenario.darwinReplaced) {
+      assert.ok(reads.includes('native shell executable'), name);
+      assert.ok(!reads.includes('native macOS directory'), `${name}: recheck identity before targeted directory read`);
+    }
+    if (scenario.darwin && code === 7) {
+      assert.ok(reads.indexOf('native shell executable') > native, name);
+      assert.ok(reads.indexOf('native macOS directory') > reads.indexOf('native shell executable'), name);
+      assert.doesNotMatch(lines[0], /\bterminal t9\b/i, name);
+    }
+    if (scenario.idle) {
+      assert.ok(events.slice(native + 1, events.indexOf(merges[0])).some(({ kind }) => kind === 'native shell arguments'), name);
+      assert.ok(!reads.includes(shellLink), `${name}: verified idle never needs its directory`);
+    }
+    if (scenario.idleChanges) assert.ok(reads.filter((kind) => kind === 'native shell arguments').length >= 2, name);
+    if (scenario.cwdChanges) assert.ok(reads.filter((kind) => kind === commandLink).length >= 2, name);
+    if ((!scenario.darwin && code === 7) || scenario.outside) {
+      const cwdRead = events.findIndex(({ kind }) => kind === (scenario.falseShell ? shellLink : commandLink));
+      assert.ok(cwdRead > native, name);
+      if (scenario.outside) {
+        const lastRead = events.findLastIndex(({ kind }) => kind === 'native metadata');
+        assert.ok(lastRead > cwdRead && (code !== 0 || events.indexOf(merges[0]) > lastRead), name);
+      }
+    }
+    const handles = reads.filter((kind) => kind.startsWith('open process ')).map((kind) => kind.slice('open process '.length));
+    const closed = reads.filter((kind) => kind.startsWith('close process ')).map((kind) => kind.slice('close process '.length));
+    assert.deepEqual(closed.sort(), handles.sort(), `${name}: close every acquired process descriptor`);
+  }
+});
+
+// new behaviour: a late Windows observation overrides stale Herdr foreground activity.
+test('coordinator holds main for an uncached Windows worktree command', async (t) => {
+  const root = workflowRepository(t);
+  const localOid = pinGit(root, 'rev-parse', 'refs/heads/main');
+  const fetchedOid = advanceMain(root, 'M2');
+  const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'coordinator-windows-manual-')));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+  const worktree = join(scratch, 'job');
+  const sibling = join(scratch, 'job-copy');
+  const home = join(scratch, 'account');
+  mkdirSync(sibling);
+  mkdirSync(home);
+  pinGit(root, 'branch', 'job/9', localOid);
+
+  // Git still acts on the host paths. Only Windows-facing folder observations need projection.
+  const windowsPath = (path) => process.platform === 'win32' ? path : win32.normalize('C:' + path);
+  const projectRoot = windowsPath(root);
+  const outside = windowsPath(scratch);
+  const worktreeFolder = windowsPath(worktree);
+  const commandFolder = windowsPath(join(worktree, 'scripts'));
+  const siblingFolder = windowsPath(sibling);
+  const accountHome = windowsPath(home);
+  const interpreter = win32.join(accountHome, '.local', 'share', 'fabraik', 'root-observer', 'Scripts', 'python.exe');
+  const redirectedInterpreter = win32.join(outside, 'python.exe');
+
+  const address = 't9';
+  const creatorPid = 4000;
+  const shellPid = 4100;
+  const wrapperPid = 4101;
+  const commandPid = 4102;
+  const birth = 1795725665;
+  const image = 'powershell.exe';
+  const promptArgv = WINDOWS_RESTORED.foreground.argv;
+  const arbitraryCommand = 'Start-Sleep -Seconds 30';
+  const arbitraryArgv = [...promptArgv.slice(0, 3), arbitraryCommand];
+  const malformedSecret = 'fixture-private-malformed-output-4102';
+  const protectedSecret = 'fixture-private-native-argv-4100';
+  const held = /\bterminal t9\b/i;
+  const unavailable = /^Root update unavailable: terminal worktree activity could not be verified\.$/;
+  const setupUnavailable = /^Root update unavailable: .+/;
+  const cases = [
+    { name: 'retained labelled prompt with cached child after the verified prompt returns', kind: 'retained idle', code: 0, reason: ROOT_ADVANCED },
+    { name: 'cached outside when a native command enters the worktree', kind: 'late command', code: 7, reason: held },
+    { name: 'cached inside after the verified prompt returns', kind: 'idle', code: 0, reason: ROOT_ADVANCED },
+    { name: 'arbitrary same-process PowerShell command in the worktree', kind: 'arbitrary command', code: 7, reason: held },
+    { name: 'active command in an unrelated sibling with the same path prefix', kind: 'outside', code: 0, reason: ROOT_ADVANCED },
+    { name: 'both snapshots agree on a creator absent from the holder inventory', kind: 'wrong creator', code: 1, reason: unavailable },
+    { name: 'native command birth changes between snapshots', kind: 'changed birth', code: 1, reason: unavailable },
+    { name: 'reachable intermediate process lacks required identity', kind: 'incomplete ancestry', code: 1, reason: unavailable },
+    { name: 'scoped command directory is missing', kind: 'missing directory', code: 1, reason: unavailable },
+    { name: 'interpreter is missing', kind: 'missing provider', code: 1, reason: setupUnavailable },
+    { name: 'interpreter resolves outside its fixed location', kind: 'redirected provider', code: 1, reason: setupUnavailable },
+    { name: 'native process probe fails', kind: 'failed provider', code: 1, reason: unavailable },
+    { name: 'native output is malformed', kind: 'malformed output', code: 1, reason: unavailable },
+    { name: 'native output contains a protected field', kind: 'protected field', code: 1, reason: unavailable },
+    { name: 'branch changes after native probe', kind: 'idle', late: 'branch', code: 7, reason: /root is not attached to main/ },
+    { name: 'local tip changes after native probe', kind: 'idle', late: 'local', code: 7, reason: /recorded main refs no longer match/ },
+    { name: 'tracking tip changes after native probe', kind: 'idle', late: 'tracking', code: 7, reason: /recorded main refs no longer match/ },
+    { name: 'root becomes dirty after native probe', kind: 'idle', late: 'dirty', code: 7, reason: /root checkout is dirty/ },
+  ];
+
+  const followMain = Reflect.get(coordinator, 'followMain');
+  const observations = [];
+  for (const scenario of cases) {
+    const { kind } = scenario;
+    pinGit(root, 'reset', '--hard', localOid);
+    pinGit(root, 'worktree', 'add', worktree, 'job/9');
+    const job = jobFixture({ root: projectRoot, spaces: [space('spproject1', basename(root), [], null, projectRoot)], pages: [] });
+    job.details.t0 = { ...WINDOWS_RUNNING, address: 't0', cwd: projectRoot };
+    const launchFolder = kind === 'idle' || kind === 'retained idle' ? worktreeFolder : outside;
+    const cachedForeground = kind === 'idle' || kind === 'retained idle'
+      ? { name: 'node.exe', pid: commandPid, cwd: commandFolder, argv: [WINDOWS_NODE, 'task.mjs'] }
+      : { name: image, pid: shellPid, cwd: outside, argv: promptArgv };
+    job.terminals.push({ address, cwd: launchFolder, state: 'live' });
+    job.details[address] = {
+      ...WINDOWS_RESTORED, address, pid: shellPid, cwd: launchFolder, labels: kind === 'retained idle' ? workflowLabels(localOid) : {},
+      argv: kind === 'arbitrary command' ? arbitraryArgv : WINDOWS_RESTORED.argv, foreground: cachedForeground,
+    };
+
+    let locked = false;
+    let ancestryComplete = false;
+    const events = [];
+    const launches = [];
+    const record = (name) => events.push({ name, locked });
+    const capLock = async (work) => {
+      locked = true;
+      try {
+        return await work();
+      } finally {
+        locked = false;
+      }
+    };
+    const git = (args) => {
+      if (args[0] === 'merge') {
+        record('merge');
+        if (scenario.late) throw new Error('test fixture blocked late-state merge');
+      }
+      const stdout = execFileSync('git', args, { cwd: root, env: gitEnvironment(), encoding: 'utf8', stdio: 'pipe' });
+      if (scenario.late && events.some(({ name }) => name === 'native probe')) {
+        const command = args.join(' ');
+        if (scenario.late === 'branch' && command === 'symbolic-ref --quiet --no-recurse HEAD') return 'refs/heads/job/9\n';
+        if (scenario.late === 'local' && command === 'rev-parse --verify refs/heads/main') return fetchedOid + '\n';
+        if (scenario.late === 'tracking' && command === 'rev-parse --verify refs/remotes/origin/main') return localOid + '\n';
+        if (scenario.late === 'dirty' && command === 'status --porcelain --untracked-files=all --ignore-submodules=none') return '?? synthetic\n';
+      }
+      if (args[0] === 'merge-base' && args[1] === '--is-ancestor') {
+        record('ancestry');
+        ancestryComplete = true;
+      }
+      if (args[0] === 'worktree' && args[1] === 'list') {
+        if (stdout.includes('refs/heads/job/9')) record('registered worktree');
+        return process.platform === 'win32' ? stdout : stdout.replace(/(^|\0)worktree ([^\0]+)/g,
+          (_, start, path) => start + 'worktree ' + windowsPath(path));
+      }
+      if (process.platform !== 'win32' && args.join(' ') === 'rev-parse --show-toplevel') return windowsPath(stdout.trimEnd()) + '\n';
+      return stdout;
+    };
+    const hc = async (args) => {
+      if (args.join(' ') === 'server status --json') {
+        record('holder inventory');
+        const holders = [{ pid: creatorPid, current: false, instance: 'fixture-holder', terminals: 1 }];
+        return { code: 0, stdout: JSON.stringify({ holder: null, holders }), stderr: '' };
+      }
+      const reply = await job.hc(args);
+      if (args[0] === 'ls' && JSON.parse(reply.stdout).terminals.some((terminal) => terminal.address === address)) record('candidate census');
+      if (args[0] === 'get' && args[1] === address) record('candidate detail');
+      return reply;
+    };
+    const manualProcessOps = {
+      accountHome: () => accountHome,
+      resolveWindowsPath(path, pathKind) {
+        const absolute = win32.normalize(path);
+        if (pathKind === 'file' && absolute === interpreter) {
+          record('interpreter resolution');
+          if (kind === 'missing provider') throw Object.assign(new Error(malformedSecret), { code: 'ENOENT' });
+          return kind === 'redirected provider' ? redirectedInterpreter : interpreter;
+        }
+        if (pathKind === 'directory' && absolute === commandFolder) record('command directory');
+        if (pathKind === 'directory' && [projectRoot, outside, worktreeFolder, commandFolder, siblingFolder, accountHome].includes(absolute)) return absolute;
+        throw new Error('unexpected native path resolution');
+      },
+      /** @param {string} tool @param {string[]} argv @param {string} [input] */
+      run(tool, argv, input) {
+        record('native probe');
+        launches.push({ tool, argv, input });
+        if (kind === 'failed provider') return { status: 1, stdout: '', stderr: malformedSecret };
+        if (kind === 'malformed output') return { status: 0, stdout: '{"error":"' + malformedSecret, stderr: '' };
+
+        const idle = kind === 'idle' || kind === 'retained idle' ? ancestryComplete : kind === 'late command' && !ancestryComplete;
+        const observedCreator = kind === 'wrong creator' ? creatorPid + 1 : creatorPid;
+        const roots = [{ pid: shellPid, creatorPid: observedCreator, creatorBirth: birth - 1, verified: true, idle }];
+        /** @type {{rootPid: number, pid: number, ppid: number, birth?: number, image: string}[]} */
+        const before = [{ rootPid: shellPid, pid: shellPid, ppid: observedCreator, birth, image }];
+        const directories = [];
+        if (!idle) {
+          directories.push({ pid: shellPid, path: kind === 'arbitrary command' ? commandFolder : outside });
+          if (kind !== 'arbitrary command') {
+            before.push({ rootPid: shellPid, pid: wrapperPid, ppid: shellPid,
+              birth: kind === 'incomplete ancestry' ? undefined : birth + 1, image: 'cmd.exe' });
+            before.push({ rootPid: shellPid, pid: commandPid, ppid: wrapperPid, birth: birth + 2, image: 'node.exe' });
+            directories.push({ pid: wrapperPid, path: outside });
+            if (kind !== 'missing directory') directories.push({ pid: commandPid, path: kind === 'outside' ? siblingFolder : commandFolder });
+          }
+        }
+        if (kind === 'protected field') Object.assign(before[0], { argv: [...promptArgv, protectedSecret] });
+        const after = structuredClone(before);
+        if (kind === 'changed birth') after[2].birth = birth + 3;
+        return { status: 0, stdout: JSON.stringify({ before, after, roots, directories }), stderr: '' };
+      },
+    };
+    const result = await followMain({
+      root: projectRoot, herdrApp: job.herdrApp, hc, parent: 't0', capLock, git, print: (line) => job.lines.push(line),
+      platform: 'win32', localOid, fetchedOid, manualProcessOps,
+    });
+    const state = (path) => ({ head: pinGit(path, 'rev-parse', 'HEAD'), status: pinGit(path, 'status', '--porcelain') });
+    observations.push({
+      scenario, result, events, launches, lines: job.lines, rootState: state(root), worktreeState: state(worktree),
+      branch: pinGit(root, 'symbolic-ref', '--quiet', '--no-recurse', 'HEAD'),
+      main: pinGit(root, 'rev-parse', 'refs/heads/main'), originMain: pinGit(root, 'rev-parse', 'refs/remotes/origin/main'),
+    });
+    pinGit(root, 'worktree', 'remove', '--force', worktree);
+  }
+
+  // Preserve the full baseline observation even when the first stale-foreground assertion fails.
+  for (const { scenario, result, events, main } of observations) {
+    t.diagnostic(scenario.name + ': status ' + result + ', merges ' + events.filter(({ name }) => name === 'merge').length
+      + ', main ' + (main === localOid ? 'original' : main === fetchedOid ? 'fetched' : main));
+  }
+  for (const { scenario, result, events, launches, lines, rootState, worktreeState, branch, main, originMain } of observations) {
+    const { name, kind, code, reason } = scenario;
+    assert.equal(result, code, name);
+    assert.equal(lines.length, 1, name);
+    assertRootFollowReport(lines[0], reason);
+    assert.ok(lines[0].length <= 300, name);
+    for (const privateValue of [malformedSecret, protectedSecret, commandFolder, siblingFolder, arbitraryCommand, promptArgv[3], interpreter]) {
+      assert.ok(!lines[0].includes(privateValue), name + ': private native evidence stays out of the result');
+    }
+    const rootTip = code === 0 ? fetchedOid : localOid;
+    assert.deepEqual(rootState, { head: rootTip, status: '' }, name);
+    assert.deepEqual(worktreeState, { head: localOid, status: '' }, name);
+    assert.equal(branch, 'refs/heads/main', name);
+    assert.equal(main, rootTip, name);
+    assert.equal(originMain, fetchedOid, name);
+    const merges = events.filter((event) => event.name === 'merge');
+    assert.deepEqual(merges, code === 0 ? [{ name: 'merge', locked: true }] : [], name);
+
+    const ancestry = events.findIndex((event) => event.name === 'ancestry');
+    const holderStatus = events.findIndex((event) => event.name === 'holder inventory');
+    const resolution = events.findIndex((event) => event.name === 'interpreter resolution');
+    assert.ok(ancestry >= 0 && resolution > ancestry, name);
+    assert.ok(events.slice(ancestry).every((event) => event.locked), name);
+    const censusEnd = holderStatus < 0 ? resolution : holderStatus;
+    for (const fresh of ['registered worktree', 'candidate census', 'candidate detail']) {
+      assert.ok(events.slice(ancestry + 1, censusEnd).some((event) => event.name === fresh), name + ': fresh ' + fresh);
+    }
+    if (kind === 'missing provider' || kind === 'redirected provider') {
+      assert.equal(launches.length, 0, name);
+      continue;
+    }
+    assert.equal(launches.length, 1, name);
+    const [{ tool, argv, input }] = launches;
+    assert.equal(tool, interpreter, name);
+    assert.deepEqual(argv.slice(0, 4), ['-I', '-B', '-S', '-c'], name);
+    assert.equal(argv.length, 5, name);
+    assert.ok(typeof argv[4] === 'string' && argv[4].trim().length > 0, name);
+    assert.ok(typeof input === 'string', name);
+    assert.deepEqual(JSON.parse(input), { holders: [creatorPid], terminals: [{ address, pid: shellPid }] }, name);
+    const probe = events.findIndex((event) => event.name === 'native probe');
+    assert.ok(holderStatus > ancestry && probe > holderStatus && probe > resolution, name);
+    if (code === 0) assert.ok(events.indexOf(merges[0]) > probe, name);
+    if (kind === 'wrong creator') assert.ok(!events.slice(probe + 1).some((event) => event.name === 'command directory'), name);
+  }
+});
+
+test('Windows observer uses verified package files and synthetic process identities', async (t) => {
+  const coordinatorSource = readFileSync(new URL('./coordinator.mjs', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+  const probe = coordinatorSource.split('const WINDOWS_MANUAL_PROBE = String.raw`\n', 2)[1]?.split('\n`;', 1)[0];
+  assert.ok(probe, 'the embedded Windows observer must be present');
+  const interpreter = process.platform === 'win32'
+    ? join(userInfo().homedir, '.local', 'share', 'fabraik', 'root-observer', 'Scripts', 'python.exe')
+    : 'python3';
+
+  const probeHarness = String.raw`
+import ast
+import sys
+
+# Load the observer definitions without invoking the command-line entry point.
+probe = ast.parse(sys.stdin.read())
+assert isinstance(probe.body[-1], ast.Try)
+probe.body.pop()
+scope = {"__name__": "fixture"}
+exec(compile(probe, "<embedded Windows observer>", "exec"), scope)
+`;
+  const run = (name, fixture) => t.test(name, (subtest) => {
+    const result = spawnSync(interpreter, ['-I', '-B', '-S', '-c', probeHarness + fixture], {
+      input: probe, encoding: 'utf8', timeout: 15_000, windowsHide: true,
+    });
+    if (/** @type {NodeJS.ErrnoException | undefined} */ (result.error)?.code === 'ENOENT') {
+      subtest.skip('Python interpreter for the Windows observer fixture is missing');
+      return;
+    }
+    if (result.stdout) subtest.diagnostic(result.stdout.trimEnd());
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+  await run('loads only the verified package and refuses redirected package children', String.raw`
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+with TemporaryDirectory(prefix="observer-package-") as tmp:
+    root = Path(tmp).resolve()
+    sys.executable = str(root / "Scripts" / "python.exe")
+    Path(sys.executable).parent.mkdir()
+    Path(sys.executable).touch()
+    (root / "pyvenv.cfg").write_text("include-system-site-packages = false\n", encoding="utf-8")
+    package = root / "Lib" / "site-packages" / "psutil"
+    package.mkdir(parents=True)
+    marker = root / "initialized"
+    (package / "__init__.py").write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).touch()\nfrom .version import __version__\n",
+        encoding="utf-8",
+    )
+    (package / "version.py").write_text('__version__ = "7.2.2"\n', encoding="utf-8")
+    entry = package / "unused.txt"
+    entry.write_text("package fixture", encoding="utf-8")
+    destination = root / "data.txt"
+    destination.write_text("redirect fixture", encoding="utf-8")
+
+    sys.platform = "win32"
+    original_path = sys.path[:]
+    assert scope["load_psutil"]().__version__ == "7.2.2", "The package must support its relative import"
+    assert sys.path == original_path, "Loading the verified package must leave sys.path unchanged"
+    marker.unlink()
+    sys.modules.pop("psutil.version", None)
+    sys.modules.pop("psutil", None)
+
+    original_resolve = Path.resolve
+
+    def resolve(path, *args, **kwargs):
+        if path == entry:
+            return destination
+        return original_resolve(path, *args, **kwargs)
+
+    with patch.object(Path, "resolve", resolve):
+        try:
+            scope["load_psutil"]()
+        except OSError:
+            pass
+        else:
+            raise AssertionError("The loader must reject a package child that resolves elsewhere")
+    assert not marker.exists(), "The initializer must not run before rejecting a redirected package child"
+`);
+
+  await run('confirms synthetic process identities and keeps their handles through final verification', String.raw`
+import ctypes
+from ctypes import wintypes
+import io
+import json
+import os
+from types import SimpleNamespace
+
+events = []
+epochs = {90: 1_700_000_000, 91: 1_700_000_001, 92: 1_700_000_002}
+filetimes = {90: 133_444_736_000_000_000, 91: 133_444_736_010_000_000, 92: 133_444_736_020_000_000}
+handles = {}
+
+class FakeProcess:
+    def __init__(self, pid):
+        assert pid in epochs
+        self.pid = pid
+
+    def create_time(self):
+        return epochs[self.pid]
+
+    def environ(self):
+        events.append(("read", self.pid, "terminal tag"))
+        return {"HC_TERMINAL_ID": "t1", "HC_TERMINAL_SOCKET": "fixture"}
+
+    def cwd(self):
+        events.append(("read", self.pid, "working directory"))
+        return r"C:\example\project"
+
+    def cmdline(self):
+        events.append(("read", self.pid, "argv"))
+        return ["node.exe"]
+
+def table():
+    events.append(("snapshot",))
+    return {90: (80, "holder.exe"), 91: (90, "node.exe"), 92: (91, "worker.exe")}
+
+def open_process(rights, inherit, pid):
+    assert rights == 0x101000 and not inherit and pid in epochs
+    handle = pid + 1000
+    assert handle not in handles
+    handles[handle] = pid
+    events.append(("open", pid))
+    return handle
+
+def wait(handle, interval):
+    assert handle in handles and interval == 0
+    events.append(("live", handles[handle]))
+    return 258
+
+def times(handle, creation, *_unused):
+    value = filetimes[handles[handle]]
+    created = ctypes.cast(creation, ctypes.POINTER(wintypes.FILETIME)).contents
+    created.dwLowDateTime = value & 0xffffffff
+    created.dwHighDateTime = value >> 32
+    return True
+
+def close(handle):
+    events.append(("close", handles.pop(handle)))
+    return True
+
+class Call:
+    def __init__(self, function):
+        self.function = function
+
+    def __call__(self, *args):
+        return self.function(*args)
+
+kernel = SimpleNamespace(OpenProcess=Call(open_process), WaitForSingleObject=Call(wait),
+                         GetProcessTimes=Call(times), CloseHandle=Call(close))
+ctypes.WinDLL = lambda *_args, **_kwargs: kernel
+scope["process_table"] = table
+scope["load_psutil"] = lambda: SimpleNamespace(Process=FakeProcess)
+sys.platform = "win32"
+os.environ["HC_TERMINAL_SOCKET"] = "fixture"
+request = json.dumps({"holders": [90], "terminals": [{"pid": 91, "address": "t1"}]})
+sys.stdin = io.StringIO(request)
+sample = scope["observe"]()
+
+assert sample["before"] == sample["after"] and [row["pid"] for row in sample["before"]] == [91, 92]
+assert [row["pid"] for row in sample["directories"]] == [91, 92]
+first_read = next(index for index, event in enumerate(events) if event[0] == "read")
+before_activity = events[:first_read]
+assert before_activity.count(("snapshot",)) >= 2, "Confirm the scoped tree before observing activity"
+assert {event[1] for event in before_activity if event[0] == "open"} == set(epochs), "Hold all scoped handles before activity"
+last_snapshot = max(index for index, event in enumerate(events) if event[0] == "snapshot")
+first_close = next(index for index, event in enumerate(events) if event[0] == "close")
+assert first_close > last_snapshot, "Keep the handles through the final metadata snapshot"
+assert {event[1] for event in events[last_snapshot + 1:first_close] if event[0] == "live"} == set(epochs), (
+    "Confirm each scoped identity after the final snapshot and before releasing the handles"
+)
+assert not handles, "Close all scoped handles when observation completes"
+
+epochs[91] += 5
+sys.stdin = io.StringIO(request)
+events.clear()
+try:
+    scope["observe"]()
+except OSError:
+    pass
+else:
+    raise AssertionError("The observer must reject a mismatched process birth")
+assert not any(event[0] == "read" for event in events), "Reject a mismatched birth before reading activity"
+assert not handles, "Close all scoped handles when observation rejects a mismatched birth"
+`);
+});
+
+async function assertWindowsJobLauncherHoldsMain(t, executable) {
+  const root = workflowRepository(t);
+  const localOid = pinGit(root, 'rev-parse', 'refs/heads/main');
+  const fetchedOid = advanceMain(root, 'M2');
+  pinGit(root, 'reset', '--hard', localOid);
+
+  const tab = 'tbjob5';
+  const project = space('spproject1', basename(root), [[tab, 'job 5']], null, root);
+  const job = jobFixture({ root, spaces: [project], pages: [] });
+  job.details.t0 = { ...WINDOWS_RUNNING, address: 't0' };
+
+  const address = 't5';
+  const labels = { ...keptLabels(5, { session: SESSION, runStart: RUN_AT }), 'fabraik.workflow': localOid };
+  const { entry, record } = keptTerminal(address, 5, 'live', labels);
+  const launch = jobRunArgs(record.name, 5, tab, root);
+  const name = win32.basename(executable);
+  const argv = [executable, win32.join(root, 'scripts', 'coordinator.mjs'), 'launch-job', ...launch.slice(launch.indexOf('/usr/bin/env') + 1)];
+  const cwd = win32.normalize(root);
+  job.terminals.push({ ...entry, cwd, agent: name });
+  job.details[address] = { ...record, cwd, argv, foreground: { name, pid: record.pid, cwd, argv } };
+
+  let merges = 0;
+  const git = (args) => {
+    if (args[0] === 'merge') merges += 1;
+    return execFileSync('git', args, { cwd: root, env: gitEnvironment(), encoding: 'utf8', stdio: 'pipe' });
+  };
+  const rootState = () => ({
+    local: pinGit(root, 'rev-parse', 'refs/heads/main'),
+    fetched: pinGit(root, 'rev-parse', 'refs/remotes/origin/main'),
+    status: pinGit(root, 'status', '--porcelain'),
+  });
+  const follow = () => coordinator.followMain({
+    root, herdrApp: job.herdrApp, hc: job.hc, parent: 't0', capLock: (work) => work(), git, print: (line) => job.lines.push(line),
+    platform: 'win32', localOid, fetchedOid,
+  });
+
+  assert.equal(await follow(), 7, job.lines.join('\n'));
+  assert.equal(job.lines.length, 1);
+  assertRootFollowReport(job.lines[0], /\bterminal t5\b/i);
+  assert.equal(merges, 0);
+  assert.deepEqual(rootState(), { local: localOid, fetched: fetchedOid, status: '' });
+
+  assert.equal((await job.hc(['kill', address])).code, 0);
+  job.lines.length = 0;
+  assert.equal(await follow(), 0, job.lines.join('\n'));
+  assert.equal(job.lines.length, 1);
+  assertRootFollowReport(job.lines[0], ROOT_ADVANCED);
+  assert.equal(merges, 1);
+  assert.deepEqual(rootState(), { local: fetchedOid, fetched: fetchedOid, status: '' });
+}
+
+// new behaviour: Windows can expose the Node wrapper as the live foreground while its Claude child runs.
+test('coordinator holds main for a live Windows job launcher before its worktree exists', (t) =>
+  assertWindowsJobLauncherHoldsMain(t, WINDOWS_NODE));
+
+// new behaviour: a portable Node executable can have a different Windows process image name.
+test('coordinator holds main for a live Windows job launcher using portable Node', (t) =>
+  assertWindowsJobLauncherHoldsMain(t, 'C:\\Tools\\Node\\node-portable.exe'));
 
 test('ANTI-REGRESSION: a resumed Herdr job keeps its recorded workflow version', async (t) => {
   if (OFF_LINUX) return t.skip(OFF_LINUX);
@@ -1508,13 +2883,15 @@ test('929 routes fresh jobs from their verified current coordinator', async (t) 
 
 const codexExecutable = '/fixture/codex/0.173.0-alpha.4/codex';
 const resumedPrompt = `${CODEX_BIND_FIRST} Your session was resumed after a restart. Carry on with card #5. ${CODEX_DELIVERY_GUIDANCE}`;
-const codexJobRunArgs = (parent, runStart, thread, program = codexExecutable) => ['run', '--bg', '--keep', '--parent', parent, '--outlive-parent',
+const codexJobRunArgs = (parent, runStart, thread, program = codexExecutable, choice) => ['run', '--bg', '--keep', '--parent', parent, '--outlive-parent',
   '--name', 'fabraik-job-5', '--cwd', ROOT, '--label', 'herdr.space=spproject1', '--label', 'herdr.tab=tbjob5',
   '--label', 'fabraik.role=job', '--label', 'fabraik.space=spproject1', '--label', 'fabraik.card=5',
-  '--label', 'fabraik.runtime=codex', '--label', `fabraik.runstart=${runStart}`, '--json', '--', '/usr/bin/env',
+  '--label', 'fabraik.runtime=codex', ...(choice ? ['--label', `fabraik.model=${choice.model}`, '--label', `fabraik.effort=${choice.effort}`] : []),
+  '--label', `fabraik.runstart=${runStart}`, '--json', '--', '/usr/bin/env',
   `PRE_APPROVED_RUN_SESSION=${runStart}`, 'PRE_APPROVED_RUN_CARD=5', 'FABRAIK_COORDINATED_JOB=1',
   program, '--no-daemon', '--enable', 'default_mode_request_user_input',
-  ...(thread ? ['resume', thread] : []), '--', thread ? resumedPrompt : CODEX_JOB_PROMPT(5)];
+  ...(thread ? ['resume', thread] : []), ...(choice ? ['-m', choice.model, '-c', `model_reasoning_effort=${choice.effort}`] : []),
+  '--', thread ? resumedPrompt : CODEX_JOB_PROMPT(5)];
 // A Codex job launch keeps the menu flag but carries no session hook setting.
 const assertNoHookSetting = (runs, label) => {
   assert.ok(runs.length > 0, `${label}: a launch ran`);
@@ -1536,9 +2913,9 @@ const codexJobFixture = (restart = false, tabs = [['tbjob5', 'job 5']], {
     pages, branches, onLaunch: () => onLaunch() });
   job.coordinatorAddresses = ['t90'];
   job.details.t90 = { ...codex, status: { app: 'codex', state: 'working' }, address: 't90', cwd: ROOT };
-  const record = (address, parent, runStart, argv, state) => {
+  const record = (address, parent, runStart, argv, state, extra = {}) => {
     const labels = { 'herdr.space': 'spproject1', 'herdr.tab': 'tbjob5', 'fabraik.role': 'job', 'fabraik.space': 'spproject1',
-      'fabraik.card': '5', 'fabraik.runtime': 'codex', 'fabraik.runstart': runStart };
+      'fabraik.card': '5', 'fabraik.runtime': 'codex', 'fabraik.runstart': runStart, ...extra };
     const created_ms = 1795090122648 + Number.parseInt(address.slice(1), 36);
     const entry = { address, agent: 'codex', cwd: ROOT, name: 'fabraik-job-5', parent, state };
     const foreground = state === 'live' ? { name: 'codex', pid: codex.pid, argv, cwd: ROOT } : undefined;
@@ -1549,10 +2926,10 @@ const codexJobFixture = (restart = false, tabs = [['tbjob5', 'job 5']], {
       terminalCreatedMs: created_ms, parentAddress: parent, threadId: KEPT_SESSION };
   };
   if (restart) receipts.set('t10', record('t10', 't90', KEPT_RUN, nativeArgv(codexJobRunArgs('t90', KEPT_RUN, undefined, 'codex')), 'finished'));
-  const launch = (address, parent, runStart, alter = (receipt) => receipt) => {
+  const launch = (address, parent, runStart, alter = (receipt) => receipt, labels = {}) => {
     job.launch = { code: 0, stdout: JSON.stringify({ address }), stderr: '' };
     onLaunch = () => {
-      const receipt = record(address, parent, runStart, nativeArgv(job.runs().at(-1)), 'live');
+      const receipt = record(address, parent, runStart, nativeArgv(job.runs().at(-1)), 'live', labels);
       receipts.set(address, alter(receipt));
     };
   };
@@ -1581,6 +2958,190 @@ const codexJobFixture = (restart = false, tabs = [['tbjob5', 'job 5']], {
   });
   return { job, launch, receipts, start };
 };
+
+// new behaviour
+test('1127 starts the requested runtime in the same Herdr project tab', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const root = fabraikRepository(t);
+  const ready = (parentRuntime, savedRuntime, runtimes = ['claude', 'codex']) => {
+    /** @type {Omit<ReturnType<typeof space>, 'tabs'> & {
+     *   tabs: { id: string, name: string, terminals?: { terminal: string, pane: string }[] }[]
+     * }} */
+    const project = space('spproject1', 'fabraik', [['tbjob5', 'job 5']], null, root);
+    const job = jobFixture({ root, spaces: [space('spother', 'elsewhere'), project], pages: READY_BOARD() });
+    if (parentRuntime === 'codex') job.details.t0 = { ...codex, status: { app: 'codex', state: 'working' }, address: 't0', cwd: root };
+    const git = gitFor(settingsText({ runtimes, coordinator: { runtime: savedRuntime, model: 'sonnet', effort: 'high' } }), [], { root });
+    const start = (choice = {}) => job.start(5, {
+      git,
+      checkCodexHooks: async () => ({
+        status: 'ready', executable: codexExecutable, verifyExecutable: () => job.calls.push(['<verify-executable>']),
+      }),
+      readCodexBinding: () => null,
+      ...choice,
+    });
+    return { job, project, start };
+  };
+
+  for (const [parentRuntime, savedRuntime, requested, executable] of [
+    ['claude', 'claude', 'codex', codexExecutable],
+    ['codex', 'codex', 'claude', 'claude'],
+    ['claude', 'codex', undefined, 'claude'],
+    ['codex', 'claude', undefined, codexExecutable],
+  ]) {
+    const { job, project, start } = ready(parentRuntime, savedRuntime);
+    const label = [parentRuntime, requested ?? 'omitted'].join(', ');
+    assert.equal(await start(requested ? { runtimeOverride: requested } : {}), 0, label + ': ' + job.lines.join('\n'));
+    assert.equal(job.runs().length, 1, label);
+    const [run] = job.runs();
+    assert.equal(nativeArgv(run).slice(1).find((word) => !/^\w+=/.test(word)), executable, label);
+    assert.deepEqual(run.slice(0, 6), ['run', '--bg', '--keep', '--parent', 't0', '--outlive-parent'], label);
+    assert.equal(run[run.indexOf('--cwd') + 1], root, label);
+    const labels = run.filter((_, i) => run[i - 1] === '--label');
+    for (const mark of ['herdr.space=spproject1', 'herdr.tab=tbjob5', 'fabraik.space=spproject1', 'fabraik.card=5']) {
+      assert.ok(labels.includes(mark), label + ' carries ' + mark);
+    }
+    assert.deepEqual(project.tabs.find(({ name }) => name === 'job 5')?.terminals, [{ terminal: 't10', pane: 'p-t10' }], label);
+    if (requested === 'codex') {
+      const launch = job.calls.findIndex(([kind]) => kind === 'run');
+      assert.deepEqual(job.calls[launch - 1], ['<verify-executable>'], 'final executable verification directly precedes launch');
+    }
+  }
+
+  const uninstalled = ready('claude', 'claude', ['claude']);
+  assert.equal(await uninstalled.start({ runtimeOverride: 'codex' }), 1, uninstalled.job.lines.join('\n'));
+  assert.match(uninstalled.job.lines.join('\n'), /\bjob runtime codex\b[^\n]*\bnot installed\b/i);
+  assertStartReadsOnly(uninstalled.job, 'an uninstalled requested job runtime changes nothing');
+});
+
+// new behaviour
+test('1127 a runtime request cannot switch a recorded job', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const root = fabraikRepository(t);
+  const claude = resumeFixture(root);
+  addKept(claude, 't11', 5, 'finished');
+  launchesReplacement(claude, 't20', workflowLabels(pinGit(root, 'rev-parse', 'refs/heads/main')));
+
+  const bound = codexJobFixture(true);
+  bound.launch('t14h', 't90', KEPT_RUN);
+
+  const stopped = jobFixture({ spaces: [space('spproject1', 'fabraik', [['tb1', '1']], null, ROOT)],
+    pages: [leanBoardPage([issue(11, { status: 'In progress' })])], branches: [11], worktrees: [11] });
+  stopped.addJob('t11', 11, 'claude', 'done', { 'fabraik.stopped': 'overload' });
+  Object.assign(stopped.terminals[0], { cwd: worktreeOf(11) });
+  Object.assign(stopped.details.t11, { cwd: worktreeOf(11), labels: { 'fabraik.stopped': 'overload' } });
+
+  for (const { job, status, recorded } of [
+    { job: claude, status: await claude.start(5, { ...resumeOptions('file'), runtimeOverride: 'codex' }), recorded: /recorded (?:job )?runtime (?:is )?claude\b/i },
+    { job: bound.job, status: await bound.start({ runtimeOverride: 'claude' }), recorded: /recorded (?:job )?runtime (?:is )?codex\b/i },
+    { job: stopped, status: await stopped.start(11, { runtimeOverride: 'codex' }), recorded: /recorded (?:job )?runtime (?:is )?claude\b/i },
+  ]) {
+    const output = job.lines.join('\n');
+    assert.equal(status, 1, output);
+    assert.match(output, recorded);
+    assertStartReadsOnly({ ...job, calls: job.calls.filter(([kind]) => !kind.startsWith('<')) }, 'a conflicting choice changes nothing');
+  }
+
+  stopped.calls.length = 0;
+  stopped.lines.length = 0;
+  assert.equal(await stopped.start(11), 0, stopped.lines.join('\n'));
+  assert.deepEqual(stopped.calls.filter(([kind]) => !['ls', 'get'].includes(kind)),
+    [['label', 't11', 'fabraik.stopped='], ['send', 't11', 'Carry on with card #11.']]);
+});
+
+// Make the stop marker and the current Herdr records observable through the real start command.
+function stoppedRuntimeFixture(root, foreground) {
+  const job = jobFixture({ root, spaces: [space('spproject1', 'fabraik', [['tbjob5', 'job 5']], null, root)],
+    pages: [leanBoardPage([issue(5, { status: 'In progress' })])], branches: [5] });
+  job.addJob('t15', 5, foreground, 'done', { 'fabraik.stopped': 'overload' });
+  const [entry] = job.terminals;
+  entry.cwd = root;
+  delete entry.agent;
+  const record = job.details.t15;
+  record.cwd = root;
+  record.foreground.cwd = root;
+  return { job, record };
+}
+
+async function assertStoppedRuntimeChoice(job, purpose, options, continued) {
+  const status = await job.start(5, options);
+  const output = `${purpose}: ${job.lines.join('\n')}`;
+  if (!continued) {
+    assert.equal(status, 1, output);
+    assert.match(output, /the recorded job runtime at t15 could not be verified/i);
+    assertStartReadsOnly(job, purpose);
+    assert.equal(job.details.t15.labels['fabraik.stopped'], 'overload', purpose);
+    return;
+  }
+  assert.equal(status, 0, output);
+  assert.deepEqual(job.calls.filter(([kind]) => !['ls', 'get'].includes(kind)),
+    [['label', 't15', 'fabraik.stopped='], ['send', 't15', 'Carry on with card #5.']], purpose);
+  assert.equal(job.details.t15.labels['fabraik.stopped'], '', purpose);
+  assert.deepEqual(job.app.filter(([kind]) => kind !== 'ls'), [], purpose);
+  assert.deepEqual(trackerWrites(job), [], purpose);
+}
+
+// new behaviour
+test('1127 refuses conflicting stopped job runtime evidence', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const root = fabraikRepository(t);
+  const launch = {
+    claude: nativeArgv(jobRunArgs('fabraik-job-5', 5, 'tbjob5', root)),
+    codex: nativeArgv(codexJobRunArgs('t0', RUN_AT, undefined)),
+  };
+  const git = gitFor(settingsText({ runtimes: ['claude', 'codex'] }), [], { root, branches: [5] });
+
+  for (const { purpose, retained, foreground, requested, label, claudeSession = false, continued = false } of [
+    { purpose: 'a Codex foreground contradicts retained Claude launch', retained: 'claude', foreground: 'codex', requested: 'codex' },
+    { purpose: 'a Claude foreground contradicts retained Codex launch', retained: 'codex', foreground: 'claude', requested: 'claude' },
+    { purpose: 'a Codex runtime label contradicts the Claude launch and foreground', retained: 'claude', foreground: 'claude', requested: 'claude', label: 'codex' },
+    { purpose: 'matching explicit Claude', retained: 'claude', foreground: 'claude', requested: 'claude', continued: true },
+    { purpose: 'matching explicit Codex', retained: 'codex', foreground: 'codex', requested: 'codex', label: 'codex', continued: true },
+    { purpose: 'omitted runtime still continues the stopped job', retained: 'claude', foreground: 'claude', continued: true },
+    { purpose: 'a Codex foreground contradicts the retained Claude session after the shell replaces its launch', retained: 'shell', foreground: 'codex', requested: 'codex', claudeSession: true },
+  ]) {
+    const { job, record } = stoppedRuntimeFixture(root, foreground);
+    record.argv = retained === 'shell' ? ['/usr/bin/bash'] : launch[retained];
+    if (claudeSession) Object.assign(record.labels, keptLabels(5, { session: SESSION, runStart: RUN_AT }), { 'fabraik.workflow': OID });
+    record.foreground.argv = foreground === 'claude' ? ['claude', '--session-id', SESSION] : [codexExecutable, '--no-daemon'];
+    record.status.app = foreground === 'claude' ? 'claude-code' : 'codex';
+    if (label) record.labels['fabraik.runtime'] = label;
+    await assertStoppedRuntimeChoice(job, purpose, requested ? { git, runtimeOverride: requested } : { git }, continued);
+  }
+});
+
+// new behaviour
+test('1127 verifies the Windows stopped job launcher', async () => {
+  const root = WINDOWS_ROOT;
+  // Registry reads use the host's path syntax when the Herdr record is a Windows fixture.
+  const git = gitFor(settingsText(), [], { root: process.platform === 'win32' ? root : '/r', branches: [5] });
+  const launcher = (node = WINDOWS_NODE, project = root) =>
+    [node, win32.join(project, 'scripts', 'coordinator.mjs'), 'launch-job', `PRE_APPROVED_RUN_SESSION=${RUN_AT}`,
+      'PRE_APPROVED_RUN_CARD=5', 'FABRAIK_COORDINATED_JOB=1', `FABRAIK_WORKFLOW_ROOT=${win32.join(root, '.git', 'fabraik-workflow', OID)}`,
+      'ANTHROPIC_MODEL=sonnet', 'CLAUDE_CODE_EFFORT_LEVEL=high', 'claude', '--permission-mode', 'auto', '--session-id', SESSION, '--', JOB_PROMPT(5)];
+  const standard = launcher();
+  const portable = launcher('C:\\Tools\\Node\\node-portable.exe');
+  const foreign = launcher(WINDOWS_NODE, 'C:\\other');
+  const differentArguments = [...standard.slice(0, -1), 'A different job prompt.'];
+  const unrelated = launcher('C:\\Windows\\System32\\PING.EXE');
+
+  for (const { purpose, retained, foreground, samePid = false, node = WINDOWS_NODE, name = 'node.exe', continued = false } of [
+    { purpose: 'matching Windows launcher in a split foreground process', retained: standard, foreground: standard, continued: true },
+    { purpose: 'matching portable launcher in the terminal process', retained: portable, foreground: portable, samePid: true, node: portable[0], name: 'node-portable.exe', continued: true },
+    { purpose: 'an unrelated foreground program', retained: standard, foreground: ['C:\\Windows\\System32\\PING.EXE', 'localhost'], name: 'ping.exe' },
+    { purpose: 'both launch records refer to a different project', retained: foreign, foreground: foreign },
+    { purpose: 'both launcher paths match but the arguments differ', retained: standard, foreground: differentArguments },
+    { purpose: 'malformed same-PID foreground cannot fall back to recovery', retained: standard, foreground: [], samePid: true },
+    { purpose: 'both launcher records agree on an unrelated executable', retained: unrelated, foreground: unrelated, name: 'ping.exe' },
+  ]) {
+    const { job, record } = stoppedRuntimeFixture(root, name);
+    job.details.t0 = { ...WINDOWS_RUNNING, address: 't0' };
+    record.labels = { ...record.labels, ...keptLabels(5, { session: SESSION, runStart: RUN_AT }), 'fabraik.workflow': OID };
+    record.argv = retained;
+    record.foreground.pid = samePid ? record.pid : record.pid + 1;
+    record.foreground.argv = foreground;
+    await assertStoppedRuntimeChoice(job, purpose, { platform: 'win32', git, node, runtimeOverride: 'claude' }, continued);
+  }
+});
 
 test('967 sends Herdr delivery instructions only to Codex Herdr jobs', async (t) => {
   if (OFF_LINUX) return t.skip(OFF_LINUX);
@@ -2070,13 +3631,35 @@ test('929 refuses a live holder in a registered sibling worktree', async (t) => 
 });
 
 // One wake over `listing` and the `hc get` records `records` by address; its exit code, output and the calls of both fakes.
-async function woke({ listing, records = {} }) {
+async function woke({ listing, records = {}, jobQuestion = false }) {
   const app = [];
   const hcCalls = [];
   const lines = [];
-  const code = await wakeCoordinator({ root: ROOT, herdrApp: herdrAppFor(listing, app), hc: hcFor(records, hcCalls), print: (line) => lines.push(line) });
+  const code = await wakeCoordinator({ root: ROOT, ...{ jobQuestion }, herdrApp: herdrAppFor(listing, app), hc: hcFor(records, hcCalls), print: (line) => lines.push(line) });
   return { code, hcCalls, sends: hcCalls.filter(([kind]) => kind === 'send'), said: lines.join('\n') };
 }
+
+test('1126 a published job question wakes only its local Coordinator', async () => {
+  const active = (state) => ({ ...liveRecord({
+    foreground: 'codex', argv: ['/usr/bin/env', 'codex', '--no-daemon'], foregroundPid: 100, status: { state },
+  }), cwd: ROOT });
+  // t8 was the original coordinator. A working replacement t9 is still the sole local recipient.
+  const local = coordinatorListing(listed('t8', 't9'));
+  const another = { ...withCoordinator(space('spother', 'other', [], null, '/srv/projects/other'), ['t20']),
+    tabs: [{ id: 'tbother', name: 'Coordinator', terminals: listed('t20') }] };
+  const remote = { id: 'spremote', name: 'remote', machine: 'laptop', folder: ROOT,
+    tabs: [{ id: 'tbremote', name: 'Coordinator', terminals: listed('t30') }] };
+  const listing = { spaces: [...local.spaces, another, remote] };
+  const notify = (replacement, original = liveRecord({ state: 'finished' })) => woke({
+    listing, jobQuestion: true, records: { t8: original, t9: replacement, t20: active('working'), t30: active('working') },
+  });
+
+  const sent = await notify(active('working'));
+  assert.deepEqual(sent.sends, [['send', 't9', 'A job is waiting for an answer in the queue.']], sent.said);
+  for (const result of [await notify(active('blocked')), await notify(active('working'), active('working'))]) {
+    assert.deepEqual(result.sends, [], 'blocked or ambiguous targets get no input: ' + result.said);
+  }
+});
 
 test('coordinator wake types the fixed line into an idle Claude coordinator without force', async () => {
   const woken = await woke({ listing: coordinatorListing(listed('t9')), records: { t9: liveRecord() } });
@@ -2204,6 +3787,18 @@ test('relay sends the panel line only to the one receptive coordinator terminal 
   }
 });
 
+// new behaviour: a mismatched terminal record cannot authorize a relay.
+test('relay refuses a record for a different coordinator terminal', async () => {
+  const result = await relayed({
+    listing: coordinatorListing(listed('t9')),
+    records: { t9: { ...liveRecord(), address: 't8' } },
+  });
+  assert.deepEqual(result.sends, []);
+  assert.equal(result.code, 1);
+  assert.match(result.message, /\bt9\b/);
+  assert.match(result.message, /\bt8\b/);
+});
+
 const closes = (app) => app.filter(([kind, command]) => kind === 'do' && command === 'tab.close');
 const newTabs = (app) => app.filter(([kind, command]) => kind === 'do' && command === 'tab.new');
 
@@ -2218,7 +3813,7 @@ test('coordinator open replaces a Coordinator tab in which nothing runs', async 
 });
 
 test('929 reopens a sole stopped Coordinator tab in its existing space', async () => {
-  const codexArgv = ['/usr/bin/env', 'codex', '--no-daemon', '--enable', 'default_mode_request_user_input', '--', prompt('owner')];
+  const codexArgv = ['/usr/bin/env', 'FABRAIK_COORDINATED_COORDINATOR=1', 'codex', '--no-daemon', '--enable', 'default_mode_request_user_input', '--', prompt('owner')];
   for (const outcome of ['replaced', 'launch failed', 'close failed', 'old tab changed', 'old terminal running']) {
     const listing = withCoordinator(space('spproject1', 'fabraik', [], null, ROOT));
     const shell = liveRecord({ foreground: 'bash', argv: ['/usr/bin/bash', '-i'], status: null, foregroundPid: 100 });
@@ -2623,12 +4218,32 @@ test('the coordinator launch starts Claude with the prompt intact and the model 
   const claude = await launched({ runtime: 'claude', login: 'owner', model: 'sonnet', effort: 'high' });
   assert.equal(claude.code, 0, claude.said);
   assert.deepEqual(claude.calls, [{ program: 'claude', args: ['--permission-mode', 'auto', '--', coordinatorPromptText], stdio: 'inherit',
-    env: { PATH: 'C:\\bin', ANTHROPIC_MODEL: 'sonnet', CLAUDE_CODE_EFFORT_LEVEL: 'high' } }]);
+    env: { PATH: 'C:\\bin', ANTHROPIC_MODEL: 'sonnet', CLAUDE_CODE_EFFORT_LEVEL: 'high', FABRAIK_COORDINATED_COORDINATOR: '1' } }]);
 
   const codex = await launched({ runtime: 'codex', login: 'owner' }, { status: 3, signal: null });
   assert.equal(codex.code, 3, codex.said);
   assert.deepEqual(codex.calls, [{ program: 'codex', args: ['--no-daemon', '--enable', 'default_mode_request_user_input', '--', coordinatorPromptText],
-    stdio: 'inherit', env: { PATH: 'C:\\bin' } }]);
+    stdio: 'inherit', env: { PATH: 'C:\\bin', FABRAIK_COORDINATED_COORDINATOR: '1' } }]);
+});
+
+test('1126 the Codex Coordinator launches with the question role on POSIX and Windows', async () => {
+  const listing = { spaces: [space('spproject1', 'fabraik', [], null, ROOT)] };
+  const text = settingsText({ runtimes: ['codex'], coordinator: { runtime: 'codex' } });
+  const posix = await opened({ listing, text });
+  const winTab = await opened({ listing: windowsSpace(), root: WINDOWS_ROOT, platform: 'win32', node: WINDOWS_NODE, text });
+  const winChild = await launched({ runtime: 'codex', login: 'owner' });
+  assert.equal(posix.code, 0, posix.said);
+  assert.equal(winTab.code, 0, winTab.said);
+  assert.equal(winChild.code, 0, winChild.said);
+  assert.deepEqual(newTabs(winTab.app).map((args) => flagsOf(args).argv), [
+    ['C:\\Program Files\\nodejs\\node.exe', 'C:\\r\\scripts\\coordinator.mjs', 'launch', '--runtime', 'codex', '--login', 'owner'],
+  ]);
+  const promptText = 'Coordinate this project from its Herdr space: read .agents/skills/resume/references/herdr-lead.md whole and follow its "Coordinator" section.\n{"login":"owner"}';
+  const args = ['--no-daemon', '--enable', 'default_mode_request_user_input', '--', promptText];
+  assert.deepEqual({ posix: flagsOf(newTabs(posix.app)[0]).argv, windows: winChild.calls }, {
+    posix: ['/usr/bin/env', 'FABRAIK_COORDINATED_COORDINATOR=1', 'codex', ...args],
+    windows: [{ program: 'codex', args, stdio: 'inherit', env: { PATH: 'C:\\bin', FABRAIK_COORDINATED_COORDINATOR: '1' } }],
+  });
 });
 
 // new behaviour: a runtime that cannot be started is named with its cause
@@ -3072,8 +4687,8 @@ test('coordinator open refuses a space holding more than one Coordinator tab', a
 // `hc` is the fake hc's answer per subcommand (its stdout), empty for any it does not name, or a function of the project's
 // local main commit that returns them. An answer that is a list is given in order, one per call, its last once used up;
 // a counter file in the bin folder holds each list's place. `events` prints its answer and exits, as a stream that ends. The project folder holds only a repository of one empty commit (see committedRoot):
-// the fake git passes the workflow version's selection, snapshot and drift reads through to the real git there. It also answers the
-// job branches and worktrees `repository` names, as gitFor does. The fake gh answers the tracker reads one page per request
+// the fake git passes follow-main and the workflow version's selection, snapshot and drift reads through to the real git there.
+// It also answers the job branches and worktrees `repository` names, as gitFor does. The fake gh answers the tracker reads one page per request
 // as the tracker gate makes them: the board listing of `tracker.nodes`, empty open and recently closed issue walks, each board card's
 // comments from `tracker.comments` (none where it names none), the open draft pull requests `tracker.drafts`, and a
 // `rate_limit` probe with an allowance left; any other call fails. When enabled, the fake Codex records the app-server
@@ -3106,7 +4721,7 @@ function wireFixture(t, { listing, hc = {}, text = settingsText({ coordinator: {
   const worktreeReadNul = [...worktreeRead, '-z'];
   fake('git', `const line = args.join(' ');
 const say = (text) => process.stdout.write(text);
-if (line.includes('--end-of-options') || ['merge-base', 'cat-file'].includes(args[0]) || line === 'rev-parse --show-object-format') {
+if (process.env.FABRAIK_TEST_FOLLOW_MAIN_GIT === '1' || line.includes('--end-of-options') || ['merge-base', 'cat-file'].includes(args[0]) || line === 'rev-parse --show-object-format') {
   const done = require('node:child_process').spawnSync(${JSON.stringify(realGit)}, args, { input: require('node:fs').readFileSync(0), maxBuffer: 64 * 1024 * 1024 });
   process.stdout.write(done.stdout);
   process.stderr.write(done.stderr);
@@ -3171,7 +4786,7 @@ else { process.stderr.write('fake gh: unexpected ' + args.join(' ')); process.ex
   const run = (args, env = {}, cwd = root) => spawnSync(process.execPath, [COMMAND, ...args], { cwd, encoding: 'utf8', timeout: 20_000,
     // The temporary folder variables pass through so the command writes inside the run's own folder.
     env: { PATH: `${bin}:/usr/bin:/bin`, HOME: dirname(root), TMPDIR: process.env.TMPDIR, TMP: process.env.TMP, TEMP: process.env.TEMP,
-      BOARD_TOOLKIT_GH: JSON.stringify([join(bin, 'gh')]), ...env } });
+      BOARD_TOOLKIT_GH: JSON.stringify([join(bin, 'gh')]), ...env, FABRAIK_TEST_FOLLOW_MAIN_GIT: args[0] === 'follow-main' ? '1' : undefined } });
   return { root, main, calls, run };
 }
 
@@ -3372,6 +4987,20 @@ function deliveryWorld(t, { previous = OPEN_PR } = {}) {
   const lockRoot = join(scratch, 'lanes');
   const durableDir = join(accountHome, '.local', 'state', 'fabraik-merge-watch');
   const durable = join(durableDir, `delivery-${DELIVERY_LOCK_LEAF}.json`);
+  let nextHolderPid = 4101;
+  /** @type {Map<number, string | undefined>} */
+  const holderProcesses = new Map();
+  const readProcessStart = (target) => {
+    if (!holderProcesses.has(target)) return coordinator.deliveryProcessStart(target);
+    const start = holderProcesses.get(target);
+    if (start !== undefined) return start;
+    throw Object.assign(new Error('no such fixture holder'), { code: 'ESRCH' });
+  };
+  const signalProcess = (target, signal) => {
+    assert.equal(signal, 0, 'the holder probe sends no signal');
+    if (holderProcesses.has(target)) readProcessStart(target);
+    else process.kill(target, signal);
+  };
   const watchStateDir = join(accountHome, 'xdg', 'fabraik-merge-watch');
   const watchFile = join(watchStateDir, WATCH_RECORD);
   const notifications = new EventEmitter();
@@ -3425,8 +5054,9 @@ function deliveryWorld(t, { previous = OPEN_PR } = {}) {
     return { code: 0, stdout: '', stderr: '' };
   };
 
-  function job(card, { address = `t${card}`, parent = 't1', codex = false, repo = DELIVERY_REPO,
-    pid = process.pid, terminalPid = process.pid, watchDir = watchStateDir } = {}) {
+  function job(card, { address = `t${card}`, parent = 't1', codex = false, repo = DELIVERY_REPO, simulatedHolder = false,
+    pid = simulatedHolder ? ++nextHolderPid : process.pid, terminalPid = process.pid, watchDir = watchStateDir } = {}) {
+    if (simulatedHolder) holderProcesses.set(pid, '101');
     const root = repo === DELIVERY_REPO ? originalRepo : otherRepo;
     const id = repo === DELIVERY_REPO ? DELIVERY_ID : 'R_example_two';
     const origin = repo === DELIVERY_REPO ? DELIVERY_ORIGIN : 'https://github.com/example/two.git';
@@ -3476,7 +5106,7 @@ function deliveryWorld(t, { previous = OPEN_PR } = {}) {
         return { version: 1, root, repositoryId: id, card, runStart: RUN_AT, terminalAddress: address,
           terminalCreatedMs: terminal.created_ms, parentAddress: parent, threadId: SESSION };
       },
-      readProcessTable: () => [...watchProcesses],
+      readProcessTable: () => [...watchProcesses], readProcessStart, signalProcess,
       now: () => now,
       sleep: (ms, _value, options) => new Promise((resolve, reject) => {
         const signal = options?.signal;
@@ -3507,7 +5137,12 @@ function deliveryWorld(t, { previous = OPEN_PR } = {}) {
     };
     const history = () => labels.filter((label) => label.address === address);
     const waitLabel = (reason) => observed(() => history().some((label) => label.reason === reason));
-    return { address, terminal, root, worktree, ghExec, run, go, history, waitLabel, output, stop: () => stop.resolve('SIGTERM'), restart: () => { stop = Promise.withResolvers(); } };
+    const exitHolder = () => { holderProcesses.set(pid, undefined); };
+    const restart = () => {
+      stop = Promise.withResolvers();
+      if (simulatedHolder) holderProcesses.set(pid, '202');
+    };
+    return { address, terminal, root, worktree, ghExec, run, go, history, waitLabel, output, stop: () => stop.resolve('SIGTERM'), exitHolder, restart };
   }
   return {
     job, scratch, repository: originalRepo, lockRoot, durable, durableDir, watchStateDir, watchFile, watchProcesses, terminals, reads, tick, observed,
@@ -3528,6 +5163,12 @@ async function heldDelivery(world, job, hold = job.go(HOLD)) {
 async function stopDelivery(job, hold, expected = 0) {
   job.stop();
   assert.equal(await hold.result, expected);
+}
+
+function archivedDeliveryReceipt(world) {
+  const archives = readdirSync(world.durableDir).filter((name) => name.startsWith(`delivery-${DELIVERY_LOCK_LEAF}.retired-`));
+  assert.equal(archives.length, 1);
+  return readFileSync(join(world.durableDir, archives[0], 'receipt.json'), 'utf8');
 }
 
 test('Herdr delivery queues jobs on the same repository and isolates other repositories', async (t) => {
@@ -4409,7 +6050,7 @@ test('ANTI-REGRESSION: a stopped Herdr auto-merge settles before the next delive
   if (DELIVERY_LINUX_ONLY) return t.skip(DELIVERY_LINUX_ONLY);
   assertDeliveryOff(deliveryWire(t));
   const world = deliveryWorld(t);
-  const a = world.job(17);
+  const a = world.job(17, { simulatedHolder: true });
   const outsider = world.job(18);
   const b = world.job(19, { codex: true });
   const codexFirst = await heldDelivery(world, b);
@@ -4425,6 +6066,7 @@ test('ANTI-REGRESSION: a stopped Herdr auto-merge settles before the next delive
   assert.equal(readFileSync(world.durable, 'utf8'), armed);
   world.setProvider(QUEUED_PR);
   await stopDelivery(a, owned);
+  a.exitHolder();
   assert.equal(a.terminal.state, 'live');
   assert.equal(readFileSync(world.durable, 'utf8'), armed);
   rmSync(join(world.lockRoot, DELIVERY_LOCK_LEAF), { force: true, recursive: true });
@@ -4450,7 +6092,8 @@ test('ANTI-REGRESSION: a stopped Herdr auto-merge settles before the next delive
     await world.observed(() => recovering.done || world.sleeping(codexSuccessor));
   }
   assert.equal(codexSuccessor.history().at(-1)?.reason, PREVIOUS_WAIT);
-  assert.equal(readdirSync(join(world.lockRoot, DELIVERY_LOCK_LEAF)).length, 1, 'pending settlement publishes only the lock');
+  assert.deepEqual(readdirSync(join(world.lockRoot, DELIVERY_LOCK_LEAF)).sort(), ['delivery.lock', 'receipt-write.lock'],
+    'pending settlement publishes no readiness');
   assert.equal(readFileSync(world.durable, 'utf8'), armed);
   world.setProvider(MERGED_PR);
   // Advance the local probes one deadline at a time while keeping the same holder alive across windows.
@@ -4461,11 +6104,13 @@ test('ANTI-REGRESSION: a stopped Herdr auto-merge settles before the next delive
   await world.observed(() => recovering.done || priorReads().length === 6);
   await heldDelivery(world, codexSuccessor, recovering);
   assert.equal(priorReads().at(-1)?.at, priorReads()[0].at + 148_000);
-  assert.equal(readFileSync(world.durable, 'utf8'), armed);
+  assert.equal(existsSync(world.durable), false);
+  assert.equal(archivedDeliveryReceipt(world), armed, 'the Codex successor archives the exact terminal receipt');
   await stopDelivery(codexSuccessor, recovering);
   const claudeSuccessor = world.job(21);
   const cleaned = await heldDelivery(world, claudeSuccessor);
   assert.equal(existsSync(world.durable), false);
+  assert.equal(archivedDeliveryReceipt(world), armed, 'the Claude successor leaves the archive intact');
   await stopDelivery(claudeSuccessor, cleaned);
 
   const surplus = deliveryWorld(t);
@@ -4512,7 +6157,7 @@ test('967 a held Claude delivery arms only a pull request with no auto-merge req
 test('967 a held Claude delivery whose watch failed a required check releases for its repair, lets the next job deliver and rearms its repaired head', async (t) => {
   if (DELIVERY_LINUX_ONLY) return t.skip(DELIVERY_LINUX_ONLY);
   const world = deliveryWorld(t);
-  const a = world.job(17);
+  const a = world.job(17, { simulatedHolder: true });
   const b = world.job(19);
   const aHold = a.go(HOLD);
   let bHold;
@@ -4527,6 +6172,7 @@ test('967 a held Claude delivery whose watch failed a required check releases fo
     await b.waitLabel(CONTENTION_WAIT);
     world.setProvider({ ...OPEN_PR, isDraft: true });
     await stopDelivery(a, aHold);
+    a.exitHolder();
     await heldDelivery(world, b, bHold);
     assert.equal(existsSync(world.durable), false, "the released job's receipt is settled");
 
@@ -4573,7 +6219,7 @@ test('967 a held Claude delivery whose watch failed a required check releases fo
 test('967 a held Claude delivery whose pull request head moved rearms the moved head, returns to draft and lets the next job deliver', async (t) => {
   if (DELIVERY_LINUX_ONLY) return t.skip(DELIVERY_LINUX_ONLY);
   const world = deliveryWorld(t);
-  const a = world.job(17);
+  const a = world.job(17, { simulatedHolder: true });
   const b = world.job(19);
   const aHold = a.go(HOLD);
   let bHold;
@@ -4589,6 +6235,7 @@ test('967 a held Claude delivery whose pull request head moved rearms the moved 
     assert.equal(JSON.parse(readFileSync(world.durable, 'utf8')).head, moved, 'the receipt names the moved head');
     world.setProvider({ ...OPEN_PR, headRefOid: moved, isDraft: true });
     await stopDelivery(a, aHold);
+    a.exitHolder();
     await heldDelivery(world, b, bHold);
     assert.equal(existsSync(world.durable), false, "the released job's receipt is settled");
   } finally {
@@ -4599,12 +6246,12 @@ test('967 a held Claude delivery whose pull request head moved rearms the moved 
   }
 });
 
-// existing behaviour: a released Claude delivery that no other job followed still holds its own receipt, and its own
-// next hold settles and removes that receipt; with the turn back it marks its repaired head ready and arms it.
+// existing behaviour: the receipt stays while the first holder is gone and no other job has followed. The job's next
+// hold settles the open draft and removes the receipt, then the job marks its repaired head ready and arms it.
 test('967 a released Claude delivery with no successor settles its own receipt when it holds again and arms its repaired head', async (t) => {
   if (DELIVERY_LINUX_ONLY) return t.skip(DELIVERY_LINUX_ONLY);
   const world = deliveryWorld(t);
-  const a = world.job(17);
+  const a = world.job(17, { simulatedHolder: true });
   const aHold = a.go(HOLD);
   let retake;
   try {
@@ -4612,6 +6259,7 @@ test('967 a released Claude delivery with no successor settles its own receipt w
     await armPrior(world, a);
     world.setProvider({ ...OPEN_PR, isDraft: true });
     await stopDelivery(a, aHold);
+    a.exitHolder();
     assert.equal(existsSync(world.durable), true, 'with no successor the receipt still stands');
 
     a.restart();
@@ -4703,10 +6351,11 @@ test('967 a held Claude delivery stops before the webhook when GitHub does not c
 async function previousRouteRecovery(t) {
   for (const condition of ['draft', 'wrong head', 'malformed', 'mismatched watch root', 'unsafe watch root', 'unreadable record', 'retained watch']) {
     const world = deliveryWorld(t);
-    const a = world.job(17);
+    const a = world.job(17, { simulatedHolder: true });
     const holder = await heldDelivery(world, a);
     const armed = await armPrior(world, a);
     await stopDelivery(a, holder);
+    a.exitHolder();
     const routes = deliveryEventHost(world);
     let watchDir = world.watchStateDir;
     if (condition === 'mismatched watch root') {
@@ -4759,7 +6408,7 @@ async function previousRouteRecovery(t) {
 async function lateWatchRecovery(t) {
   for (const result of ['kept shell', 'claim abandoned', 'existing record', 'success while open', 'cleanup failed', 'confirmed merged']) {
     const world = deliveryWorld(t);
-    const a = world.job(17);
+    const a = world.job(17, { simulatedHolder: true });
     const b = world.job(18, { codex: result !== 'existing record' });
     const routes = deliveryEventHost(world, { failDelete: result === 'cleanup failed' });
     const holder = await heldDelivery(world, a);
@@ -4820,6 +6469,7 @@ async function lateWatchRecovery(t) {
       world.setProvider(MERGED_PR);
       world.tick(5_000);
       assert.equal(await holder.result, 1);
+      a.exitHolder();
       await Promise.race([routes.closing, watch.result]);
       await b.waitLabel(WATCH_WAIT);
       assert.equal(waiting.done, false);
@@ -4829,7 +6479,8 @@ async function lateWatchRecovery(t) {
       world.tick(5_000);
       await heldDelivery(world, b, waiting);
       assert.equal(a.history().at(-1)?.phase, 'stopped');
-      assert.equal(readFileSync(world.durable, 'utf8'), armed);
+      assert.equal(existsSync(world.durable), false);
+      assert.equal(archivedDeliveryReceipt(world), armed);
       assert.equal(existsSync(world.watchFile), false);
       await stopDelivery(b, waiting);
       continue;
@@ -4845,10 +6496,11 @@ async function lateWatchRecovery(t) {
     await Promise.race([began.promise, watch.result]);
     assert.equal(watch.done, false);
     await stopDelivery(a, holder);
+    a.exitHolder();
     world.setProvider(MERGED_PR);
     const successor = await heldDelivery(world, b);
     const replacement = JSON.stringify(replacementRecord());
-    let protectedReceipt = armed;
+    let protectedReceipt;
     if (result === 'existing record') {
       world.setNextBranch('job/18');
       assert.equal(await b.run(['--delivery-pr', '18', OID, '--arm']), 0);
@@ -4874,7 +6526,9 @@ async function lateWatchRecovery(t) {
       assert.equal(existsSync(world.watchFile), false);
     }
     assert.equal(await b.run(READY), 0);
-    assert.equal(readFileSync(world.durable, 'utf8'), protectedReceipt);
+    if (protectedReceipt === undefined) assert.equal(existsSync(world.durable), false);
+    else assert.equal(readFileSync(world.durable, 'utf8'), protectedReceipt);
+    assert.equal(archivedDeliveryReceipt(world), armed, result);
     await stopDelivery(b, successor);
   }
 }
@@ -5192,7 +6846,7 @@ test('929 opens the selected installed coordinator runtime', (t) => {
   if (OFF_LINUX) return t.skip(OFF_LINUX);
   const listing = (name, root) => ({ spaces: [space('spproject1', name, [], null, root)] });
   const open = ['open', '--login', 'owner'];
-  const codex = ['/usr/bin/env', 'codex', '--no-daemon', '--enable', 'default_mode_request_user_input', '--', prompt('owner')];
+  const codex = ['/usr/bin/env', 'FABRAIK_COORDINATED_COORDINATOR=1', 'codex', '--no-daemon', '--enable', 'default_mode_request_user_input', '--', prompt('owner')];
   const openedArgv = (fixture) => newTabs(fixture.calls().filter(({ tool }) => tool === 'herdr-app').map(({ args }) => args))
     .map((args) => flagsOf(args).argv);
 
@@ -5216,7 +6870,7 @@ test('929 opens the selected installed coordinator runtime', (t) => {
     listing: (name, root) => ({ spaces: [{ ...space('spproject1', name, [], null, root),
       tabs: [{ id: 'tbc', name: 'Coordinator', terminals: listed('t1') }] }] }),
     hc: { get: JSON.stringify({ ...liveRecord({ foreground: 'codex', argv: codex, foregroundPid: 100 }),
-      status: { app: 'codex', state: 'working' } }) },
+      address: 't1', status: { app: 'codex', state: 'working' } }) },
   });
   const repeat = runningCodex.run([...open, '--runtime', 'codex']);
   assert.equal(repeat.status, 5, repeat.stdout + repeat.stderr);
@@ -5287,7 +6941,7 @@ test('929 resolves the session chooser login at the project root', async (t) => 
   assert.ok(calls.findIndex(({ tool }) => tool === 'gh') < calls.findIndex(({ tool }) => tool === 'herdr-app'));
   assert.deepEqual(chooserHerdrCalls(ready).map(({ args }) => args.slice(0, 2)), [['ls'], ['do', 'tab.new']]);
   assert.deepEqual(flagsOf(chooserHerdrCalls(ready)[1].args), { space: 'spproject1', name: 'Coordinator', folder: ready.root,
-    argv: ['/usr/bin/env', 'codex', '--no-daemon', '--enable', 'default_mode_request_user_input', '--', prompt('octocat')] });
+    argv: ['/usr/bin/env', 'FABRAIK_COORDINATED_COORDINATOR=1', 'codex', '--no-daemon', '--enable', 'default_mode_request_user_input', '--', prompt('octocat')] });
 
   for (const login of ['bad/name\n', null]) {
     const refused = fixture({ login });
@@ -5304,9 +6958,9 @@ test('929 resolves the session chooser login at the project root', async (t) => 
   for (const { cause, tabs, hc, noCoordinatorReads } of [
     { cause: /tab|duplicate/i, tabs: [coordinator('tbc', listed('t1')), coordinator('tbc', listed('t2'))] },
     { cause: 'herdr-app ls lists duplicate terminals in the Coordinator tab tbc', tabs: [coordinator('tbc', listed('t1', 't1'))], noCoordinatorReads: true },
-    { cause: /terminal|state/i, tabs: [coordinator('tbc', listed('t1'))], hc: { get: JSON.stringify({ state: 'unknown' }) } },
+    { cause: /terminal|state/i, tabs: [coordinator('tbc', listed('t1'))], hc: { get: JSON.stringify({ address: 't1', state: 'unknown' }) } },
     { cause: /terminal|state/i, tabs: [coordinator('tbc', listed('t1'))],
-      hc: { get: JSON.stringify(liveRecord({ foreground: 'unknown', argv: ['unknown'] })) } },
+      hc: { get: JSON.stringify({ ...liveRecord({ foreground: 'unknown', argv: ['unknown'] }), address: 't1' }) } },
   ]) {
     const changed = fixture({ hc, listing: (name, root) => ({ spaces: [{ ...space('spproject1', name, [], null, root), tabs }] }) });
     const refused = changed.run(open);
@@ -5338,10 +6992,40 @@ test('coordinator wake command refuses an extra argument with exit 2', (t) => {
   assert.deepEqual(calls(), []);
 });
 
+test('coordinator command advances only the clean idle project root', (t) => {
+  if (NO_EXTENSIONLESS_FAKES) return t.skip(NO_EXTENSIONLESS_FAKES);
+  const { root, main: localOid, run } = wireFixture(t, {
+    listing: (name, folder) => ({ spaces: [withCoordinator(space('spproject1', name, [], null, folder))] }),
+    hc: { get: JSON.stringify({ ...liveRecord(), address: 't0' }), ls: JSON.stringify({ terminals: [] }) },
+  });
+  pinGit(root, 'commit', '--allow-empty', '-m', 'Fetched main');
+  const fetchedOid = pinGit(root, 'rev-parse', 'refs/heads/main');
+  pinGit(root, 'update-ref', 'refs/remotes/origin/main', fetchedOid);
+  pinGit(root, 'reset', '--hard', localOid);
+  const command = ['follow-main', localOid, fetchedOid];
+  const observe = (parent) => {
+    const result = run(command, { HC_TERMINAL_ID: parent });
+    return { status: result.status, report: result.stdout + result.stderr, main: pinGit(root, 'rev-parse', 'refs/heads/main'),
+      fetched: pinGit(root, 'rev-parse', 'refs/remotes/origin/main'), changes: pinGit(root, 'status', '--porcelain') };
+  };
+  const refused = observe('t9');
+  const advanced = observe('t0');
+  assert.equal(refused.status, 1, refused.report);
+  assertRootFollowReport(refused.report, /\bunauthori[sz]ed\b|\bsole\b.*\bcoordinator\b|\bHC_TERMINAL_ID\b/i);
+  assert.equal(refused.main, localOid);
+  assert.equal(advanced.status, 0, advanced.report);
+  assertRootFollowReport(advanced.report, ROOT_ADVANCED);
+  assert.equal(advanced.main, fetchedOid);
+  assert.equal(refused.fetched, fetchedOid);
+  assert.equal(advanced.fetched, fetchedOid);
+  assert.equal(refused.changes, '');
+  assert.equal(advanced.changes, '');
+});
+
 test('ANTI-REGRESSION: waking the coordinator makes no tracker request', (t) => {
   if (NO_EXTENSIONLESS_FAKES) return t.skip(NO_EXTENSIONLESS_FAKES);
   const { calls, run } = wireFixture(t, { listing: (name, root) => ({ spaces: [{ ...space('spproject1', name, [], null, root), tabs: [{ id: 'tbc', name: 'Coordinator', terminals: [{ terminal: 't9' }] }] }] }),
-    hc: { get: JSON.stringify(liveRecord()) } });
+    hc: { get: JSON.stringify({ ...liveRecord(), address: 't9' }) } });
   const woken = run(['wake']);
   assert.equal(woken.status, 0, woken.stdout + woken.stderr);
   assert.deepEqual(calls().filter(({ tool }) => tool === 'gh'), [], 'no gh call');
@@ -5358,7 +7042,7 @@ function wakeAfterMoveIn(root, command = COMMAND) {
 test('board wake sends one hc send through the real command and returns undefined', (t) => {
   if (NO_EXTENSIONLESS_FAKES) return t.skip(NO_EXTENSIONLESS_FAKES);
   const { root, calls } = wireFixture(t, { listing: (name, folder) => ({ spaces: [{ ...space('spproject1', name, [], null, folder), tabs: [{ id: 'tbc', name: 'Coordinator', terminals: [{ terminal: 't9' }] }] }] }),
-    hc: { get: JSON.stringify(liveRecord()) } });
+    hc: { get: JSON.stringify({ ...liveRecord(), address: 't9' }) } });
   assert.equal(wakeAfterMoveIn(root), undefined);
   assert.deepEqual(calls().filter(({ tool, args }) => tool === 'hc' && args[0] === 'send').map(({ args }) => args), [['send', 't9', 'A card moved to Ready.']]);
 });
@@ -5779,33 +7463,40 @@ test('929 admits only a known versioned native Codex install', async (t) => {
   assert.throws(() => requireVersionedCodex(executable, () => { throw new Error('release unavailable'); }), unavailable, 'missing lookup');
 });
 
-// existing behaviour
-test('967 holds real Codex child launch until the Bash guard is verified', (t) => {
-  if (OFF_LINUX) return t.skip(OFF_LINUX);
+function codexHookWireFixture(t) {
   const bash = 'node "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.codex/hooks/block-unsafe-git.mjs"';
+  const question = 'node "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.codex/hooks/owner-menu.mjs"';
+  const questionMatcher = '^request_user_input$';
   const hookConfig = '.codex/hooks.json';
   const rows = (root) => {
     const projectSource = join(root, hookConfig);
     return [
       { key: `${projectSource}:pre_tool_use:0:0`, eventName: 'preToolUse', command: bash, matcher: 'Bash', sourcePath: projectSource,
-        source: 'project', currentHash: 'sha256:0fec215ff240b47cd1bbb60855b6aa0d637329ec0ba48b01696af90fa5d615bc' },
-    ].map((hook, displayOrder) => ({ ...hook, handlerType: 'command', async: false, timeoutSec: 600, statusMessage: null, additionalContextLimit: null,
+        source: 'project', timeoutSec: 600, currentHash: 'sha256:0fec215ff240b47cd1bbb60855b6aa0d637329ec0ba48b01696af90fa5d615bc' },
+      { key: projectSource + ':pre_tool_use:2:0', eventName: 'preToolUse', command: question, matcher: questionMatcher, sourcePath: projectSource,
+        source: 'project', timeoutSec: 86_400, currentHash: 'sha256:' + 'a'.repeat(64) },
+    ].map((hook, displayOrder) => ({ ...hook, handlerType: 'command', async: false, statusMessage: null, additionalContextLimit: null,
       pluginId: null, environmentId: null, displayOrder, enabled: true, isManaged: false, trustStatus: 'trusted' }));
   };
   /** @param {(root: string) => unknown} [result] */
-  const fixture = (result = (root) => ({ data: [{ cwd: root, hooks: rows(root), errors: [] }] })) => {
+  const fixture = (result = (root) => ({ data: [{ cwd: root, hooks: rows(root), errors: [] }] }), { parent = 'codex', openJobTab = true } = {}) => {
     const hc = { ls: JSON.stringify({ hidden_finished: 0, machines: [], terminals: [] }), run: JSON.stringify({ address: 't10' }) };
     const made = wireFixture(t, { hc, codexHooks: result, text: settingsText({ runtimes: ['claude', 'codex'], coordinator: { runtime: 'claude' } }),
       tracker: { nodes: [issue(5)], comments: {}, drafts: [] },
       listing: (name, root) => {
-        hc['get:t0:--json'] = JSON.stringify({ ...liveRecord({ foreground: 'codex',
-          argv: ['/usr/bin/env', 'codex', '--no-daemon'], foregroundPid: 100 }), address: 't0', cwd: root,
-          status: { app: 'codex', state: 'working' } });
-        return { spaces: [withCoordinator(space('spproject1', name, [['tbjob5', 'job 5']], null, root))] };
+        hc['get:t0:--json'] = JSON.stringify({ ...liveRecord({ foreground: parent,
+          argv: parent === 'codex' ? ['/usr/bin/env', 'codex', '--no-daemon'] : ['/usr/bin/env', 'claude'], foregroundPid: 100 }), address: 't0', cwd: root,
+          status: { app: parent === 'codex' ? 'codex' : 'claude-code', state: 'working' } });
+        return { spaces: [withCoordinator(space('spproject1', name, openJobTab ? [['tbjob5', 'job 5']] : [], null, root))] };
       } });
     const files = {
-      [hookConfig]: JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: bash }] }] } }),
+      [hookConfig]: JSON.stringify({ hooks: { PreToolUse: [
+        { matcher: 'Bash', hooks: [{ type: 'command', command: bash }] },
+        { hooks: [{ type: 'command', command: 'node .codex/hooks/check-builder-handoff.mjs' }] },
+        { matcher: questionMatcher, hooks: [{ type: 'command', command: question, timeout: 86_400 }] },
+      ] } }),
       '.codex/hooks/block-unsafe-git.mjs': 'export {};\n',
+      '.codex/hooks/owner-menu.mjs': 'export {};\n',
     };
     const entries = Object.entries(files).map(([path, contents]) => {
       const file = join(made.root, path);
@@ -5817,7 +7508,7 @@ test('967 holds real Codex child launch until the Bash guard is verified', (t) =
     writeFileSync(join(made.root, '.agents', 'factory-manifest.json'), JSON.stringify({ canonical: 'example-owner/example-repo', entries }));
     return made;
   };
-  const start = (made) => made.run(['start', '5', '--login', 'octocat'], { HC_TERMINAL_ID: 't0' });
+  const start = (made, ...choice) => made.run(['start', '5', '--login', 'octocat', ...choice], { HC_TERMINAL_ID: 't0' });
   const isGitHubRead = (args) => args.join(' ') === 'api rate_limit' || args.join(' ') === 'api user --jq .login'
     || (args[0] === 'pr' && args[1] === 'list')
     || (args[0] === 'api' && args[1] === 'graphql' && args.some((arg) => /^query=query[ (]/.test(arg)));
@@ -5835,6 +7526,16 @@ test('967 holds real Codex child launch until the Bash guard is verified', (t) =
     assert.equal(initialized.message.id, undefined, label);
     assert.deepEqual(list.message.params, { cwds: [made.root] }, label);
   };
+  const report = (change) => (root) => ({ data: [{ cwd: root, hooks: change(rows(root)), errors: [] }] });
+  return { fixture, start, callsOfInterest, assertRead, report, rows };
+}
+
+const nativeCodexIdentityRefusal = /^(?=.*\bnative Codex executable\b)(?=.*\bidentity\b)(?=.*\b(?:unverified|could not|cannot|failed)\b)/im;
+
+// existing behaviour
+test('967 holds real Codex child launch until the Bash guard is verified', (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const { fixture, start, callsOfInterest, assertRead, report, rows } = codexHookWireFixture(t);
 
   const trusted = fixture();
   const held = start(trusted);
@@ -5843,21 +7544,21 @@ test('967 holds real Codex child launch until the Bash guard is verified', (t) =
   const output = held.stdout + held.stderr;
   assert.equal(held.status, 1, output);
   // The fixture executable is a script. Its responding process runs Node, so a valid inventory cannot establish Codex identity.
-  assert.match(output, /^(?=.*\bnative Codex executable\b)(?=.*\bidentity\b)(?=.*\b(?:unverified|could not|cannot|failed)\b)/im);
+  assert.match(output, nativeCodexIdentityRefusal);
   assert.deepEqual(calls.slice(4), [], 'trusted registrations hold before any Herdr or GitHub mutation');
 
-  const report = (change) => (root) => ({ data: [{ cwd: root, hooks: change(rows(root)), errors: [] }] });
   // Each cause names only its own refusal, so none can pass on the later executable identity refusal.
   /** @type {[string, (root: string) => unknown, RegExp][]} */
   const rejected = [
-    ['missing Bash guard', report(() => []), /hooks\/list reported 0 registrations for the project Bash guard/],
-    ['untrusted Bash guard', report(([guard]) => [{ ...guard, trustStatus: 'untrusted' }]), /\bis untrusted\b/],
+    ['missing Bash guard', report(([, question]) => [question]), /hooks\/list reported 0 registrations for the project Bash guard/],
+    ['untrusted Bash guard', report(([guard, question]) => [{ ...guard, trustStatus: 'untrusted' }, question]), /\bis untrusted\b/],
     // Only the guard's own check refuses an enabled managed guard; the prompting check passes a managed registration.
-    ['managed Bash guard', report(([guard]) => [{ ...guard, trustStatus: 'managed' }]), /the project Bash guard is managed\b/],
-    // Only the prompting check refuses a trusted guard beside another enabled registration awaiting review.
-    ['modified second registration', report(([guard]) => [guard, { ...guard, key: guard.key.replace(':pre_tool_use:', ':post_tool_use:'),
-      eventName: 'postToolUse', displayOrder: 1, trustStatus: 'modified' }]), /enabled registration [^\n]*:post_tool_use:0:0 is modified\b/],
-    ['malformed hook row', report(([guard]) => [{ ...guard, async: null }]), /the project Bash guard differs from the required registration/],
+    ['managed Bash guard', report(([guard, question]) => [{ ...guard, trustStatus: 'managed' }, question]), /the project Bash guard is managed\b/],
+    // Only the prompting check refuses the required trusted registrations beside an enabled registration awaiting review.
+    ['modified second registration', report(([guard, question]) => [guard, question, {
+      ...guard, key: guard.key.replace(':pre_tool_use:', ':post_tool_use:'), eventName: 'postToolUse', displayOrder: 2, trustStatus: 'modified',
+    }]), /enabled registration [^\n]*:post_tool_use:0:0 is modified\b/],
+    ['malformed hook row', report(([guard, question]) => [{ ...guard, async: null }, question]), /the project Bash guard differs from the required registration/],
     ['foreign project result', (root) => ({ data: [{ cwd: dirname(root), hooks: rows(root), errors: [] }] }),
       /hooks\/list did not report exactly the integration root/],
     ['app-server process failure', () => null, /app-server exited with code 1/],
@@ -5872,6 +7573,82 @@ test('967 holds real Codex child launch until the Bash guard is verified', (t) =
     assertRead(refused, calls, label);
     assert.deepEqual(calls.slice(4), [], `${label} holds before any Herdr or GitHub mutation`);
   }
+});
+
+// new behaviour
+test('1126 Codex jobs require the exact trusted question hook', (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const { fixture, start, callsOfInterest, assertRead, report } = codexHookWireFixture(t);
+  const exactQuestion = /project (?:Codex )?question hook\b/i;
+  const cases = {
+    trusted: fixture(),
+    disabled: fixture(report(([guard, question]) => [guard, { ...question, enabled: false }])),
+    missing: fixture(report(([guard]) => [guard])),
+    'wrong timeout': fixture(report(([guard, question]) => [guard, { ...question, timeoutSec: 600 }])),
+    untrusted: fixture(report(([guard, question]) => [guard, { ...question, trustStatus: 'untrusted' }])),
+  };
+  const observed = Object.fromEntries(Object.entries(cases).map(([name, made]) => {
+    const held = start(made);
+    const output = held.stdout + held.stderr;
+    const calls = callsOfInterest(made);
+    assert.equal(held.status, 1, output);
+    assertRead(made, calls, name);
+    assert.deepEqual(calls.slice(4), [], name + ' stops before any Herdr or GitHub mutation');
+    return [name, {
+      identity: nativeCodexIdentityRefusal.test(output),
+      question: exactQuestion.test(output),
+    }];
+  }));
+  const beforeIdentity = { identity: false, question: true };
+  assert.deepEqual(observed, {
+    trusted: { identity: true, question: false },
+    disabled: beforeIdentity,
+    missing: beforeIdentity,
+    'wrong timeout': beforeIdentity,
+    untrusted: beforeIdentity,
+  });
+});
+
+// new behaviour
+test('1127 the start command checks the requested runtime before launching', (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const { fixture, start, callsOfInterest, assertRead, report } = codexHookWireFixture(t);
+  const claude = wireFixture(t, { ...CARD_5_UNDERWAY,
+    text: settingsText({ runtimes: ['claude', 'codex'], coordinator: { runtime: 'codex' } }),
+    hc: { 'get:t0:--json': JSON.stringify({ ...codex, address: 't0' }),
+      ls: JSON.stringify({ hidden_finished: 0, machines: [], terminals: [] }), run: JSON.stringify({ address: 't10' }) } });
+
+  for (const flags of [['--runtime', 'unknown'], ['--runtime', 'claude', '--runtime', 'codex']]) {
+    const invalid = start(claude, ...flags);
+    assert.equal(invalid.status, 2, invalid.stdout + invalid.stderr);
+    assert.deepEqual(claude.calls(), [], flags.join(' '));
+  }
+
+  const launched = start(claude, '--runtime', 'claude');
+  assert.equal(launched.status, 0, launched.stdout + launched.stderr);
+  const ran = callsOfInterest(claude).filter(({ tool, args }) => tool === 'hc' && args[0] === 'run');
+  assert.equal(ran.length, 1);
+  assert.equal(nativeArgv(ran[0].args).slice(1).find((word) => !/^\w+=/.test(word)), 'claude');
+  assert.ok(ran[0].args.includes('herdr.tab=tbjob5'));
+
+  const before = callsOfInterest(claude).length;
+  pinGit(claude.root, 'commit', '--allow-empty', '-m', 'Unreviewed local main');
+  const unreviewed = pinGit(claude.root, 'rev-parse', 'refs/heads/main');
+  const denied = start(claude, '--runtime', 'claude');
+  const denial = denied.stdout + denied.stderr;
+  assert.equal(denied.status, 1, denial);
+  assert.ok(denial.includes('local main ' + unreviewed + ' is not on origin/main'), denial);
+  assert.deepEqual(callsOfInterest(claude).slice(before), [], 'unreviewed Claude workflow changes nothing');
+
+  const untrusted = fixture(report(([guard, question]) => [{ ...guard, trustStatus: 'untrusted' }, question]),
+    { parent: 'claude', openJobTab: false });
+  const held = start(untrusted, '--runtime', 'codex');
+  const refusal = held.stdout + held.stderr;
+  assert.equal(held.status, 1, refusal);
+  assert.match(refusal, /\bproject Bash guard is untrusted\b/);
+  const calls = callsOfInterest(untrusted);
+  assertRead(untrusted, calls, 'the requested Codex runtime reads the required registrations');
+  assert.deepEqual(calls.slice(4), [], 'untrusted Codex registration changes nothing');
 });
 
 test('coordinator command starts an unfinished job through the hc on PATH under its run mark', (t) => {
@@ -5916,6 +7693,340 @@ test('coordinator command starts the job at the settings model and effort whatev
   const defaulted = bare.run(['start', '5', '--login', 'owner'], { HC_TERMINAL_ID: 't0' });
   assert.equal(defaulted.status, 0, defaulted.stdout + defaulted.stderr);
   assert.deepEqual(modelOf(bare.calls), ['ANTHROPIC_MODEL=opus', 'CLAUDE_CODE_EFFORT_LEVEL=medium']);
+});
+
+// new behaviour
+test('1159 start runs a fresh Claude job on the named model and effort and labels it', (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const hc = { ...WIRE_COORDINATOR_GET, ls: JSON.stringify({ hidden_finished: 0, machines: [], terminals: [] }), run: JSON.stringify({ address: 't10' }) };
+  // The settings name sonnet at high; the named choice fable at low wins.
+  const named = wireFixture(t, { ...CARD_5_UNDERWAY, hc });
+  const started = named.run(['start', '5', '--login', 'owner', '--model', 'fable', '--effort', 'low'], { HC_TERMINAL_ID: 't0' });
+  assert.equal(started.status, 0, started.stdout + started.stderr);
+  const { args } = named.calls().find(({ tool, args: argv }) => tool === 'hc' && argv[0] === 'run');
+  assert.deepEqual(args.filter((word) => /^(ANTHROPIC_MODEL|CLAUDE_CODE_EFFORT_LEVEL)=/.test(word)), ['ANTHROPIC_MODEL=fable', 'CLAUDE_CODE_EFFORT_LEVEL=low']);
+  const labels = args.filter((_, i) => args[i - 1] === '--label');
+  assert.ok(labels.includes('fabraik.model=fable'), labels.join(' '));
+  assert.ok(labels.includes('fabraik.effort=low'), labels.join(' '));
+});
+
+// new behaviour
+test('1159 start refuses an unknown model or effort with its cause and starts nothing', (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const hc = { ...WIRE_COORDINATOR_GET, ls: JSON.stringify({ hidden_finished: 0, machines: [], terminals: [] }), run: JSON.stringify({ address: 't10' }) };
+  for (const [model, effort, cause] of [
+    ['opsu', 'low', 'unknown model opsu (known: opus, sonnet, haiku, fable, gpt-6-astra, gpt-6-sol, gpt-6.1-sol, gpt-6.1-terra, gpt-6-luna, gpt-6.2-sol, gpt-6.2-astra)'],
+    ['fable', 'extreme', 'unknown effort extreme (known: low, medium, high, xhigh, max)'],
+  ]) {
+    const { calls, run } = wireFixture(t, { ...CARD_5_UNDERWAY, hc });
+    const refused = run(['start', '5', '--login', 'owner', '--model', model, '--effort', effort], { HC_TERMINAL_ID: 't0' });
+    assert.equal(refused.status, 2, refused.stdout + refused.stderr);
+    assert.ok(refused.stdout.includes(cause), `${cause}: ${refused.stdout}`);
+    assert.ok(!calls().some(({ tool, args }) => (tool === 'hc' && args[0] === 'run') || (tool === 'herdr-app' && args[1] === 'tab.new')), 'nothing is opened');
+  }
+});
+
+// existing behaviour
+test('1159 start with only one of --model and --effort is a usage error and starts nothing', (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const hc = { ...WIRE_COORDINATOR_GET, ls: JSON.stringify({ hidden_finished: 0, machines: [], terminals: [] }), run: JSON.stringify({ address: 't10' }) };
+  for (const choice of [['--model', 'fable'], ['--effort', 'low'], ['--runtime', 'claude', '--model', 'fable']]) {
+    const { calls, run } = wireFixture(t, { ...CARD_5_UNDERWAY, hc });
+    const refused = run(['start', '5', '--login', 'owner', ...choice], { HC_TERMINAL_ID: 't0' });
+    assert.equal(refused.status, 2, `${choice.join(' ')}: ${refused.stdout + refused.stderr}`);
+    assert.ok(refused.stderr.includes('usage: node scripts/coordinator.mjs'), `${choice.join(' ')}: ${refused.stderr}`);
+    assert.ok(!calls().some(({ tool, args }) => (tool === 'hc' && args[0] === 'run') || (tool === 'herdr-app' && args[1] === 'tab.new')), 'nothing is opened');
+  }
+});
+
+// new behaviour
+test('1159 a stopped job told to carry on with a named choice says it keeps its own model and effort', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const job = jobFixture({ spaces: [space('spproject1', 'fabraik', [['tb1', '1']], null, ROOT)], pages: [leanBoardPage([issue(11, { status: 'In progress' })])], branches: [11] });
+  job.addJob('t11', 11, 'claude', 'done', { 'fabraik.stopped': 'context' });
+  assert.equal(await job.start(11, { cap: () => 1, jobChoice: { model: 'fable', effort: 'low', runtime: 'claude' } }), 0, job.lines.join('\n'));
+  assert.deepEqual(job.lines.filter((line) => line.startsWith('Card 11')), [
+    "Card 11's stopped job t11 was told to carry on.",
+    'Card 11 keeps the model and effort it started on; a named choice applies only to a job that starts fresh.',
+  ]);
+});
+
+// new behaviour
+test('1159 a model of the other runtime is refused before anything starts', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const root = fabraikRepository(t);
+  const project = space('spproject1', 'fabraik', [['tbjob5', 'job 5']], null, root);
+  const refuse = async (options, cause) => {
+    const job = jobFixture({ root, spaces: [space('spother', 'elsewhere'), project], pages: READY_BOARD() });
+    const code = await job.start(5, { git: gitFor(settingsText({ runtimes: ['claude', 'codex'], coordinator: { runtime: 'claude', model: 'sonnet', effort: 'high' } }), [], { root }), ...options });
+    assert.equal(code, 1, job.lines.join('\n'));
+    assert.ok(job.lines.join('\n').includes(cause), job.lines.join('\n'));
+    assert.deepEqual(job.runs(), [], 'no job is launched');
+  };
+  await refuse({
+    checkCodexHooks: async () => ({ status: 'ready', executable: codexExecutable, verifyExecutable: () => {} }),
+    readCodexBinding: () => null,
+    runtimeOverride: 'codex',
+    jobChoice: { model: 'fable', effort: 'low', runtime: 'claude' },
+  }, 'the model fable runs only a Claude Code job, not this Codex job');
+  await refuse({
+    runtimeOverride: 'claude',
+    jobChoice: { model: 'gpt-6.1-terra', effort: 'high', runtime: 'codex' },
+  }, 'the model gpt-6.1-terra runs only a Codex job, not this Claude Code job');
+});
+
+// new behaviour
+test('1159 a fresh Codex job runs on the named model and effort and labels it', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const choice = { model: 'gpt-6.1-terra', effort: 'xhigh', runtime: 'codex' };
+  const fresh = codexJobFixture();
+  fresh.launch('t14g', 't90', RUN_AT);
+  assert.equal(await fresh.start({ jobChoice: choice }), 0, fresh.job.lines.join('\n'));
+  assert.deepEqual(fresh.job.runs(), [codexJobRunArgs('t90', RUN_AT, undefined, codexExecutable, choice)]);
+  assert.ok(fresh.job.lines.includes("Card 5's Codex job session fabraik-job-5 is starting in tab job 5, requesting model gpt-6.1-terra at effort xhigh: hc get fabraik-job-5 --json shows it."), fresh.job.lines.join('\n'));
+});
+
+// new behaviour
+test('1159 a resumed Codex job relaunches on its recorded model and effort, not a named choice', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const recorded = { model: 'gpt-6.1-terra', effort: 'high' };
+  const resumed = codexJobFixture(true);
+  Object.assign(resumed.job.details.t10.labels, { 'fabraik.model': recorded.model, 'fabraik.effort': recorded.effort });
+  resumed.job.details.t10.argv = nativeArgv(codexJobRunArgs('t90', KEPT_RUN, undefined, 'codex', recorded));
+  resumed.launch('t14h', 't90', KEPT_RUN, undefined, { 'fabraik.model': recorded.model, 'fabraik.effort': recorded.effort });
+  assert.equal(await resumed.start({ jobChoice: { model: 'gpt-6.2-sol', effort: 'low', runtime: 'codex' } }), 0, resumed.job.lines.join('\n'));
+  assert.deepEqual(resumed.job.runs(), [codexJobRunArgs('t90', KEPT_RUN, KEPT_SESSION, codexExecutable, recorded)]);
+  assert.ok(resumed.job.calls.some(([kind, address]) => kind === 'rm' && address === 't10'), 'the stopped predecessor is removed');
+  assert.ok(resumed.job.lines.includes('Card 5 keeps the model and effort it started on; a named choice applies only to a job that starts fresh.'), resumed.job.lines.join('\n'));
+});
+
+// new behaviour
+test('1159 a labelled Codex job whose terminal Herdr restored as a shell resumes on its labels', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const recorded = { model: 'gpt-6.1-terra', effort: 'high' };
+  const resumed = codexJobFixture(true);
+  Object.assign(resumed.job.details.t10.labels, { 'fabraik.model': recorded.model, 'fabraik.effort': recorded.effort });
+  resumed.job.details.t10.argv = ['/bin/bash'];
+  resumed.launch('t14h', 't90', KEPT_RUN, undefined, { 'fabraik.model': recorded.model, 'fabraik.effort': recorded.effort });
+  assert.equal(await resumed.start(), 0, resumed.job.lines.join('\n'));
+  assert.deepEqual(resumed.job.runs(), [codexJobRunArgs('t90', KEPT_RUN, KEPT_SESSION, codexExecutable, recorded)]);
+  assert.ok(resumed.job.calls.some(([kind, address]) => kind === 'rm' && address === 't10'), 'the stopped predecessor is removed');
+});
+
+// new behaviour
+test('1159 a resumed Codex job given a Claude Code model keeps its own model and effort', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const recorded = { model: 'gpt-6.1-terra', effort: 'high' };
+  const resumed = codexJobFixture(true);
+  Object.assign(resumed.job.details.t10.labels, { 'fabraik.model': recorded.model, 'fabraik.effort': recorded.effort });
+  resumed.job.details.t10.argv = nativeArgv(codexJobRunArgs('t90', KEPT_RUN, undefined, 'codex', recorded));
+  resumed.launch('t14h', 't90', KEPT_RUN, undefined, { 'fabraik.model': recorded.model, 'fabraik.effort': recorded.effort });
+  assert.equal(await resumed.start({ jobChoice: { model: 'fable', effort: 'low', runtime: 'claude' } }), 0, resumed.job.lines.join('\n'));
+  assert.deepEqual(resumed.job.runs(), [codexJobRunArgs('t90', KEPT_RUN, KEPT_SESSION, codexExecutable, recorded)]);
+  assert.ok(resumed.job.lines.includes('Card 5 keeps the model and effort it started on; a named choice applies only to a job that starts fresh.'), resumed.job.lines.join('\n'));
+});
+
+// new behaviour
+test('1159 a Codex replacement without its predecessor\'s model and effort labels is refused and the predecessor kept', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const resumed = codexJobFixture(true);
+  Object.assign(resumed.job.details.t10.labels, { 'fabraik.model': 'gpt-6.1-terra', 'fabraik.effort': 'high' });
+  resumed.job.details.t10.argv = nativeArgv(codexJobRunArgs('t90', KEPT_RUN, undefined, 'codex', { model: 'gpt-6.1-terra', effort: 'high' }));
+  resumed.launch('t14h', 't90', KEPT_RUN);
+  assert.equal(await resumed.start(), 1, resumed.job.lines.join('\n'));
+  const said = resumed.job.lines.join('\n');
+  assert.ok(said.includes('could not be confirmed') && said.includes("does not carry its predecessor's fabraik.model and fabraik.effort labels"), said);
+  assert.ok(!resumed.job.calls.some(([kind, address]) => kind === 'rm' && address === 't10'), 'the predecessor is kept');
+});
+
+// new behaviour
+test('1159 a Codex replacement whose effort label differs from its predecessor\'s is refused and the predecessor kept', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const resumed = codexJobFixture(true);
+  Object.assign(resumed.job.details.t10.labels, { 'fabraik.model': 'gpt-6.1-terra', 'fabraik.effort': 'high' });
+  resumed.job.details.t10.argv = nativeArgv(codexJobRunArgs('t90', KEPT_RUN, undefined, 'codex', { model: 'gpt-6.1-terra', effort: 'high' }));
+  resumed.launch('t14h', 't90', KEPT_RUN, undefined, { 'fabraik.model': 'gpt-6.1-terra', 'fabraik.effort': 'low' });
+  assert.equal(await resumed.start(), 1, resumed.job.lines.join('\n'));
+  const said = resumed.job.lines.join('\n');
+  assert.ok(said.includes('could not be confirmed') && said.includes("does not carry its predecessor's fabraik.model and fabraik.effort labels"), said);
+  assert.ok(!resumed.job.calls.some(([kind, address]) => kind === 'rm' && address === 't10'), 'the predecessor is kept');
+});
+
+// new behaviour
+test('1159 a Codex resume whose labels are not a Codex model and effort is refused and its record kept', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  for (const labels of [
+    { 'fabraik.model': 'fable', 'fabraik.effort': 'high' },
+    { 'fabraik.model': 'gpt-6.1-terra' },
+    { 'fabraik.model': 'gpt-6.1-terra', 'fabraik.effort': 'extreme' },
+  ]) {
+    const refused = codexJobFixture(true);
+    Object.assign(refused.job.details.t10.labels, labels);
+    refused.launch('t14h', 't90', KEPT_RUN);
+    const label = JSON.stringify(labels);
+    assert.equal(await refused.start(), 1, `${label}: ${refused.job.lines.join('\n')}`);
+    const cause = 'fabraik.effort' in labels ? `its fabraik.model and fabraik.effort labels ${labels['fabraik.model']} and ${labels['fabraik.effort']} are not a Codex model and effort; its record was kept`
+      : 'its record carries fabraik.model but no fabraik.effort; its record was kept';
+    assert.ok(refused.job.lines.join('\n').includes(cause), `${label}: ${refused.job.lines.join('\n')}`);
+    assert.deepEqual(refused.job.runs(), [], label);
+    assert.deepEqual(refused.job.calls.filter(([kind]) => ['kill', 'rm'].includes(kind)), [], label);
+  }
+});
+
+// new behaviour
+test('1159 a Codex resume whose labels disagree with its own launch arguments is refused and its record kept', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const labelled = { 'fabraik.model': 'gpt-6.1-terra', 'fabraik.effort': 'high' };
+  const launched = { model: 'gpt-6.1-terra', effort: 'medium' };
+  for (const { labels, argv, cause } of [
+    { labels: labelled, argv: launched,
+      cause: 'its fabraik.model and fabraik.effort labels gpt-6.1-terra and high disagree with its launch arguments gpt-6.1-terra and medium; its record was kept' },
+    { labels: {}, argv: launched,
+      cause: 'its launch arguments carry gpt-6.1-terra and medium but its record has no fabraik.model and fabraik.effort labels; its record was kept' },
+    { labels: labelled, argv: undefined,
+      cause: 'its fabraik.model and fabraik.effort labels gpt-6.1-terra and high disagree with its launch arguments, which carry none; its record was kept' },
+  ]) {
+    const refused = codexJobFixture(true);
+    Object.assign(refused.job.details.t10.labels, labels);
+    refused.job.details.t10.argv = nativeArgv(codexJobRunArgs('t90', KEPT_RUN, undefined, 'codex', argv));
+    refused.launch('t14h', 't90', KEPT_RUN);
+    assert.equal(await refused.start(), 1, `${cause}: ${refused.job.lines.join('\n')}`);
+    assert.ok(refused.job.lines.join('\n').includes(cause), `${cause}: ${refused.job.lines.join('\n')}`);
+    assert.deepEqual(refused.job.runs(), [], cause);
+    assert.deepEqual(refused.job.calls.filter(([kind]) => ['kill', 'rm'].includes(kind)), [], cause);
+  }
+});
+
+// new behaviour
+test('1159 a Codex record whose launch sets its model twice is refused and kept', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const refused = codexJobFixture(true);
+  Object.assign(refused.job.details.t10.labels, { 'fabraik.model': 'gpt-6.1-terra', 'fabraik.effort': 'high' });
+  const argv = nativeArgv(codexJobRunArgs('t90', KEPT_RUN, undefined, 'codex', { model: 'gpt-6.1-terra', effort: 'high' }));
+  argv.splice(argv.indexOf('--'), 0, '-m', 'gpt-6.2-sol');
+  refused.job.details.t10.argv = argv;
+  refused.launch('t14h', 't90', KEPT_RUN, undefined, { 'fabraik.model': 'gpt-6.1-terra', 'fabraik.effort': 'high' });
+  const cause = ', not the one -m <model> -c model_reasoning_effort=<effort> a start writes; its record was kept';
+  assert.equal(await refused.start(), 1, refused.job.lines.join('\n'));
+  assert.ok(refused.job.lines.join('\n').includes(cause), refused.job.lines.join('\n'));
+  assert.deepEqual(refused.job.runs(), [], cause);
+  assert.deepEqual(refused.job.calls.filter(([kind]) => ['kill', 'rm'].includes(kind)), [], cause);
+});
+
+// new behaviour
+test('1159 a Codex record whose launch carries its effort without -c is refused and kept', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const refused = codexJobFixture(true);
+  Object.assign(refused.job.details.t10.labels, { 'fabraik.model': 'gpt-6.1-terra', 'fabraik.effort': 'high' });
+  const argv = nativeArgv(codexJobRunArgs('t90', KEPT_RUN, undefined, 'codex', { model: 'gpt-6.1-terra', effort: 'high' }));
+  argv.splice(argv.indexOf('model_reasoning_effort=high') - 1, 1);
+  refused.job.details.t10.argv = argv;
+  refused.launch('t14h', 't90', KEPT_RUN, undefined, { 'fabraik.model': 'gpt-6.1-terra', 'fabraik.effort': 'high' });
+  const cause = ', not the one -m <model> -c model_reasoning_effort=<effort> a start writes; its record was kept';
+  assert.equal(await refused.start(), 1, refused.job.lines.join('\n'));
+  assert.ok(refused.job.lines.join('\n').includes(cause), refused.job.lines.join('\n'));
+  assert.deepEqual(refused.job.runs(), [], cause);
+  assert.deepEqual(refused.job.calls.filter(([kind]) => ['kill', 'rm'].includes(kind)), [], cause);
+});
+
+// new behaviour
+test('1159 a Codex record whose launch carries -m without a model is refused and kept', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const refused = codexJobFixture(true);
+  const argv = nativeArgv(codexJobRunArgs('t90', KEPT_RUN, undefined, 'codex'));
+  argv.splice(argv.indexOf('--'), 0, '-m');
+  refused.job.details.t10.argv = argv;
+  refused.launch('t14h', 't90', KEPT_RUN);
+  const cause = 'its launch arguments carry -m, not the one -m <model> -c model_reasoning_effort=<effort> a start writes; its record was kept';
+  assert.equal(await refused.start(), 1, refused.job.lines.join('\n'));
+  assert.ok(refused.job.lines.join('\n').includes(cause), refused.job.lines.join('\n'));
+  assert.deepEqual(refused.job.runs(), [], cause);
+  assert.deepEqual(refused.job.calls.filter(([kind]) => ['kill', 'rm'].includes(kind)), [], cause);
+});
+
+// new behaviour
+test('1159 a Codex record whose launch sets its effort again in another form is refused and kept', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const refused = codexJobFixture(true);
+  Object.assign(refused.job.details.t10.labels, { 'fabraik.model': 'gpt-6.1-terra', 'fabraik.effort': 'high' });
+  const argv = nativeArgv(codexJobRunArgs('t90', KEPT_RUN, undefined, 'codex', { model: 'gpt-6.1-terra', effort: 'high' }));
+  argv.splice(argv.indexOf('--'), 0, '--config=model_reasoning_effort=low');
+  refused.job.details.t10.argv = argv;
+  refused.launch('t14h', 't90', KEPT_RUN, undefined, { 'fabraik.model': 'gpt-6.1-terra', 'fabraik.effort': 'high' });
+  const cause = 'its launch arguments carry -m gpt-6.1-terra -c model_reasoning_effort=high --config=model_reasoning_effort=low, not the one -m <model> -c model_reasoning_effort=<effort> a start writes; its record was kept';
+  assert.equal(await refused.start(), 1, refused.job.lines.join('\n'));
+  assert.ok(refused.job.lines.join('\n').includes(cause), refused.job.lines.join('\n'));
+  assert.deepEqual(refused.job.runs(), [], cause);
+  assert.deepEqual(refused.job.calls.filter(([kind]) => ['kill', 'rm'].includes(kind)), [], cause);
+});
+
+// new behaviour
+test('1159 a Codex record whose launch resumes something other than its bound thread is refused and kept', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const refused = codexJobFixture(true);
+  const argv = nativeArgv(codexJobRunArgs('t90', KEPT_RUN, undefined, 'codex'));
+  argv.splice(argv.indexOf('--'), 0, 'resume', SESSION);
+  refused.job.details.t10.argv = argv;
+  refused.launch('t14h', 't90', KEPT_RUN);
+  const cause = `its launch arguments carry resume ${SESSION}, not the one -m <model> -c model_reasoning_effort=<effort> a start writes; its record was kept`;
+  assert.equal(await refused.start(), 1, refused.job.lines.join('\n'));
+  assert.ok(refused.job.lines.join('\n').includes(cause), refused.job.lines.join('\n'));
+  assert.deepEqual(refused.job.runs(), [], cause);
+  assert.deepEqual(refused.job.calls.filter(([kind]) => ['kill', 'rm'].includes(kind)), [], cause);
+});
+
+// new behaviour
+test('1159 a fresh start naming only a model runs on that model\'s runtime', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const root = fabraikRepository(t);
+  /** @type {[string, { model: string, effort: string, runtime: 'claude' | 'codex' }, string][]} */
+  const cases = [
+    ['claude', { model: 'gpt-6.1-terra', effort: 'high', runtime: 'codex' }, codexExecutable],
+    ['codex', { model: 'fable', effort: 'medium', runtime: 'claude' }, 'claude'],
+  ];
+  for (const [parentRuntime, choice, executable] of cases) {
+    const job = jobFixture({ root, spaces: [space('spother', 'elsewhere'), space('spproject1', 'fabraik', [['tbjob5', 'job 5']], null, root)], pages: READY_BOARD() });
+    if (parentRuntime === 'codex') job.details.t0 = { ...codex, status: { app: 'codex', state: 'working' }, address: 't0', cwd: root };
+    const git = gitFor(settingsText({ runtimes: ['claude', 'codex'], coordinator: { runtime: parentRuntime, model: 'sonnet', effort: 'high' } }), [], { root });
+    const code = await job.start(5, { git, jobChoice: choice, checkCodexHooks: async () => ({ status: 'ready', executable: codexExecutable, verifyExecutable: () => {} }), readCodexBinding: () => null });
+    assert.equal(code, 0, `${choice.model}: ${job.lines.join('\n')}`);
+    const [run] = job.runs();
+    assert.ok(run, `${choice.model}: a job launched`);
+    const command = nativeArgv(run);
+    assert.equal(command.slice(1).find((word) => !/^\w+=/.test(word)), executable, `${choice.model}: ${run.join(' ')}`);
+    const labels = run.filter((_, i) => run[i - 1] === '--label');
+    assert.ok(labels.includes(`fabraik.model=${choice.model}`) && labels.includes(`fabraik.effort=${choice.effort}`), `${choice.model}: ${labels.join(' ')}`);
+    if (choice.runtime === 'codex') {
+      assert.ok(command.join(' ').includes(`-m ${choice.model} -c model_reasoning_effort=${choice.effort}`), command.join(' '));
+    } else {
+      assert.ok(command.includes(`ANTHROPIC_MODEL=${choice.model}`) && command.includes(`CLAUDE_CODE_EFFORT_LEVEL=${choice.effort}`), command.join(' '));
+    }
+  }
+});
+
+// new behaviour
+test('1159 a legacy resume with no recoverable model and effort says it resumes on the settings', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const root = fabraikRepository(t);
+  const main = pinGit(root, 'rev-parse', 'refs/heads/main');
+  const job = resumeFixture(root);
+  addKept(job, 't11', 5, 'live', keptLabels(5));
+  launchesReplacement(job, 't20', workflowLabels(main));
+  assert.equal(await job.start(5, { cap: () => 1, ...resumeOptions('file') }), 0, job.lines.join('\n'));
+  const said = job.lines.join('\n');
+  assert.ok(said.includes('Card 5 started before its model and effort were recorded, so it resumes on sonnet at effort high.'), said);
+});
+
+// new behaviour
+test('1159 a resumed Codex job with no recorded model and effort given a named choice says Codex chooses them', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const resumed = codexJobFixture(true);
+  resumed.launch('t14h', 't90', KEPT_RUN);
+  assert.equal(await resumed.start({ jobChoice: { model: 'gpt-6.2-sol', effort: 'low', runtime: 'codex' } }), 0, resumed.job.lines.join('\n'));
+  assert.deepEqual(resumed.job.runs(), [codexJobRunArgs('t90', KEPT_RUN, KEPT_SESSION, codexExecutable)]);
+  const said = resumed.job.lines.join('\n');
+  assert.ok(said.includes("Card 5's Codex job has no recorded model and effort, so Codex chooses them as it resumes; a named choice applies only to a job that starts fresh."), said);
+  assert.ok(!said.includes('keeps the model and effort it started on'), said);
 });
 
 test('coordinator command refuses a start whose coordinator setting cannot be read, names the fault and opens nothing', (t) => {

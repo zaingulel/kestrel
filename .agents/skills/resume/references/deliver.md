@@ -2,17 +2,22 @@
 
 ## Contents
 
-- The direct route
-- Receipt reuse
-- Step 1: Rebase, settle the convergence checks, push and open the draft
-- Step 2: The external review
-- Step 3: Re-read, mark ready and merge
-- Step 4: Watch it land
+- Delivery
+  - A coordinated Herdr job
+  - The direct route
+  - Receipt reuse
+  - The pull request route
+    - Step 1: Rebase, settle the convergence checks, push and open the draft
+    - Step 2: The external review
+    - Step 3: Re-read, mark ready and merge
+    - Step 4: Watch it land
 
 ## Delivery
 
 This file is part of the `resume` skill: a section number or quoted heading in it names a section of
 [its SKILL.md](../SKILL.md).
+
+### A coordinated Herdr job
 
 A coordinated Herdr job prepares and reviews without the reservation: on the pull request route it takes steps 1 and 2,
 and step 3 up to its **Open** state, and on the direct route the eligibility and convergence checks below, before it
@@ -23,14 +28,18 @@ review steps here. A Herdr job on either runtime follows [the merge route](herdr
 Herdr job uses [Codex Herdr delivery](herdr-job.md#codex-herdr-jobs) for the marker wait, the final push or merge
 commands, required checks and confirmation.
 
-After the rebase in step 1, the session checks eligibility for the direct route: record `git rev-parse origin/main` as
+### The direct route
+
+**Eligibility.** After the rebase in step 1, the session checks eligibility for the direct route: record `git rev-parse origin/main` as
 `<origin-main>` and `git rev-parse HEAD` as `<head>`, then check the gate with `test -x scripts/gates/pre-push-main`. A
 repository where that gate is missing or not executable has no direct route: the gate is not run and the job takes the
 pull request route below. Otherwise run `scripts/gates/pre-push-main <origin-main> <head>`; exit 0 means the whole
 change qualifies for the direct route, any other exit means the pull request route below. A change section 6 places
 above the `document` tier takes the pull request route whatever the gate's exit, and so do a run session other than a
 job a Herdr coordinator started, whose mark refuses a push to `main`, and a coordinator delivering a job whose named
-session still runs, whose yes covers only that job's branch and pull request. On the direct route: settle on `<head>`
+session still runs, whose yes covers only that job's branch and pull request.
+
+**Settle and squash.** On the direct route: settle on `<head>`
 the convergence checks step 1 names that the repository's `docs/TESTING-STRATEGY.md` does not leave to the pre-push
 hook, so their receipts carry `head=<head>` except a receipt the Receipt reuse rule below carries from a commit added on
 top, always from the head that receipt ran on, and those receipts replace any the approved body quoted for an earlier
@@ -40,19 +49,25 @@ to the hook. Then squash the job with `git
 reset --soft <origin-main>` and `git commit` into one commit whose message is the pull-request title, a blank line, the
 same approved body with its review line and receipts so replaced, a blank line, `Closes #<issue>`, and the attribution
 lines. Before pushing, confirm `git rev-parse HEAD^{tree}` equals `git rev-parse <head>^{tree}`, so the pushed commit
-carries exactly the content the receipts checked; a mismatch stops the route and the checks are settled again. A
+carries exactly the content the receipts checked; a mismatch stops the route and the checks are settled again.
+
+**Push.** A
 Codex Herdr job uses its [checked squash push](herdr-job.md#deliver-directly-to-main). Other sessions push with
 `git push origin HEAD:main`. In both cases the pre-push hook uses the gate on remote `main` and refuses an
 ineligible change. Keep a coordinated job's reservation while its standalone push command runs, then release it
 when the tool finishes. A direct push has no pull request status. Skip the draft, external review, ready, auto-merge
-and merge-watch steps and run `closeout` on success. A refusal from the gate or the direct push guard means the pull
+and merge-watch steps and run `closeout` on success.
+
+**After a refusal.** A refusal from the gate or the direct push guard means the pull
 request route. After a refused push, which released a coordinated job's holder when the push tool finished, the session
 confirms that `git rev-parse HEAD^{tree}` still prints what
 `git rev-parse <head>^{tree}` prints and returns its branch to the version it showed with `git reset --soft <head>`, so
 the pull request publishes the head the saved write-up and any owner answer name; where the two differ it stops, and the
 work is saved and shown again as a new version. A coordinated job whose preflight refused before any squash restores
 nothing and releases its holder. Either way it then prepares that route's draft, settles the review that route needs and
-reserves again as **Reserve for the final rebase** says. For a Claude Code job that a Herdr coordinator started, the guard
+reserves again as **Reserve for the final rebase** says.
+
+**The Claude Code Herdr push guard.** For a Claude Code job that a Herdr coordinator started, the guard
 admits `git push origin HEAD:main` only where HEAD is one commit whose parent is the fetched `origin/main`, an ancestor
 of `<head>`, and whose tree is `<head>`'s, `<head>` being what `ORIG_HEAD` names after the squash's `git reset --soft`,
 so nothing that moves `ORIG_HEAD` or fetches `main` again runs between the squash and the push; only where
@@ -61,7 +76,9 @@ uncommitted change and the session user may execute its `pre-push`, so the pre-p
 remote `main`'s, and no ref named `ORIG_HEAD` exists; and only where the card carries no `show-me-first` marker and
 the saved write-up at `<head>` holds no `check` or `screenshot` reason, the only holds a Herdr job has.
 
-**Receipt reuse.** After the rebase in step 1, settle each convergence check the testing strategy names, less those it
+### Receipt reuse
+
+After the rebase in step 1, settle each convergence check the testing strategy names, less those it
 leaves to the pre-push hook on the direct route, on the current head, `git rev-parse HEAD`. A receipt here is the
 check's latest worklog receipt for the same command, and it counts only while
 `git status --porcelain --untracked-files=normal` prints nothing. Which checks run again follows **Find out first** under "6. Verify and review": here the heavier course that rule names is running every check
@@ -127,6 +144,8 @@ When every receipt ran on the current head, `Carried from:` reads `none` and the
 that `Changed paths:` stays, naming the commit the paths were listed from and what the session found,
 whenever a path the testing strategy does not cover was investigated.
 
+### The pull request route
+
 1. Rebase onto `origin/main`. A rebase replays commits without the commit gate, so in the canonical repository each
    stop on a conflict in `.agents/factory-manifest.json` is settled at that stop: keep every entry and field either
    side adds or changes, taking either side's `sha256` where both changed the same one, and never work out a
@@ -152,20 +171,22 @@ whenever a path the testing strategy does not cover was investigated.
    `Closes #<issue>` in the body. The external review is requested only for the sign-off tier in section 6, and only
    where the add-on is on; every other change goes straight to step 3. Move the card to `In review`.
 2. For the sign-off tier in a repository that has turned the external review add-on on, read the `greptile` skill and
-   follow it on the open draft; it owns how the review attempt is made and settled. A job whose own change removed that
-   skill reads it from the fetched `main`, as section 6 says under the external review add-on.
+   follow it on the open draft. Use **Owner-directed skip** where it applies. Otherwise follow the allowance and
+   request instructions. If the job removed the skill, read it from fetched `main` as section 6 says.
 3. Re-read the open draft and require current local evidence, every finding/thread resolved, and a review line that
    matches the rounds actually run and the findings actually raised and settled. For the sign-off tier with the add-on
-   on, also require the same reviewed head and a settled `COMPLETE` or `UNAVAILABLE` attempt. If a rebase is needed, do
-   it while draft, reverify under the Receipt reuse rule and push. Repeat step 2 only when the change requires the
-   external review and the skill it points to says the rebased head needs a new attempt. A coordinated Herdr job pushes
-   here only as **Release while waiting** in step 4 allows, then reserves, takes the final rebase and publishes the
+   on, require the reviewed head and a settled `COMPLETE` or `UNAVAILABLE` attempt, or use the
+   [sign-off fallback](review-routes.md#sign-off-fallback-with-an-owner-skip). Rebase while draft, reverify under
+   Receipt reuse and push. After a head change, revalidate any skip and repeat step 2 if the head needs an attempt.
+   A coordinated Herdr job pushes here only as **Release while waiting** in step 4 allows, then reserves, takes the
+   final rebase and publishes the
    draft's **Open** state as step 4 says before Ready. For a Codex Herdr job,
    continue with its [checked pull request route](herdr-job.md#deliver-a-pull-request) from `before ready` through
    confirmation. For other jobs, before each `gh pr ready <pr>`, take the step the `before ready` row of the Conventions
    table in `.agents/REPOSITORY.md` names. A row that is absent, reads "None" or still holds its "Starter:" prompt names
    no step. Work going on its evidence is judged again first, as [merge-on-evidence.md](merge-on-evidence.md) says
-   under **At push**. Then `gh pr ready <pr>` starts continuous integration (CI). For a Claude Code Herdr job,
+   under **At push**. Revalidate any skip before ready and before merge. Then `gh pr ready <pr>` starts continuous
+   integration (CI). For a Claude Code Herdr job,
    arm the checked pull request and hold its watch to passed checks as step 4 says, then run the pinned merge `gh pr
    merge --squash --delete-branch --match-head-commit <head> <pr>` of [the merge route](herdr-job.md#the-merge-route).
    Every other job runs the standalone `gh pr merge --auto --squash --delete-branch <pr>`, a merge form so GitHub waits
@@ -193,6 +214,8 @@ whenever a path the testing strategy does not cover was investigated.
    and still refuses every other fault the settings check finds at the top level of the file, and the pull request's
    own required check judges the new key. A key already on fetched `main` that the pinned copy does not know still
    stops publication: withdraw the job and start a fresh one from current `main`.
+
+   Before readiness, [retire a finished delivery receipt](herdr-job.md#recover-stopped-delivery) as the receipt checks there describe.
 
    Run `node scripts/merge-watch.mjs --delivery-ready <seconds>` (pinned for Claude Code) as a local readiness wait for that same holder.
    Use 590 seconds unless the next active communication or observation deadline requires a shorter whole-second
@@ -268,19 +291,13 @@ whenever a path the testing strategy does not cover was investigated.
    takes the **Final rebase** with its open draft rather than opening another. A stop for a job waiting for a machine it
    can start itself keeps the reservation and the pull request ready, as **Merge watch results** says.
 
-   **Merge watch results.** Use the literal pull request number for `<pr>`. The watch waits on GitHub events
-   through one short-lived forwarding webhook it puts on the repository with `gh webhook forward` and removes when it ends, and it reads
-   GitHub only when a relevant event arrives or its one stall deadline passes; after an event read finds the merge
-   state unknown, or any read finds it blocked with every required check passed while an auto-merge is queued, it
-   makes up to four settle reads within 75 seconds. It needs the `cli/gh-webhook` extension and admin access to the
+   **Merge watch results.** Use the literal pull request number for `<pr>`. The watch needs the `cli/gh-webhook` extension and admin access to the
    repository; without either it stops with a plain message and never falls back to timed reads. It exits 0 only
    when the pull request has merged, or, held for a Claude Code Herdr job, when its required checks passed on the head, and otherwise exits 1 with its reason as the last line of output:
    closed, a failed required check, blocked or behind, an unknown required set, no test run started for the head
    commit within 10 minutes while a required check has not reported, a test job queued with no runner for 15 minutes,
    no event route, a forwarding webhook left on the repository that no watch can prove its own (the reason names it
-   and the command that deletes it), another watch running for the repository, or a `gh` failure. Once the pull
-   request state is `MERGED` or `CLOSED`, the watch ends before reading check statuses; only an `OPEN` pull request
-   needs that read. The ordinary command is:
+   and the command that deletes it), another watch running for the repository, or a `gh` failure. The ordinary command is:
 
    ```sh
    node scripts/merge-watch.mjs <pr>

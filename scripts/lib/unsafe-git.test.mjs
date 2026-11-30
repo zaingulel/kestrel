@@ -2714,6 +2714,269 @@ const PINNED_PULL = {
 };
 const pinnedPullRead = (call) => isGraphql(call) && /\bpullRequest\s*\(/.test(call) && call.endsWith('-F number=12');
 
+const SIGN_OFF_FALLBACK = 'Primary review fallback: completed=codex unavailable=claude-code cause=quota evidence=Claude Code reported its usage limit on dispatch.';
+const GREPTILE_SKIPPED = 'Greptile review: skipped by owner';
+const SIGN_OFF_ADD_ON_REVIEW = REVIEW_LINE.replace('tier=code', 'tier=sign-off') + ' greptile_rounds=0 greptile_raised=0 greptile_true=0';
+const ORDINARY_SIGN_OFF_BODY = edit(CLEAR, REVIEW_LINE, SIGN_OFF_ADD_ON_REVIEW);
+const SIGN_OFF_FALLBACK_BODY = edit(ORDINARY_SIGN_OFF_BODY, SIGN_OFF_ADD_ON_REVIEW,
+  [SIGN_OFF_ADD_ON_REVIEW, '', SIGN_OFF_FALLBACK, GREPTILE_SKIPPED].join('\n'));
+const greptileDeliverySettings = (greptile) => JSON.stringify({ version: 1, waitForOwner: 'when-needed', herdr: true, greptile });
+const deliveryCheckReads = [REQUIRED_BRANCH_READ, REQUIRED_RULES_READ, REQUIRED_CHECKS_READ];
+const checksOf = (calls) => calls.filter((call) => deliveryCheckReads.includes(call));
+
+test('ANTI-REGRESSION: owner-skipped Greptile and independent Codex review settle sign-off delivery', (t) => {
+  const fallback = SIGN_OFF_FALLBACK;
+  const skip = GREPTILE_SKIPPED;
+  const ordinary = ORDINARY_SIGN_OFF_BODY;
+  const body = SIGN_OFF_FALLBACK_BODY;
+  const stale = edit(body, HEAD_COMMIT, ANSWERED_COMMIT);
+  const badBytes = Buffer.concat([Buffer.from('Review context: '), Buffer.from([0xff]), Buffer.from('\n\n' + body)]);
+  const badPublished = 'Review context: \uD800\n\n' + body;
+  const settingText = greptileDeliverySettings(true);
+  const saved = (writeUp, files = {}) => sessionDirectory({ 'body.md': writeUp, ...files }, (remove) => t.after(remove));
+  const cwd = saved(body);
+  const staleCwd = saved(stale);
+  const corruptCwd = saved(badBytes);
+  for (const command of [READY, MERGE]) {
+    assert.equal(judged(command, { cwd, pullBody: body, settingText }).reason, heldRefusal(command, ['sign-off']), command);
+    assert.equal(judged(command, { cwd: staleCwd, pullBody: stale, settingText }).reason,
+      heldRefusal(command, ['check', 'sign-off']), `${command}: both review declarations name an earlier commit`);
+    assert.match(judged(command, { cwd: corruptCwd, pullBody: body, settingText }).reason,
+      /saved write-up .* is not valid UTF-8$/, `${command}: malformed saved bytes`);
+    assert.match(judged(command, { cwd, pullBody: badPublished, settingText }).reason,
+      /the published body of pull request #12 is not valid UTF-8$/, `${command}: ill-formed published string`);
+  }
+
+  const pinned = { cwd, pullBody: body, settingText, pinnedPull: PINNED_PULL };
+  assert.equal(pinnedDelivery(READY, { ...pinned, pinnedPull: { ...PINNED_PULL, isDraft: true } }).reason, '', 'marking ready');
+  const merged = pinnedDelivery(PINNED_MERGE, pinned);
+  assert.equal(merged.reason, '', 'merging the checked head');
+  assert.deepEqual(checksOf(merged.calls), deliveryCheckReads);
+
+  const hold = /a wait reason holds for HEAD: check\b/;
+  const onScreen = edit(body, 'no visual change\n\n', '');
+  const refused = (label, fixture, why, readsChecks = false) => {
+    const { reason, calls } = pinnedDelivery(PINNED_MERGE, { ...pinned, ...fixture });
+    assert.match(reason, why, label);
+    assert.deepEqual(checksOf(calls), readsChecks ? deliveryCheckReads : [], label);
+  };
+  refused('Greptile disabled', { settingText: greptileDeliverySettings(false) }, hold);
+  refused('saved and published outage evidence differs', { pullBody: edit(body, 'on dispatch.', 'when dispatched.') }, hold);
+  refused('published copy has no fallback pair', { pullBody: ordinary }, hold);
+  const invalid = [
+    ['missing skip', edit(body, `\n${skip}`, '')],
+    ['missing fallback', edit(body, `${fallback}\n`, '')],
+    ['duplicate skip', edit(body, skip, `${skip}\n${skip}`)],
+    ['hidden declarations', edit(body, `${fallback}\n${skip}`, `<details>\n\n${fallback}\n${skip}\n\n</details>`)],
+    ['malformed fallback', edit(body, 'cause=quota', 'cause=unknown')],
+    ['conflicting Greptile declarations', edit(body, skip, `${skip}\nGreptile review: completed`)],
+    ['deferred finding', edit(body, 'raised=0 fixed=0 dismissed=0 deferred=0', 'raised=1 fixed=0 dismissed=0 deferred=1')],
+  ];
+  for (const [label, writeUp] of invalid) refused(label, { cwd: saved(writeUp), pullBody: writeUp }, hold);
+  refused('saved review names an earlier commit', { cwd: staleCwd }, new RegExp(`the review covered ${ANSWERED_COMMIT}, not ${HEAD_COMMIT}`));
+  refused('published review names no commit', { pullBody: edit(body, `Reviewed commit: ${HEAD_COMMIT}\n`, '') },
+    /the published body of pull request #12 names no single Reviewed commit/);
+  refused('invalid saved bytes', { cwd: corruptCwd }, /saved write-up .* is not valid UTF-8$/);
+  refused('the published body omits the saved screenshot', {
+    cwd: saved(onScreen, { 'screenshot-1.png': SHOT_1 }), pullBody: onScreen,
+  }, /a wait reason holds for HEAD: screenshot\b/);
+  refused('the card is marked show-me-first', { issue: { labels: labelsOf('show-me-first') } }, /a wait reason holds for HEAD: show-me-first\b/);
+  refused('a required check failed', { requiredChecks: [{ name: 'test', bucket: 'fail', link: '' }] }, /required check test is fail\b/, true);
+  refused('a required check has yet to report', { requiredChecks: [] }, /required checks have not reported: test\b/, true);
+  assert.equal(pinnedDelivery(PINNED_MERGE, { ...pinned, cwd: saved(ordinary), pullBody: ordinary }).reason, '', 'ordinary settled sign-off review');
+
+  const direct = `git push --no-follow-tags origin ${SQUASH_COMMIT}^{object}:refs/heads/main`;
+  const squash = { squash: {}, localHead: SQUASH_COMMIT, settingText };
+  assert.equal(pinnedDelivery(direct, { ...squash, cwd }).reason,
+    `${PRE_APPROVED}pushes nothing to main while a wait reason holds for ${HEAD_COMMIT}: check`);
+  assert.equal(pinnedDelivery(direct, { ...squash, cwd: saved(edit(CLEAR, 'tier=code', 'tier=document')) }).reason, '');
+});
+
+test('ANTI-REGRESSION: sign-off fallback discloses its skip and reviewed head', (t) => {
+  const fallback = SIGN_OFF_FALLBACK;
+  const skip = GREPTILE_SKIPPED;
+  const body = SIGN_OFF_FALLBACK_BODY;
+  const headLine = `Reviewed commit: ${HEAD_COMMIT}`;
+  const diagnostic = 'Claude Code reported its usage limit on dispatch.';
+  const saved = (writeUp) => sessionDirectory({ 'body.md': writeUp }, (remove) => t.after(remove));
+  const current = saved(body);
+  const settings = { pinnedPull: PINNED_PULL, settingText: greptileDeliverySettings(true) };
+  const hold = heldRefusal(PINNED_MERGE, ['check']);
+  const publishedHold = `${hold}, and the published body adds a wait reason absent from the saved review`;
+  const obscuredSkip = edit(body, `${fallback}\n${skip}`,
+    `${fallback} <details>\n\n${skip}\n\n<details>\n\n<summary>Findings</summary>\n\n</details>\n\n</details>`);
+  const collapsedHead = edit(body, headLine, `\n<details>\n\n<summary>Receipts</summary>\n\n${headLine}\n\n</details>`);
+  const hiddenDiagnostic = edit(body, diagnostic, `<details>${diagnostic}</details>`);
+  const interruptedSkip = edit(body, skip, edit(skip, 'Greptile', 'Grep<!-- fixture note\n-->tile'));
+  const interruptedReview = edit(body, SIGN_OFF_ADD_ON_REVIEW, edit(SIGN_OFF_ADD_ON_REVIEW, 'Review:', 'Rev<!-- fixture note\n-->iew:'));
+  const literalMarkup = edit(body, fallback, fallback + ' The log quoted \\<details> and `<details>`.');
+  const commented = edit(literalMarkup, SIGN_OFF_ADD_ON_REVIEW, `<!-- summary note -->\n${SIGN_OFF_ADD_ON_REVIEW}`)
+    .replace(skip, `${skip}\n<!-- findings note -->`);
+  const rows = [
+    { label: 'visible declarations and head', cwd: current, pullBody: body, reason: '', checks: deliveryCheckReads },
+    { label: 'standalone comments and literal diagnostic markup', cwd: saved(commented), pullBody: commented, reason: '', checks: deliveryCheckReads },
+    { label: 'skip hidden after a visible fallback', cwd: saved(obscuredSkip), pullBody: obscuredSkip, reason: hold, checks: [] },
+    { label: 'head inside collapsed receipts', cwd: saved(collapsedHead), pullBody: collapsedHead, reason: hold, checks: [] },
+    { label: 'diagnostic inside balanced details', cwd: saved(hiddenDiagnostic), pullBody: hiddenDiagnostic, reason: hold, checks: [] },
+    { label: 'comment interrupts published skip', cwd: current, pullBody: interruptedSkip, reason: publishedHold, checks: [] },
+    { label: 'comment interrupts published Review line', cwd: current, pullBody: interruptedReview, reason: publishedHold, checks: [] },
+  ];
+  const observed = rows.map(({ label, cwd, pullBody }) => {
+    const { reason, calls } = pinnedDelivery(PINNED_MERGE, { ...settings, cwd, pullBody });
+    return { label, reason, checks: checksOf(calls) };
+  });
+  assert.deepEqual(observed, rows.map(({ label, reason, checks }) => ({ label, reason, checks })));
+});
+
+test('ANTI-REGRESSION: ordinary sign-off admits completed external review notes', (t) => {
+  const settled = edit(ORDINARY_SIGN_OFF_BODY, 'greptile_rounds=0', 'greptile_rounds=1');
+  const completed = settled + '\n<details>\n\n<summary>Findings</summary>\n\nGreptile review: completed\n\n</details>\n';
+  const pendingConfirmation = edit(completed, 'Greptile review: completed', 'Greptile review: pending confirmation');
+  const displaced = edit(completed, 'Greptile review: completed', GREPTILE_SKIPPED);
+  const assess = (body) => {
+    const cwd = sessionDirectory({ 'body.md': body }, (remove) => t.after(remove));
+    const { reason, calls } = pinnedDelivery(PINNED_MERGE, {
+      cwd, pullBody: body, pinnedPull: PINNED_PULL, settingText: greptileDeliverySettings(true),
+    });
+    return { reason, checks: checksOf(calls) };
+  };
+  assert.deepEqual({ completed: assess(completed), pendingConfirmation: assess(pendingConfirmation), displaced: assess(displaced) }, {
+    completed: { reason: '', checks: deliveryCheckReads },
+    pendingConfirmation: { reason: '', checks: deliveryCheckReads },
+    displaced: { reason: heldRefusal(PINNED_MERGE, ['check']), checks: [] },
+  });
+});
+
+// Exercise the provider response as bytes so JSON parsing can succeed after lossy decoding.
+function ordinaryPublishedBytes(t, cwd, body, bytes, settingText) {
+  const bodyRead = 'pr view 12 --json body';
+  const command = MERGE;
+  const { preApproved: fixture } = preApprovedRun({ cwd, settingText });
+  const { exec, ...preApproved } = fixture;
+  assert.equal(typeof exec, 'function');
+  const [before, after] = JSON.stringify({ body: `Review context: FIXTURE_BYTE\n\n${body}` }).split('FIXTURE_BYTE');
+  const response = Buffer.concat([Buffer.from(before), bytes, Buffer.from(after)]);
+  let bodyReads = 0;
+  const mock = t.mock.method(childProcess, 'execFileSync', (file, args, options) => {
+    if (file !== 'gh') throw new Error(`unexpected subprocess: ${file}`);
+    const fromBody = args.join(' ') === bodyRead;
+    if (fromBody) bodyReads += 1;
+    const output = fromBody ? response : Buffer.from(exec(args));
+    return options?.encoding === 'utf8' ? output.toString('utf8') : output;
+  });
+  try {
+    syncBuiltinESMExports();
+    const reason = blockReason(command, { ...inJob, cwd }, { preApproved });
+    return { reason, bodyReads };
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+}
+
+test('ANTI-REGRESSION: ordinary delivery verifies published sign-off fallback bytes', (t) => {
+  const command = MERGE;
+  const hold = heldRefusal(command, ['sign-off']);
+  const invalid = Buffer.from([0xff]);
+  const rows = [
+    { label: 'corrupt fallback response', body: SIGN_OFF_FALLBACK_BODY, bytes: invalid,
+      reason: `${PRE_APPROVED}publishes nothing: the published body of pull request #12 is not valid UTF-8` },
+    { label: 'literal replacement character in a fallback response', body: SIGN_OFF_FALLBACK_BODY, bytes: Buffer.from('\uFFFD'), reason: hold },
+    { label: 'corrupt incidental prose in an ordinary response', body: ORDINARY_SIGN_OFF_BODY, bytes: invalid, reason: hold },
+  ];
+  const observed = rows.map(({ label, body, bytes }) => {
+    const cwd = sessionDirectory({ 'body.md': body }, (remove) => t.after(remove));
+    return { label, ...ordinaryPublishedBytes(t, cwd, body, bytes, greptileDeliverySettings(true)) };
+  });
+  assert.deepEqual(observed, rows.map(({ label, reason }) => ({ label, reason, bodyReads: 1 })));
+});
+
+// new behaviour: a matching fallback without a Greptile skip settles delivery only with Greptile off.
+test('ANTI-REGRESSION: explicitly disabled Greptile and independent Codex review settle sign-off delivery', (t) => {
+  const review = REVIEW_LINE.replace('tier=code', 'tier=sign-off');
+  const body = edit(CLEAR, REVIEW_LINE, [review, '', SIGN_OFF_FALLBACK].join('\n'));
+  const saved = (writeUp, files = {}) => sessionDirectory({ 'body.md': writeUp, ...files }, (remove) => t.after(remove));
+  const cwd = saved(body);
+  const settingText = greptileDeliverySettings(false);
+  const enabled = greptileDeliverySettings(true);
+  const current = { cwd, pullBody: body, settingText };
+  const stale = edit(body, HEAD_COMMIT, ANSWERED_COMMIT);
+  const staleCwd = saved(stale);
+  const differentRounds = edit(body, 'rounds=1', 'rounds=2');
+  const ordinary = [READY, MERGE].flatMap((command) => [
+    { label: `${command}: matching evidence`, reason: judged(command, current).reason, expected: heldRefusal(command, ['sign-off']) },
+    { label: `${command}: enabled settings`, reason: judged(command, { ...current, settingText: enabled }).reason,
+      expected: heldRefusal(command, ['check', 'sign-off']) },
+    { label: `${command}: different settled review lines`, reason: judged(command, { ...current, pullBody: differentRounds }).reason,
+      expected: heldRefusal(command, ['check', 'sign-off']) },
+    { label: `${command}: stale fallback head`, reason: judged(command, { ...current, cwd: staleCwd, pullBody: stale }).reason,
+      expected: heldRefusal(command, ['check', 'sign-off']) },
+  ]);
+
+  const invalid = Buffer.from([0xff]);
+  const corruptSaved = saved(Buffer.concat([Buffer.from('Review context: '), invalid, Buffer.from('\n\n' + body)]));
+  const savedReason = judged(MERGE, { ...current, cwd: corruptSaved }).reason;
+  const published = ordinaryPublishedBytes(t, cwd, body, invalid, settingText);
+
+  const pinned = { ...current, pinnedPull: PINNED_PULL };
+  const check = heldRefusal(PINNED_MERGE, ['check']);
+  const publishedCheck = `${check}, and the published body adds a wait reason absent from the saved review`;
+  const interrupted = edit(body, review, edit(review, 'Review:', 'Rev<!-- fixture note\n-->iew:'));
+  const onScreen = edit(body, 'no visual change\n\n', '');
+  const blankObservation = edit(body, 'Claude Code reported its usage limit on dispatch.', '<br>');
+  const unsettledTally = edit(body, 'raised=0 fixed=0', 'raised=9007199254740993 fixed=9007199254740992');
+  const settledTally = edit(unsettledTally, 'dismissed=0', 'dismissed=1');
+  const addOnReview = edit(body, review, SIGN_OFF_ADD_ON_REVIEW);
+  const extraDeclaration = body + 'The Codex verdict is still pending.\n';
+  const collapsedMarker = body + '\n<details>\n\n<summary>Review findings</summary>\n\nGreptile review: pending\n\n</details>\n';
+  /** @type {[string, Partial<PreApprovedFixture>, string, string[]][]} */
+  const pinnedRows = [
+    ['matching current evidence', {}, '', deliveryCheckReads],
+    ['outage observation displays no text', { cwd: saved(blankObservation), pullBody: blankObservation }, check, []],
+    ['large tally leaves a finding unresolved', { cwd: saved(unsettledTally), pullBody: unsettledTally }, check, []],
+    ['large tally settles every finding', { cwd: saved(settledTally), pullBody: settledTally }, '', deliveryCheckReads],
+    ['enabled settings', { settingText: enabled }, check, []],
+    ['add-on fields under disabled settings', { cwd: saved(addOnReview), pullBody: addOnReview }, check, []],
+    ['second declaration in the review slot', { cwd: saved(extraDeclaration), pullBody: extraDeclaration }, check, []],
+    ['Greptile marker in collapsed findings', { cwd: saved(collapsedMarker), pullBody: collapsedMarker }, check, []],
+    ['different settled review lines', { pullBody: differentRounds }, publishedCheck, []],
+    ['missing fallback declaration', { pullBody: edit(body, `${SIGN_OFF_FALLBACK}\n`, '') }, publishedCheck, []],
+    ['comment interrupts both Review lines', { cwd: saved(interrupted), pullBody: interrupted }, check, []],
+    ['conflicting fallback declaration', { pullBody: edit(body, 'on dispatch.', 'when dispatched.') }, publishedCheck, []],
+    ['unexpected Greptile declaration', { pullBody: body + GREPTILE_SKIPPED + '\n' }, publishedCheck, []],
+    ['deferred finding', { pullBody: edit(body, 'raised=0 fixed=0 dismissed=0 deferred=0', 'raised=1 fixed=0 dismissed=0 deferred=1') }, publishedCheck, []],
+    ['missing published screenshot', { cwd: saved(onScreen, { 'screenshot-1.png': SHOT_1 }), pullBody: onScreen },
+      `${heldRefusal(PINNED_MERGE, ['screenshot'])}, and the published body adds a wait reason absent from the saved review`, []],
+    ['show-me-first', { issue: { labels: labelsOf('show-me-first') } }, heldRefusal(PINNED_MERGE, ['show-me-first']), []],
+    ['failed required check', { requiredChecks: [{ name: 'test', bucket: 'fail', link: '' }] },
+      `${PRE_APPROVED}merges only after all required checks pass or skip: required check test is fail`, deliveryCheckReads],
+  ];
+  const observedPinned = pinnedRows.map(([label, fixture]) => {
+    const { reason, calls } = pinnedDelivery(PINNED_MERGE, { ...pinned, ...fixture });
+    return { label, reason, checks: checksOf(calls) };
+  });
+
+  const ready = pinnedDelivery(READY, { ...pinned, pinnedPull: { ...PINNED_PULL, isDraft: true } }).reason;
+  const direct = pinnedDelivery(`git push --no-follow-tags origin ${SQUASH_COMMIT}^{object}:refs/heads/main`, {
+    cwd, squash: {}, localHead: SQUASH_COMMIT, settingText,
+  }).reason;
+  assert.deepEqual({
+    ordinary: ordinary.map(({ label, reason }) => ({ label, reason })),
+    savedBytes: savedReason.replace(join(corruptSaved, REVIEW_FOLDER, 'body.md'), '<saved body>'),
+    publishedBytes: published,
+    ready,
+    pinned: observedPinned,
+    direct,
+  }, {
+    ordinary: ordinary.map(({ label, expected }) => ({ label, reason: expected })),
+    savedBytes: `${PRE_APPROVED}publishes nothing: saved write-up <saved body> is not valid UTF-8`,
+    publishedBytes: { reason: `${PRE_APPROVED}publishes nothing: the published body of pull request #12 is not valid UTF-8`, bodyReads: 1 },
+    ready: '',
+    pinned: pinnedRows.map(([label, , reason, checks]) => ({ label, reason, checks })),
+    direct: `${PRE_APPROVED}pushes nothing to main while a wait reason holds for ${HEAD_COMMIT}: check`,
+  });
+});
+
 // The pinned merge cases for one Herdr mark, `options` as pinnedDelivery takes them: every malformed, stale, queued,
 // auto-merging, unchecked, marked, unreadable or unattached merge refuses with its cause, and the pinned merge of the
 // checked current head is admitted. Returns the admitted merge's reads.

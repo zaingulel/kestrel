@@ -108,7 +108,7 @@ test('a settings file that is malformed or holds an unknown name or an unsafe va
     ['[]', `${label}: file: must hold one JSON object; found []`],
     ['{"seats":{}}', `${label}: version: is unsupported by this copy of the shared workflow (only 1); found undefined; ${RECOVERY}`],
     ['{"version":2,"seats":{}}', `${label}: version: is unsupported by this copy of the shared workflow (only 1); found 2; ${RECOVERY}`],
-    ['{"version":1,"seats":{},"extra":true}', `${label}: file: holds a key besides version, runtimes, seats, planApproval, greptile, herdr, docSweep, docsSite, crossFamilyReview, waitForOwner, coordinator and externalReviewUnavailable; found "extra"; ${RECOVERY}`],
+    ['{"version":1,"seats":{},"extra":true}', `${label}: file: holds a key besides version, runtimes, seats, planApproval, greptile, herdr, docSweep, workflowGuides, docsSite, crossFamilyReview, waitForOwner, coordinator and externalReviewUnavailable; found "extra"; ${RECOVERY}`],
     [withRuntimes('claude'), `${label}: ${runtimesRule}; found "claude"`],
     [withRuntimes([]), `${label}: ${runtimesRule}; found []`],
     [withRuntimes(['gemini']), `${label}: ${runtimesRule}; found ["gemini"]`],
@@ -130,7 +130,7 @@ test('a settings file that is malformed or holds an unknown name or an unsafe va
     [claudeSetting({ maxTurns: 1.5 }), `${label}: seats.claude.builder.maxTurns: ${turnRule}; found 1.5`],
     [claudeSetting({ maxTurns: '60' }), `${label}: seats.claude.builder.maxTurns: ${turnRule}; found "60"`],
     ['{"version":1,"seats":{"claude":{"builder":{"maxTurns":9007199254740992}}}}', `${label}: seats.claude.builder.maxTurns: ${turnRule}; found 9007199254740992`],
-    [claudeSetting({ model: 'inherit' }), `${label}: seats.claude.builder.model: inherit leaves the seat model to the session, so the seat policy could not be checked; found "inherit"`],
+    [claudeSetting({ model: 'inherit' }), `${label}: seats.claude.builder.model: inherit leaves the seat model to the session, so no file would name the model the seat runs on; found "inherit"`],
   ];
   for (const [text, message] of refused) assert.throws(() => parseSettings(text, label), { message });
 
@@ -149,7 +149,7 @@ test('a settings file that is malformed or holds an unknown name or an unsafe va
     '{"claude":{"builder":{"model":"opus","effort":"high"},"reviewer":{"model":"opus","maxTurns":90}},"codex":{"reviewer":{"model_reasoning_effort":"high"}}}',
   );
   assert.deepEqual(seatsRecord(new Map()), {});
-  assert.deepEqual(parseSettings(withSeats({}), label), { runtimes: ['claude', 'codex'], greptile: false, herdr: false, docSweep: true, docsSite: 'off', seats: new Map() });
+  assert.deepEqual(parseSettings(withSeats({}), label), { runtimes: ['claude', 'codex'], greptile: false, herdr: false, docSweep: true, workflowGuides: true, docsSite: 'off', seats: new Map() });
   assert.equal(parseSettings('{"version":1,"seats":{},"greptile":true}', label).greptile, true);
   assert.equal(parseSettings('{"version":1,"seats":{},"herdr":true}', label).herdr, true);
   assert.equal(parseSettings('{"version":1,"seats":{},"docSweep":false}', label).docSweep, false);
@@ -198,13 +198,8 @@ test('an override that introduces a model or effort the agent check does not kno
 test('ANTI-REGRESSION: an override that breaks the seat policy is reported and one within it is not', () => {
   const oracle = claudeSeat('oracle', 'fable', 'xhigh', 90);
 
-  const fableOffSeat = overrideProblems(CLAUDE_PATH, buffer(claudeSeat('builder', 'sonnet', 'high', 150)), buffer(claudeSeat('builder', 'fable', 'high', 150)));
-  assert.equal(fableOffSeat.length, 1);
-  assert.match(fableOffSeat[0], /^builder\.md: the costliest Claude model may sit only on the oracle seat; found \["model: fable"\]/);
-
-  const astraOffSeat = overrideProblems(CODEX_PATH, buffer(codexSeat('builder', 'gpt-6.1-sol', 'medium')), buffer(codexSeat('builder', 'gpt-6-astra', 'medium')));
-  assert.equal(astraOffSeat.length, 1);
-  assert.match(astraOffSeat[0], /^builder\.toml: the costliest Codex model may sit only on the architect, oracle and security-reviewer seats; found \["model = \\"gpt-6-astra\\""\]/);
+  assert.deepEqual(overrideProblems(CLAUDE_PATH, buffer(claudeSeat('builder', 'sonnet', 'high', 150)), buffer(claudeSeat('builder', 'fable', 'high', 150))), []);
+  assert.deepEqual(overrideProblems(CODEX_PATH, buffer(codexSeat('builder', 'gpt-6.1-sol', 'medium')), buffer(codexSeat('builder', 'gpt-6-astra', 'medium'))), []);
 
   const overLimit = overrideProblems('.claude/agents/oracle.md', buffer(oracle), buffer(claudeSeat('oracle', 'fable', 'xhigh', 120)));
   assert.equal(overLimit.length, 1);
@@ -238,9 +233,6 @@ test('ANTI-REGRESSION: an override may not raise the oracle or security-reviewer
 test('a problem the shared bytes already have is not charged to the override', () => {
   const newerModel = codexSeat('reviewer', 'example-newer-model', 'xhigh');
   assert.deepEqual(overrideProblems('.codex/agents/reviewer.toml', buffer(newerModel), buffer(codexSeat('reviewer', 'example-newer-model', 'high'))), []);
-
-  const fableOffSeat = claudeSeat('builder', 'fable', 'high', 150);
-  assert.deepEqual(overrideProblems(CLAUDE_PATH, buffer(fableOffSeat), buffer(claudeSeat('builder', 'fable', 'low', 150))), []);
 
   const another = overrideProblems('.codex/agents/reviewer.toml', buffer(newerModel), buffer(codexSeat('reviewer', 'example-other-model', 'xhigh')));
   assert.equal(another.length, 1);

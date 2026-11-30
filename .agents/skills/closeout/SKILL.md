@@ -242,13 +242,13 @@ For each earlier pending target this finds on this host, read
 
 ## Disposable job cleanup
 
-The session must remove verified disposable, inactive files and folders it created
-for its own approved job, inside or outside the job worktree, without further approval and whether or not a
-verifier reported them. This project rule overrides the general machine rule requiring deletion approval only
-for this exception and the leftovers it covers below. Session creation evidence must establish the exact path and
-ownership; a name pattern, memory, summary or previous session alone does not establish either. Disposable
-excludes owner files, tracked deliverables, and evidence or plans still needed for unfinished work or handoff;
-another job's artifacts are leftovers. Verify inactive use and follow
+The session must remove verified disposable, inactive files and folders it created for its own approved job,
+inside or outside the job worktree, without further approval, including targets absent from verifier output.
+This also covers the recorded private folder a coordinator created for an owner-requested helper it opened and
+retired. This overrides the machine's deletion approval rule for these targets and the leftovers below.
+Establish the exact path and ownership from creation evidence. Treat a name pattern, memory, summary or a
+previous session as leads. Disposable excludes owner files, tracked deliverables, and evidence or plans still
+needed for unfinished work or handoff. Another job's artifacts are leftovers. Verify inactive use and follow
 closeout's cleanup steps; existing worktree, branch, server and container
 safeguards remain. The cleanup command also stops any process still running from one of the job's own run folders,
 the private temporary folders `scripts/run-log.mjs` gives each run, and removes those folders; it never touches

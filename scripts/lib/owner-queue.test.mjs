@@ -21,7 +21,10 @@ import { gitEnvironment } from './factory-sync.mjs';
 // shipped board toolkit.
 function copyOwnerQueueToolkit(config = GITHUB_TEST_CONFIG) {
   const copied = copyToolkit(config);
-  for (const file of ['pre-approved-run.mjs', 'closeout-cleanup.mjs', 'run-folder.mjs', 'coordinator.mjs', 'cap-lock.mjs', 'merge-watch.mjs']) {
+  for (const file of [
+    'pre-approved-run.mjs', 'closeout-cleanup.mjs', 'run-folder.mjs', 'coordinator.mjs',
+    'cap-lock.mjs', 'merge-watch.mjs', 'owner-menu.mjs', 'checkout-context.mjs',
+  ]) {
     copyFileSync(new URL(`./${file}`, import.meta.url), copied.script(`lib/${file}`));
   }
   copyFileSync(new URL('./owner-queue.mjs', import.meta.url), copied.script('lib/owner-queue.mjs'));
@@ -1273,6 +1276,51 @@ const proofOf = ({
   failed = 'none', untested = 'none', undo = 'easy', notDone = 'Nothing', review = 'Review: tier=code rounds=1 raised=0 fixed=0 dismissed=0 deferred=0',
 }) => `Failed: ${failed}\nUntested: ${untested}\nUndo: ${undo}\n\n## Not done\n\n${notDone}\n\n## Review\n\n${review}\n`;
 
+const SIGN_OFF_REVIEW = 'Review: tier=sign-off rounds=1 raised=0 fixed=0 dismissed=0 deferred=0';
+const SIGN_OFF_ADD_ON_REVIEW = SIGN_OFF_REVIEW + ' greptile_rounds=0 greptile_raised=0 greptile_true=0';
+const SIGN_OFF_FALLBACK = 'Primary review fallback: completed=codex unavailable=claude-code cause=quota evidence=Claude Code reported its usage limit on dispatch.';
+const SIGN_OFF_FALLBACK_REVIEW = [SIGN_OFF_ADD_ON_REVIEW, SIGN_OFF_FALLBACK, 'Greptile review: skipped by owner'].join('\n');
+const SIGN_OFF_DISABLED_REVIEW = [SIGN_OFF_REVIEW, SIGN_OFF_FALLBACK].join('\n');
+const greptileSettings = (greptile) => JSON.stringify({ version: 1, waitForOwner: 'when-needed', greptile });
+
+// new behaviour: current fallback without an owner skip clears the queue's reviewer hold with Greptile off.
+test('ANTI-REGRESSION: owner queue judges saved sign-off fallback against fetched settings and its job head', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-28T18:12:42.000Z') });
+  const collectReview = (greptile, head, review, prose = '') => {
+    const model = actModel();
+    model.settingText = greptileSettings(greptile);
+    model.files[join(reviewFolder(8, H8), 'body.md')] = writeUp('Card 8 reads once.',
+      `No visual change.\n\n${prose}Reviewed commit: ${head}`, proofOf({ review }));
+    const { document, calls } = collectModel(model);
+    const item = shown(document.items).find((each) => each.card === 8 && each.category === 'merge');
+    assert.ok(item);
+    return { item, calls };
+  };
+  const signOff = 'outside a Herdr job also: sign-off';
+  const current = collectReview(true, H8, SIGN_OFF_FALLBACK_REVIEW);
+  assert.equal(current.item.reason, signOff, 'current review with Greptile enabled');
+
+  const control = collectReview(true, H8, SIGN_OFF_ADD_ON_REVIEW);
+  assert.equal(control.item.reason, signOff, 'ordinary settled sign-off control');
+  const literal = collectReview(true, H8, SIGN_OFF_FALLBACK_REVIEW, 'Review context: \uFFFD\n\n');
+  assert.equal(literal.item.reason, signOff, 'valid UTF-8 containing a literal replacement character');
+  assert.deepEqual(current.calls, control.calls);
+  const cardEightOptionReads = control.calls.filter((args) => args.at(-1) === 'number=8');
+  assert.equal(cardEightOptionReads.length, 1, 'ordinary control has exactly one card 8 options lookup');
+  assert.deepEqual(literal.calls, control.calls);
+
+  const check = `check; ${signOff}`;
+  /** @type {[string, ReturnType<typeof collectReview>, string][]} */
+  const rows = [
+    ['owner-skip review with Greptile disabled', collectReview(false, H8, SIGN_OFF_FALLBACK_REVIEW), check],
+    ['stale review with Greptile enabled', collectReview(true, H7, SIGN_OFF_FALLBACK_REVIEW), check],
+    ['current fallback with Greptile disabled', collectReview(false, H8, SIGN_OFF_DISABLED_REVIEW), signOff],
+    ['stale fallback with Greptile disabled', collectReview(false, H7, SIGN_OFF_DISABLED_REVIEW), check],
+  ];
+  assert.deepEqual(rows.map(([label, row]) => ({ label, reason: row.item.reason, calls: row.calls })),
+    rows.map(([label, , reason]) => ({ label, reason, calls: control.calls })));
+});
+
 test('ANTI-REGRESSION: a held merge names each reason its saved write-up holds, and one the judge cannot read is a missing-proof item, never a clear one', async (t) => {
   // Each card is claimed here and ends in its waiting line, so only its saved write-up differs. The reasons are written
   // by hand in the order the owner reads them: check, screenshot, beyond-card, sign-off, hard-to-undo.
@@ -2400,7 +2448,8 @@ if (reply === undefined) {
 // Ready, `building(labels)` writes them for card 27 in In progress holding `labels`, `merged(pulls, issue)` writes the
 // replies a merge's report reads, the pull requests associated with its commit and the read of its card, `waiting()` sets
 // up the merge scene: card 27 in Awaiting push claimed for this machine, a real `job/27` worktree off the toolkit root
-// with a saved write-up at its head and fetched main's settings, and returns the panel line an answer of `words` relays,
+// with a saved write-up at its head and fetched main's settings, and returns the saved body path, head and panel line
+// function that accepts the relayed answer's words,
 // `queue(...args)` runs a queue command on the Herdr home with `extraEnv` added, `reader(...args)` runs the toolkit copy's
 // `scripts/owner-queue.mjs` from its root, `writes()` lists the recorded writes with each body file's path written
 // `<file>`, and `cached()` reads the card's cached item.
@@ -2476,11 +2525,11 @@ function wireRepository(t, copied = toolkit, extraEnv = {}) {
     details: { data: { repository: { [`i${number}`]: detail(number, `Scope of card ${number}.`, [claim.body]) } } },
   }));
   const merged = (pulls, issue) => writeFileSync(replies, JSON.stringify({ card: number, pulls, issue }));
-  const waiting = () => {
+  const waiting = (settingText = '{"version":1,"waitForOwner":"when-needed"}') => {
     const seeded = ['.gitignore', '.agents/factory-settings.json'];
     mkdirSync(join(root, '.agents'), { recursive: true });
     writeFileSync(join(root, '.gitignore'), '.claude/worklog/\n');
-    writeFileSync(join(root, '.agents', 'factory-settings.json'), '{"version":1,"waitForOwner":"when-needed"}');
+    writeFileSync(join(root, '.agents', 'factory-settings.json'), settingText);
     realGit(root, 'add', '--', ...seeded);
     realGit(root, 'commit', '-qm', 'Seed main');
     realGit(root, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
@@ -2489,7 +2538,8 @@ function wireRepository(t, copied = toolkit, extraEnv = {}) {
     const head = realGit(worktree, 'rev-parse', 'HEAD');
     const review = `.claude/worklog/job_${number}-review-${head}`;
     mkdirSync(join(worktree, review), { recursive: true });
-    writeFileSync(join(worktree, review, 'body.md'), writeUp('Card 27 ships the wire.', 'No visual change.'));
+    const bodyPath = join(worktree, review, 'body.md');
+    writeFileSync(bodyPath, writeUp('Card 27 ships the wire.', 'No visual change.'));
     const identity = realGit(worktree, 'hash-object', '--no-filters', '--', `${review}/body.md`);
     const title = 'A wire merge';
     writeFileSync(replies, JSON.stringify({
@@ -2503,7 +2553,8 @@ function wireRepository(t, copied = toolkit, extraEnv = {}) {
         comments: { pageInfo: { hasNextPage: false }, nodes: [{ lastEditedAt: null, ...claim }] },
       } } } },
     }));
-    return (words) => `Queue panel answer for card #${number}: job/${number} at ${head} ${identity}: ${words}`;
+    const panelLine = (words) => `Queue panel answer for card #${number}: job/${number} at ${head} ${identity}: ${words}`;
+    return { bodyPath, head, panelLine };
   };
   const env = fake.env({ WIRE_REPLIES: replies, WIRE_CALLS: calls, XDG_STATE_HOME: xdgState, ...extraEnv });
   const queue = (...args) => spawnSync(process.execPath, [QUEUE, ...args, '--home', home], { encoding: 'utf8', timeout: 30_000, env });
@@ -2527,7 +2578,7 @@ function fakeHerdr(t, folder) {
   const senders = join(bin, 'senders.jsonl');
   const listing = { spaces: [{ id: 'spproject1', name: 'fabraik', folder, machine: null, active: false,
     tabs: [{ id: 'tb1', name: '1', terminals: [] }, { id: 'tbc', name: 'Coordinator', terminals: [{ terminal: 't9' }] }] }] };
-  const idle = { state: 'live', pid: 100, argv: ['/usr/bin/env', 'claude'], foreground: { name: 'claude', pid: 101 }, status: { state: 'idle' } };
+  const idle = { address: 't9', state: 'live', pid: 100, argv: ['/usr/bin/env', 'claude'], foreground: { name: 'claude', pid: 101 }, status: { state: 'idle' } };
   const fake = (name, answers, succeeds) => {
     writeFileSync(join(bin, name), [`#!${process.execPath}`, 'const args = process.argv.slice(2);',
       `require('node:fs').appendFileSync(${JSON.stringify(calls)}, JSON.stringify([${JSON.stringify(name)}, ...args]) + '\\n');`,
@@ -2555,7 +2606,7 @@ test('ANTI-REGRESSION: the real panel command relays a merge answer to the coord
   t.after(() => copied.cleanup());
   const herdr = fakeHerdr(t, realpathSync(copied.root));
   const wire = wireRepository(t, copied, herdr.env);
-  const panelLine = wire.waiting();
+  const { panelLine } = wire.waiting();
   const refreshed = wire.queue('refresh');
   assert.equal(refreshed.status, 0, refreshed.stderr);
   const item = wire.cached();
@@ -2680,6 +2731,33 @@ test('the real undo command takes back an accepted card and refuses one whose ti
   assert.equal(refused.status, 1, refused.stderr);
   assert.equal(refused.stderr, 'owner-queue: card 27 moved since it was accepted: its title was edited\n');
   assert.deepEqual(wire.writes(), written);
+});
+
+test('ANTI-REGRESSION: owner queue distinguishes corrupt and valid saved review bytes', (t) => {
+  for (const greptile of [true, false]) {
+    const copied = copyOwnerQueueToolkit();
+    t.after(() => copied.cleanup());
+    const wire = wireRepository(t, copied);
+    const { bodyPath, head } = wire.waiting(greptileSettings(greptile));
+    const body = writeUp('Card 27 ships the wire.', `No visual change.\n\nReviewed commit: ${head}`,
+      proofOf({ review: greptile ? SIGN_OFF_FALLBACK_REVIEW : SIGN_OFF_DISABLED_REVIEW }));
+    const read = (bytes) => {
+      writeFileSync(bodyPath, Buffer.concat([Buffer.from('Review context: '), bytes, Buffer.from(`\n\n${body}`)]));
+      const result = wire.reader();
+      assert.equal(result.status, 0, result.stderr);
+      const item = shown(JSON.parse(result.stdout).items).find((entry) => entry.card === wire.number && entry.category === 'merge');
+      assert.ok(item, result.stdout);
+      return item;
+    };
+
+    const literal = read(Buffer.from('\uFFFD'));
+    const corrupt = read(Buffer.from([0xff]));
+    assert.equal(literal.reason, 'outside a Herdr job also: sign-off', 'valid UTF-8 containing a literal replacement character');
+    assert.equal(literal.head, head);
+    assert.deepEqual(Object.keys(corrupt).sort(), ['card', 'category', 'missing', 'title']);
+    assert.match(corrupt.missing.fact, /\b(?:invalid UTF-8|not valid UTF-8)\b/i);
+    assert.equal(corrupt.missing.next, "Reopen the job's session on this machine.");
+  }
 });
 
 test("the real show-first command chain turns a building card's marker on and off", (t) => {
@@ -3278,6 +3356,50 @@ test('967 a merge report says when only its route decides', async () => {
 // The workflow posts `Waiting for you:` at push, which can be before the draft pull request opens (OPENED is 09:00).
 const waitingAt = (line, createdAt) => ({ body: line, createdAt });
 const outcomeOf = async (comments) => outcomeFields((await reporting({ nodes: associated(ON_SCREEN_BODY, ON_SCREEN_HTML), shots: ON_SCREEN_SHOTS, comments })).document);
+
+// new behaviour: a merge with Greptile off at its first parent can have unverifiable sign-off fallback.
+test('ANTI-REGRESSION: merge report leaves unprovable sign-off fallback unread', async () => {
+  const fallbackBody = (review) => pullBody({ decision: headingCard(), evidence: ['No visual change.', `Reviewed commit: ${H8}`] })
+    .replace('Review: tier=code rounds=1 raised=0 fixed=0 dismissed=0 deferred=0', review);
+  const body = fallbackBody(SIGN_OFF_FALLBACK_REVIEW);
+  const disabled = associated(fallbackBody(SIGN_OFF_DISABLED_REVIEW));
+  const settings = (atMerge) => mergeGit({ parentText: greptileSettings(atMerge), fetchedText: greptileSettings(!atMerge) });
+  const unread = {
+    outcome: 'unread', lasting: true,
+    cause: 'the saved sign-off fallback and the reviewed pull request head at delivery cannot be verified from this merge report',
+  };
+  const disagrees = { outcome: 'disagrees', level: 'when-needed', holds: ['check', 'sign-off'] };
+  const waiting = 'Waiting for you: check';
+  const reads = [
+    `repo view ${BOARD_SLUG} --json id,nameWithOwner`, 'associated pull requests', 'card', 'label history',
+  ];
+  /** @type {[string, Partial<ReportOptions>, Record<string, unknown>, string[]][]} */
+  const rows = [
+    ['owner-skip review with Greptile enabled at the merge parent', { git: settings(true) }, unread, reads],
+    ['owner-skip review with Greptile enabled only on current main', { git: settings(false) }, disagrees, reads],
+    ['fallback with Greptile enabled only on current main', { nodes: disabled, git: settings(false) }, unread, reads],
+    ['fallback with Greptile enabled at the merge parent', { nodes: disabled, git: settings(true) }, disagrees, reads],
+    ['waiting record', { git: settings(true), comments: [CLAIM, waitingAt(waiting, '2026-11-14T10:00:00Z')] },
+      { outcome: 'waited', waiting }, reads.slice(0, -1)],
+    ['explicit failed check', {
+      git: settings(true), nodes: associated(body.replaceAll('Failed: none', 'Failed: the lint step')),
+    }, disagrees, reads],
+  ];
+  const observed = [];
+  for (const [label, options, , expectedReads] of rows) {
+    const { document, calls, fetched } = await reporting({ nodes: associated(body), ...options });
+    observed.push({ label, ...outcomeFields(document) });
+    assert.deepEqual(calls.map((args) => {
+      if (args.some((arg) => arg.includes('associatedPullRequests'))) return 'associated pull requests';
+      if (args.some((arg) => arg.includes('comments(first: 100)'))) return 'card';
+      if (args.some((arg) => arg.includes('timelineItems'))) return 'label history';
+      return args.join(' ');
+    }), expectedReads, label);
+    assert.equal(document.noScreen, true, label);
+    assert.deepEqual(fetched, [], label);
+  }
+  assert.deepEqual(observed, rows.map(([label, , expected]) => ({ label, ...expected })));
+});
 
 test('a waiting record posted after the newest claim and before the pull request opened is the merge\'s waiting record', async () => {
   const comments = [CLAIM, waitingAt('Waiting for you: check; beyond-card', '2026-11-14T08:49:00Z'), { body: 'Owner answer: Yes', createdAt: '2026-11-14T08:50:00Z' }];

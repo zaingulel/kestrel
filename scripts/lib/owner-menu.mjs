@@ -1,10 +1,12 @@
-// owner-menu.mjs: the owner-menu hook's logic, which .claude/hooks/owner-menu.mjs runs on Claude Code's PermissionRequest and,
-// for AskUserQuestion and ExitPlanMode, PostToolUse events. It acts only in a job a Herdr coordinator started, marked by
-// FABRAIK_COORDINATED_JOB=1 with PRE_APPROVED_RUN_CARD and HC_TERMINAL_ID set; anywhere else it does nothing.
+// owner-menu.mjs: the owner-menu hooks' logic. Claude Code calls it on PermissionRequest and, for AskUserQuestion and
+// ExitPlanMode, PostToolUse. Codex calls it on the exact request_user_input PreToolUse event. A Herdr job has FABRAIK_COORDINATED_JOB=1 with
+// PRE_APPROVED_RUN_CARD and HC_TERMINAL_ID set. The sole local Claude Coordinator, marked FABRAIK_COORDINATED_COORDINATOR=1,
+// can hand off only AskUserQuestion while the project's Herdr add-on is enabled.
 //
 // PermissionRequest records the ask as `ask.json` in its own folder `<Herdr home>/data/fabraik-asks/<terminal>/<askId>/` and
-// waits for `answer.json`, which the queue panel or the coordinator writes there. Every ask records the job's main checkout
-// as `repository`, or why it could not be read as `repositoryUnread`. A permission ask records `whole`, true only where its
+// waits for `answer.json`, which the queue panel or the coordinator writes there. A job ask records its main checkout
+// as `repository`, or why it could not be read as `repositoryUnread`. A Coordinator ask records that checkout and the terminal's
+// generation, which must still match when taking an answer and when ending the ask. A permission ask records `whole`, true only where its
 // `input` is the uncut command of a Bash call or url of a WebFetch call and its one-line display is that text exactly, with
 // no newline, tab or doubled space, and records a call whose uncut text holds a
 // credential-looking token, cut or not, as words saying so instead. A valid answer for this ask becomes the decision Claude Code receives, after
@@ -15,17 +17,22 @@
 // follows, gets its delivered end from its own hook just before it prints its decision.
 //
 // PostToolUse ends the newest open ask whose questions or plan this call carries by writing its `end.json`. No answer it
-// sees is recorded as approval: a Herdr job's merge waits only on its card's show-me-first marker.
+// sees is recorded as approval: a Herdr job's merge waits only on its card's show-me-first marker. Codex records a panel answer as
+// sent only when the hook writes the result to stdout.
 //
-// Seams: `env` (the marks and HERDR_APP_HOME), `git(args)` (git in the job worktree, returning stdout), `hc(args)` (resolving
-// `{ code, stdout, stderr }`), `now()` (milliseconds) and `sleep(ms)`.
+// Seams: `env` (the marks and HERDR_APP_HOME), `git(args)` (git in the checkout, returning stdout), `hc(args)` and
+// `herdrApp(args)` (resolving `{ code, stdout, stderr }`), `now()` (milliseconds) and `sleep(ms)`.
 
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, normalize, parse, resolve, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { containedEntry } from './checkout-context.mjs';
 import { REPLY_MAX, redact, savedIdentity } from './merge-evidence.mjs';
+import { treeSettings } from './runtimes.mjs';
+
+/** @typedef {import('./board-claim.mjs').HerdrCommand} HerdrCommand */
 
 export const APPROVE_LABEL = 'Yes, deliver';
 
@@ -40,26 +47,82 @@ const NOT_WHOLE = 'the panel did not show this call whole, so it cannot allow it
 const DELIVERED = { reason: 'delivered', via: 'panel' };
 // The hook's own wait limit, the `timeout` .claude/settings.json gives it.
 const WAIT_LIMIT_MS = 86_400_000;
+// Leave time for bounded identity reads and a clean native fallback before Codex's command timeout.
+const CODEX_WAIT_MS = WAIT_LIMIT_MS - 60_000;
 const LOOK_MS = 1000;
 const STATUS_MS = 5000;
 const ASK_MAX = 1024 * 1024;
 const ANSWER_MAX = 64 * 1024;
 const TERMINAL_NAME = /^[A-Za-z0-9_-]+$/;
 const CARD_NUMBER = /^[1-9]\d*$/;
+const ASK_ID = /^[a-f0-9]{32}$/;
+const CODEX_QUESTION = 'request_user_input';
 
-// The object the hook prints, or undefined where it prints nothing. It is Claude Code's hook output document, typed as any
-// because its shape is Claude Code's, which a caller reads by its event's fields.
-/** @returns {Promise<any>} */
-export async function ownerMenu(input, { env, git, hc, now, sleep }) {
-  const card = env.PRE_APPROVED_RUN_CARD;
+/** @typedef {{ role: 'job' | 'coordinator', repository: string, terminal: string, terminalPid: number,
+ *   terminalCreatedMs: number, card?: string, worktree?: string }} CodexQuestionIdentity */
+
+// Claude Code returns a hook decision. Codex writes it through the supplied seam before recording the handoff.
+/**
+ * @param {any} input
+ * @param {{ env: NodeJS.ProcessEnv, git: (args: string[]) => string, hc: HerdrCommand, herdrApp?: HerdrCommand,
+ *   now: () => number, sleep: (ms: number) => Promise<unknown>, codexEntryTime?: number,
+ *   identifyCodex?: (input: any, scope: { root: string, terminal: string }) => Promise<CodexQuestionIdentity | undefined>,
+ *   wakeJobQuestion?: (root: string, signal: AbortSignal) => Promise<unknown>,
+ *   writeCodexDecision?: (output: any) => Promise<unknown> }} seams
+ * @returns {Promise<any>}
+ */
+export async function ownerMenu(input, { env, git, hc, herdrApp, now, sleep, codexEntryTime, identifyCodex, wakeJobQuestion, writeCodexDecision }) {
   const terminal = env.HC_TERMINAL_ID;
-  if (env.FABRAIK_COORDINATED_JOB !== '1' || !CARD_NUMBER.test(card ?? '') || !TERMINAL_NAME.test(terminal ?? '')) return undefined;
+  if (terminal === undefined || !TERMINAL_NAME.test(terminal)) return undefined;
   if (!input || typeof input !== 'object' || typeof input.cwd !== 'string' || !input.tool_input || typeof input.tool_input !== 'object') return undefined;
-  const store = join(resolve(env.HERDR_APP_HOME || join(homedir(), '.config', 'herdr-app')), 'data', 'fabraik-asks', terminal);
-  const context = { card, terminal, store, git, hc, now, sleep };
-  if (input.hook_event_name === 'PermissionRequest') return awaitAnswer(input, context);
-  if (input.hook_event_name === 'PostToolUse' && ['AskUserQuestion', 'ExitPlanMode'].includes(input.tool_name)) return endAsk(input, context);
-  return undefined;
+  const { hook_event_name: event, tool_name: toolName } = input;
+  const store = terminalStore(env, terminal, toolName === CODEX_QUESTION);
+  if (store === undefined) return undefined;
+  const context = { terminal, store, git, hc, now, sleep };
+  if (toolName === CODEX_QUESTION) {
+    return awaitCodexAnswer(input, { ...context, env, codexEntryTime, identifyCodex, wakeJobQuestion, writeCodexDecision });
+  }
+  // A pinned job keeps its existing route even if the Coordinator mark is also present.
+  if (env.FABRAIK_COORDINATED_JOB === '1') {
+    const card = env.PRE_APPROVED_RUN_CARD;
+    if (!CARD_NUMBER.test(card ?? '')) return undefined;
+    if (event === 'PermissionRequest') return awaitAnswer(input, { ...context, card });
+    if (event === 'PostToolUse' && ['AskUserQuestion', 'ExitPlanMode'].includes(toolName)) return endAsk(input, context);
+    return undefined;
+  }
+  // Only a native question can be answered for the Coordinator. Permission and plan decisions stay in its tab.
+  if (env.FABRAIK_COORDINATED_COORDINATOR !== '1' || toolName !== 'AskUserQuestion' || !['PermissionRequest', 'PostToolUse'].includes(event)) return undefined;
+  const questions = coordinatorQuestions(input.tool_input.questions);
+  if (!questions) return undefined;
+  const coordinator = await coordinatorIdentity({ terminal, git, hc, herdrApp });
+  if (!coordinator) return undefined;
+  const questionContext = { ...context, coordinator, questions };
+  return event === 'PermissionRequest' ? awaitAnswer(input, questionContext) : endAsk(input, questionContext);
+}
+
+async function coordinatorIdentity({ terminal, git, hc, herdrApp }) {
+  try {
+    const repository = enabledHerdrRoot(git);
+    if (!repository) return undefined;
+    // Herdr-off installs omit the roster module.
+    const { coordinatorTerminals } = await import('./coordinator.mjs');
+    const { terminals } = await coordinatorTerminals({ root: repository, herdrApp, hc });
+    const running = terminals.filter((entry) => entry.running);
+    const [coordinator] = running;
+    if (running.length !== 1 || coordinator.address !== terminal || (coordinator.runtime ?? coordinator.foregroundName) !== 'claude') return undefined;
+    const { pid: terminalPid, createdMs: terminalCreatedMs } = coordinator;
+    if (!Number.isSafeInteger(terminalPid) || terminalPid <= 0 || !Number.isSafeInteger(terminalCreatedMs) || terminalCreatedMs <= 0) return undefined;
+    return { role: 'coordinator', repository, terminalPid, terminalCreatedMs };
+  } catch {
+    return undefined;
+  }
+}
+
+function enabledHerdrRoot(git) {
+  const common = git(['rev-parse', '--path-format=absolute', '--git-common-dir']).trim();
+  if (!isAbsolute(common)) return undefined;
+  const root = normalize(dirname(common));
+  return treeSettings(root).herdr ? root : undefined;
 }
 
 // --- The ask -------------------------------------------------------------------------------------------------------
@@ -71,6 +134,37 @@ const wellFormed = (questions) => Array.isArray(questions) && questions.length >
   && typeof q.header === 'string' && typeof q.multiSelect === 'boolean' && Array.isArray(q.options) && q.options.length > 0
   && q.options.every((option) => option && typeof option.label === 'string'))
   && new Set(questions.map((q) => q.question)).size === questions.length;
+
+// Keep credential-looking text in the native question, outside the queue's durable store.
+function coordinatorQuestions(questions) {
+  if (!wellFormed(questions)) return undefined;
+  const visible = questions.map(({ question, header, multiSelect, options }) => ({
+    question, header, multiSelect,
+    options: options.map(({ label, description }) => ({ label, ...(typeof description === 'string' && { description }) })),
+  }));
+  return visible.some(credentialQuestion) ? undefined : visible;
+}
+
+function credentialQuestion({ id, question, header, options }) {
+  return [id ?? '', question, header, ...options.flatMap(({ label, description }) => [label, description ?? ''])]
+    .some((value) => redact(value) !== value);
+}
+
+const nonempty = (value) => typeof value === 'string' && value.trim() !== '';
+const positiveInteger = (value) => Number.isSafeInteger(value) && value > 0;
+const distinct = (values) => new Set(values).size === values.length;
+
+function codexQuestions(questions) {
+  if (!Array.isArray(questions) || questions.length < 1 || questions.length > 3 || !questions.every((q) => isRecord(q)
+      && nonempty(q.id) && nonempty(q.question) && nonempty(q.header) && !q.isSecret && !q.is_secret
+      && Array.isArray(q.options) && q.options.length > 0 && q.options.every((option) => isRecord(option)
+        && nonempty(option.label) && typeof option.description === 'string')
+      && distinct(q.options.map(({ label }) => label)) && !credentialQuestion(q))
+      || !distinct(questions.map(({ id }) => id))) return undefined;
+  return questions.map(({ id, question, header, options }) => ({
+    id, question, header, multiSelect: false, options: options.map(({ label, description }) => ({ label, description })),
+  }));
+}
 
 // The deliver question of `questions`: undefined where none offers APPROVE_LABEL (an ordinary menu), `{ question }` for the one
 // single-choice question that does with no repeated choice, or `{ cause }` saying why the menu is no deliver question whose
@@ -113,13 +207,13 @@ function askContent(kind, toolName, toolInput) {
 }
 
 async function awaitAnswer(input, context) {
-  const { terminal, store, now, sleep } = context;
+  const { terminal, store, now, sleep, coordinator } = context;
   const kind = kindOf(input.tool_name);
   const toolInput = input.tool_input;
   if (kind === 'question' && !wellFormed(toolInput.questions)) return undefined;
   if (kind === 'plan' && typeof toolInput.plan !== 'string') return undefined;
   let version;
-  const deliver = kind === 'question' ? deliverQuestion(toolInput.questions) : undefined;
+  const deliver = !coordinator && kind === 'question' ? deliverQuestion(toolInput.questions) : undefined;
   if (deliver?.cause) version = { versionUnread: deliver.cause };
   else if (deliver) {
     try {
@@ -132,8 +226,9 @@ async function awaitAnswer(input, context) {
   const folder = join(store, id);
   mkdirSync(folder, { recursive: true });
   const askedAt = now();
-  const ask = { format: 1, id, terminal, pid: process.pid, worktree: input.cwd, card: context.card, kind, toolName: input.tool_name,
-    ...askContent(kind, input.tool_name, toolInput), ...version, ...repositoryOf(context.git), askedAt };
+  const content = coordinator ? { worktree: coordinator.repository, questions: context.questions, ...coordinator }
+    : { worktree: input.cwd, card: context.card, ...askContent(kind, input.tool_name, toolInput), ...version, ...repositoryOf(context.git) };
+  const ask = { format: 1, id, terminal, pid: process.pid, kind, toolName: input.tool_name, ...content, askedAt };
   writeAtomic(join(folder, 'ask.json'), `${JSON.stringify(ask)}\n`);
 
   const started = now();
@@ -148,6 +243,7 @@ async function awaitAnswer(input, context) {
     if (now() - started >= WAIT_LIMIT_MS) return undefined;
     const answerFile = join(folder, 'answer.json');
     if (!existsSync(answerFile)) continue;
+    if (coordinator && !(await blocked(context))) return undefined;
     let decision;
     try {
       decision = decide(ask, toolInput, readCapped(answerFile, ANSWER_MAX));
@@ -165,11 +261,135 @@ async function awaitAnswer(input, context) {
 // Whether another ask of the terminal was asked after this one; an unreadable one supersedes nothing.
 const supersededBy = (store, id, askedAt) => readdirSync(store).some((other) => other !== id && (readAsk(store, other)?.askedAt ?? -Infinity) > askedAt);
 
+async function awaitCodexAnswer(input, context) {
+  const { env, git, terminal, store, now, sleep, codexEntryTime, identifyCodex, wakeJobQuestion, writeCodexDecision } = context;
+  const deadline = (codexEntryTime ?? now()) + CODEX_WAIT_MS;
+  const job = env.FABRAIK_COORDINATED_JOB === '1';
+  const card = env.PRE_APPROVED_RUN_CARD;
+  if ((job ? !CARD_NUMBER.test(card ?? '') : env.FABRAIK_COORDINATED_COORDINATOR !== '1')
+      || input.hook_event_name !== 'PreToolUse' || !nonempty(input.turn_id) || !nonempty(input.tool_use_id)
+      || Object.hasOwn(input, 'agent_id') || Object.hasOwn(input, 'agent_type') || !identifyCodex || !writeCodexDecision) return;
+  const questions = codexQuestions(input.tool_input.questions);
+  if (!questions) return;
+  let root;
+  try {
+    root = enabledHerdrRoot(git);
+  } catch {
+    return;
+  }
+  if (!root) return;
+  const identify = () => identifyCodex(input, { root, terminal });
+  const identity = await identify();
+  if (!identity || identity.role !== (job ? 'job' : 'coordinator') || identity.repository !== root || identity.terminal !== terminal
+      || !positiveInteger(identity.terminalPid) || !positiveInteger(identity.terminalCreatedMs)
+      || (job && (identity.card !== card || !identity.worktree))) return;
+  const askedAt = now();
+  if (askedAt >= deadline) return;
+  const id = randomBytes(16).toString('hex');
+  const folder = join(store, id);
+  const ask = { format: 1, id, pid: process.pid, kind: 'question', toolName: CODEX_QUESTION,
+    ...identity, worktree: identity.worktree ?? root, questions, askedAt, deadline };
+  const contents = JSON.stringify(ask) + '\n';
+  if (Buffer.byteLength(contents) > ASK_MAX) return;
+  const askFile = join(folder, 'ask.json');
+  codexEntry(askFile);
+  mkdirSync(folder, { recursive: true, mode: 0o700 });
+  codexEntry(askFile);
+  writeAtomic(askFile, contents);
+
+  const wake = new AbortController();
+  const notifying = job && wakeJobQuestion?.(root, wake.signal).catch(() => {});
+  try {
+    await waitForCodexAnswer({ ask, store, folder, identify, identity, now, sleep, writeCodexDecision, wake });
+  } finally {
+    wake.abort();
+    await (notifying || undefined);
+  }
+}
+
+async function waitForCodexAnswer({ ask, store, folder, identify, identity, now, sleep, writeCodexDecision, wake }) {
+  const answerFile = join(folder, 'answer.json');
+  const endFile = join(folder, 'end.json');
+  const current = () => now() < ask.deadline && !codexEntry(endFile).entry && isDeepStrictEqual(newestCodexAsk(store), ask);
+  let statusAt = ask.askedAt;
+  for (;;) {
+    await sleep(LOOK_MS);
+    if (!current()) return;
+    // The queue links its staged answer into place before removing the staging name.
+    const hasAnswer = codexEntry(answerFile, { allowHardlink: true }).entry?.nlink === 1;
+    if (hasAnswer || now() - statusAt >= STATUS_MS) {
+      statusAt = now();
+      if (!isDeepStrictEqual(await identify(), identity) || !current()) return;
+    }
+    if (!hasAnswer) continue;
+    let answers;
+    let via;
+    try {
+      const record = answerRecord(ask, readCodexFile(answerFile, ANSWER_MAX));
+      onlyKeys(record, ['format', 'askId', 'by', 'answers'], 'the answer');
+      answers = Object.fromEntries(Object.entries(questionAnswers(ask.questions, record, 'id'))
+        .map(([id, answer]) => [id, { answers: [answer] }]));
+      via = record.by;
+    } catch {
+      if (codexEntry(answerFile, { allowHardlink: true }).entry?.nlink !== 1) continue;
+      const rejected = join(folder, 'rejected.json');
+      codexEntry(rejected);
+      writeAtomic(rejected, JSON.stringify({ format: 1, reason: 'invalid Codex question answer' }) + '\n');
+      unlinkSync(answerFile);
+      continue;
+    }
+    if (now() >= ask.deadline) return;
+    wake.abort();
+    const taken = join(folder, 'taken.json');
+    if (codexEntry(taken).entry) return;
+    writeAtomic(taken, JSON.stringify({ takenAt: now() }) + '\n');
+    const prefix = via === 'panel' ? 'Owner answered in Fabraik Queue:' : 'Coordinator relayed an answer in Fabraik Queue:';
+    await writeCodexDecision({ hookSpecificOutput: {
+      hookEventName: 'PreToolUse', permissionDecision: 'deny',
+      permissionDecisionReason: `${prefix} ${JSON.stringify({ answers })}`,
+    } });
+    codexEntry(endFile);
+    writeAtomic(endFile, JSON.stringify({ reason: 'sent-to-codex', via }) + '\n');
+    return;
+  }
+}
+
+// The machine-wide cap discounts only the newest pending question of this exact live job.
+export function activeCodexJobQuestion({ root, address, card, pid, created, now }) {
+  const store = terminalStore(process.env, address, true);
+  if (store === undefined) return false;
+  try {
+    const ask = newestCodexAsk(store);
+    const at = now();
+    if (ask?.kind !== 'question' || ask.toolName !== CODEX_QUESTION || ask.role !== 'job'
+        || ask.terminal !== address || ask.repository !== root || ask.card !== card || typeof ask.worktree !== 'string'
+        || !isAbsolute(ask.worktree) || ask.worktree === root
+        || !positiveInteger(pid) || ask.terminalPid !== pid || !positiveInteger(created) || ask.terminalCreatedMs !== created
+        || !positiveInteger(ask.pid) || !positiveInteger(ask.askedAt) || !positiveInteger(ask.deadline)
+        || ask.askedAt > at || ask.deadline <= at || ask.deadline - ask.askedAt > CODEX_WAIT_MS
+        || !codexQuestions(ask.questions)) return false;
+    process.kill(ask.pid, 0);
+    return ['answer.json', 'taken.json', 'end.json'].every((name) => !codexEntry(join(store, ask.id, name)).entry);
+  } catch {
+    return false;
+  }
+}
+
+function newestCodexAsk(store) {
+  codexEntry(join(store, 'ask.json'));
+  const asks = readdirSync(store).filter((id) => ASK_ID.test(id)).map((id) => readAsk(store, id, readCodexFile))
+    .filter(Boolean).sort((a, b) => b.askedAt - a.askedAt);
+  return asks[0]?.askedAt === asks[1]?.askedAt ? undefined : asks[0];
+}
+
 // Whether Herdr shows the terminal blocked on the owner; an unreadable status counts as not blocked, which ends the wait.
-async function blocked({ hc, terminal }) {
+async function blocked({ hc, terminal, coordinator }) {
   const reply = await hc(['get', terminal, '--json']);
   try {
-    return reply.code === 0 && JSON.parse(reply.stdout).status?.state === 'blocked';
+    if (reply.code !== 0) return false;
+    const record = JSON.parse(reply.stdout);
+    return record.status?.state === 'blocked' && (!coordinator || (record.state === 'live' && record.address === terminal
+      && record.pid === coordinator.terminalPid && record.created_ms === coordinator.terminalCreatedMs));
   } catch {
     return false;
   }
@@ -209,21 +429,26 @@ function joinedAnswer(q, entry) {
 }
 
 // The answers Claude receives for a question ask from answer record `record`, keyed by question text.
-function questionAnswers(questions, record) {
+function questionAnswers(questions, record, key = 'question') {
   if (!isRecord(record.answers)) throw new Error('the answer holds no answers record');
-  const texts = questions.map((q) => q.question);
-  onlyKeys(record.answers, texts, 'the answers record');
-  const missing = texts.filter((text) => !Object.hasOwn(record.answers, text));
+  const keys = questions.map((q) => q[key]);
+  onlyKeys(record.answers, keys, 'the answers record');
+  const missing = keys.filter((value) => !Object.hasOwn(record.answers, value));
   if (missing.length > 0) throw new Error(`the answers record misses ${missing.length} question(s)`);
-  return Object.fromEntries(questions.map((q) => [q.question, joinedAnswer(q, record.answers[q.question])]));
+  return Object.fromEntries(questions.map((q) => [q[key], joinedAnswer(q, record.answers[q[key]])]));
 }
 
-// The decision answer text `text` gives ask `ask`, whose tool call carried `toolInput`, or throws why it is refused.
-function decide(ask, toolInput, text) {
+function answerRecord(ask, text) {
   const record = JSON.parse(text);
   if (!isRecord(record) || record.format !== 1) throw new Error('the answer is not a format 1 record');
   if (record.askId !== ask.id) throw new Error('the answer names another ask');
   if (record.by !== 'panel' && record.by !== 'coordinator') throw new Error('the answer names no panel or coordinator');
+  return record;
+}
+
+// The decision answer text `text` gives ask `ask`, whose tool call carried `toolInput`, or throws why it is refused.
+function decide(ask, toolInput, text) {
+  const record = answerRecord(ask, text);
   if (ask.kind === 'question') {
     onlyKeys(record, ['format', 'askId', 'by', 'answers'], 'the answer');
     return { behavior: 'allow', updatedInput: { questions: toolInput.questions, answers: questionAnswers(toolInput.questions, record) } };
@@ -244,11 +469,14 @@ function decide(ask, toolInput, text) {
 // --- After the tool ------------------------------------------------------------------------------------------------
 
 async function endAsk(input, context) {
-  const { store } = context;
+  const { store, coordinator, terminal } = context;
   const toolInput = input.tool_input;
   const { answers, ...asked } = toolInput;
-  const matches = (ask) => (input.tool_name === 'AskUserQuestion'
-    ? ask.kind === 'question' && isDeepStrictEqual(ask.questions, asked.questions)
+  const matchesSubject = (ask) => (coordinator ? ask.role === coordinator.role && ask.repository === coordinator.repository
+    && ask.terminal === terminal && ask.terminalPid === coordinator.terminalPid && ask.terminalCreatedMs === coordinator.terminalCreatedMs
+    : ask.role !== 'coordinator');
+  const matches = (ask) => matchesSubject(ask) && (input.tool_name === 'AskUserQuestion'
+    ? ask.kind === 'question' && ask.toolName !== CODEX_QUESTION && isDeepStrictEqual(ask.questions, coordinator ? context.questions : asked.questions)
     : ask.kind === 'plan' && ask.plan === asked.plan);
   const open = (existsSync(store) ? readdirSync(store) : [])
     .filter((id) => !existsSync(join(store, id, 'end.json')))
@@ -258,7 +486,8 @@ async function endAsk(input, context) {
   const ask = open[0];
   if (ask) {
     const folder = join(store, ask.id);
-    writeAtomic(join(folder, 'end.json'), `${JSON.stringify(sentByPanel(ask, folder, toolInput, answers) ? DELIVERED : { reason: 'answered in the job\'s tab' })}\n`);
+    const reason = coordinator ? "answered in the Coordinator's tab" : "answered in the job's tab";
+    writeAtomic(join(folder, 'end.json'), `${JSON.stringify(sentByPanel(ask, folder, toolInput, answers) ? DELIVERED : { reason })}\n`);
   }
 }
 
@@ -276,12 +505,52 @@ function sentByPanel(ask, folder, toolInput, answers) {
 // --- Files ---------------------------------------------------------------------------------------------------------
 
 // The ask record in folder `id` of `store`, or undefined where it is missing, oversized or not an ask.
-function readAsk(store, id) {
+function readAsk(store, id, read = readCapped) {
   try {
-    const ask = JSON.parse(readCapped(join(store, id, 'ask.json'), ASK_MAX));
+    const ask = JSON.parse(read(join(store, id, 'ask.json'), ASK_MAX));
     return isRecord(ask) && ask.format === 1 && ask.id === id && Number.isFinite(ask.askedAt) ? ask : undefined;
   } catch {
     return undefined;
+  }
+}
+
+function terminalStore(env, terminal, codex = false) {
+  let home = resolve(env.HERDR_APP_HOME || join(homedir(), '.config', 'herdr-app'));
+  if (codex) {
+    try {
+      home = realpathSync(home);
+    } catch (error) {
+      // A missing home can be created after the usual physical path checks.
+      if (/** @type {NodeJS.ErrnoException} */ (error).code !== 'ENOENT') return undefined;
+    }
+  }
+  return join(home, 'data', 'fabraik-asks', terminal);
+}
+
+function codexEntry(path, { allowHardlink = false } = {}) {
+  const { root } = parse(path);
+  const entry = containedEntry(root, path.slice(root.length).split(sep));
+  if (!allowHardlink && entry.entry && entry.entry.nlink !== 1) throw new Error('the Codex question entry has another link');
+  return entry;
+}
+
+function readCodexFile(path, max) {
+  const { entry } = codexEntry(path);
+  if (!entry || entry.size > max) throw new Error('the Codex question entry is missing or oversized');
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  try {
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== entry.dev || opened.ino !== entry.ino) throw new Error('the Codex question entry changed');
+    const bytes = Buffer.alloc(entry.size + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const count = readSync(fd, bytes, length, bytes.length - length, null);
+      if (count === 0) return bytes.toString('utf8', 0, length);
+      length += count;
+    }
+    throw new Error('the Codex question entry is oversized');
+  } finally {
+    closeSync(fd);
   }
 }
 

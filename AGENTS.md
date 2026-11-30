@@ -14,31 +14,29 @@ A repository runs Claude Code, Codex or both. Its settings file names which unde
 names none runs both. Only the named runtimes' seats, hooks, skill copies and contract file are installed, so a
 sentence here, in a skill or in a charter about a runtime the repository does not run applies to nothing in it.
 
-Claude Code reads this file through `CLAUDE.md`, which adds its own notes; Codex reads it directly, invokes a skill as
-`$<name>` and prompts before a browser run where the repository supplies `.codex/rules/playwright.rules`. Skills are
-shared in `.agents/skills/` with a byte-identical copy in `.claude/skills/`, and the seats in `.claude/agents/` and
-`.codex/agents/` carry the same charters. The root checkout is the integration checkout: it stays on `main`, and
-nothing is edited, branched, or committed there; the git guard refuses the branching and committing half. Each job gets
-one worktree, never inside another job worktree, and all of the job's work happens there; the `resume` skill says where
-it lives and how the session enters it on each runtime.
+Claude Code reads this file through `CLAUDE.md`; Codex reads it directly, invokes a skill as `$<name>` and prompts
+before a browser run where the repository supplies `.codex/rules/playwright.rules`. Skills are shared in
+`.agents/skills/` with a byte-identical copy in `.claude/skills/`, and the seats in `.claude/agents/` and
+`.codex/agents/` carry the same charters. The root checkout is the integration checkout: it stays on `main`, and nothing
+is edited, branched, or committed there; the git guard refuses the branching and committing half. Each job gets one
+worktree, never inside another job worktree, and all of the job's work happens there; the `resume` skill says where it
+lives and how the session enters it on each runtime.
 
 Before applying any bundled PostgreSQL example, read [docs/POSTGRES-EXAMPLES.md](docs/POSTGRES-EXAMPLES.md) whole and apply its caveats.
 
 The session that talks to the owner coordinates: it plans the cards that need no architect, hands every edit to a
-builder seat, settles reviews, and delivers; it never builds. The one exception is a wording-only change, which the
-session edits itself: a change that touches no code, test, hook, guard or setting, and whose every replacement
-sentence the reviewed plan fixes word for word before any edit. Residual judgment that would make a handoff
-unreliable is resolved in the plan or the slice is split smaller. In every session, job or not, discovery wider
-than a couple of files goes to the `explorer` seat, so its conclusion reaches the main thread and its file dumps do
-not. On Claude Code, `architect`, `oracle` and `security-reviewer` may send bounded missing discovery only to
-`explorer`, await its completed findings and then exercise their own judgment. On Codex, the coordinating session
-completes that discovery before dispatching those seats. The costliest Claude model, Fable, is reached only through
-the `oracle` seat, and the costliest Codex model, Astra, only through the
-`architect`, `oracle` and `security-reviewer` seats; the session and the builders run below that tier, each
-builder at the model its seat file sets. Every subagent is one of the named seats above, dispatched by its seat
-name; a generic, default or unnamed role is never dispatched.
-
-A session waits on a helper or a command as the `resume` Waiting rule under "5. Build" says.
+builder seat, settles reviews, and delivers; it never builds, except two changes it makes itself. One is wording-only: a
+change that touches no code, test, hook, guard or setting, and whose every replacement sentence the reviewed plan fixes
+word for word before any edit. The other is mechanical as the `builder-lite` charter defines it, touches only files the
+session has already read in this job, and is proven by one run of the slice's check; a failed run or a `strict-tdd`
+claim sends the slice to a builder seat through the usual handoff. Residual judgment that would make a handoff
+unreliable is resolved in the plan or the slice is split smaller. The session sends its own discovery wider than a
+couple of files to `explorer`. On both runtimes, `architect`, `oracle`, `security-reviewer`, `reviewer` and
+`reviewer-supplemental` send their own bounded discovery only to `explorer`, await its completed findings privately and
+exercise their own judgment. By default only `oracle` reaches the costliest Claude model, Fable, and only `architect`,
+`oracle` and `security-reviewer` the costliest Codex model, Astra, with the session and builders below them; the owner's
+instruction or settings file overrides it. `shared-files` owns that and any opinion the owner asks for. Every subagent
+is a named seat above, dispatched by its seat name, never a generic, default or unnamed role.
 
 ## Codex model routing
 
@@ -46,8 +44,8 @@ For this project, `.codex/agents/*.toml` owns model and reasoning settings and s
 defaults. Read the selected role's settings and pass them explicitly when dispatching. `explorer` locates code;
 interpretation belongs to the planning or review roles. The `oracle` is the escalation seat and defaults to its
 configured effort; override to `max` only for a specifically justified escalation, stating the unresolved reasoning
-problem in the dispatch. Every other seat, on either runtime, is dispatched at its configured model and effort, never
-overridden. Keep task-specific routing choices out of the tracker.
+problem in the dispatch. Every other seat, on either runtime, is dispatched at its configured model and effort
+by default. Keep task-specific routing choices out of the tracker.
 
 ## Sources of truth
 
@@ -55,9 +53,8 @@ Planned work: the board card and its acceptance criteria (`node scripts/board.mj
 checks, never a prose status claim. In-flight work: a branch and its draft pull request. Durable constraints: this file,
 the scoped rules, and the standards and record documents indexed in [docs/README.md](docs/README.md). History: git, so
 an operating document is a current manual: no dates, backstory, stale counts or superseded status, and rationale only
-where it changes what the reader does. Explanation: [docs/AI-WORKFLOW.md](docs/AI-WORKFLOW.md) is the front page of the workflow pages, whose routing table
-links one page per topic; every topic page carries a summary, a mental model, how it works, where the rules live,
-failure modes and key files, and none of them owns a rule.
+where it changes what the reader does. Explanation: When the guides are installed, `docs/AI-WORKFLOW.md` is their front page
+and links one page per topic, none of which owns a rule.
 
 Every owner question opens with one plain sentence naming the card and what the agent was doing, then says plainly what
 happened, what to decide and the options, before any workflow vocabulary. It names each card or pull request by
@@ -94,7 +91,7 @@ Every rule this file does not hold in full has one home:
 | Guard and capability activation: the git guard and permission allow list a Claude Code session in a job worktree runs under, and activating a card or release that carries a guard with the capability it bounds | [`shared-files`](.agents/skills/shared-files/SKILL.md), "Guard and capability activation" |
 | The tracker and triage vocabulary the vendored skills expect | [docs/ISSUE-TRACKER.md](docs/ISSUE-TRACKER.md) |
 | What to ask the owner and what agents decide when `to-spec` or an interview for it shapes a specification: read before asking anything | [`to-tickets`](.agents/skills/to-tickets/SKILL.md), "Specification entry" |
-| The vendored skills' count, upstream repositories and commits | [docs/AI-WORKFLOW-runtimes.md](docs/AI-WORKFLOW-runtimes.md) |
+| The vendored skills' count, upstream repositories and commits | [shared-files](.agents/skills/shared-files/SKILL.md#vendored-skills-and-libraries) |
 | The documentation sweep and its day-after triage, when the Conventions table marks them active and the settings file does not hold `"docSweep": false` | [docs/DOC-SWEEP.md](docs/DOC-SWEEP.md) and [docs/SWEEP-TRIAGE.md](docs/SWEEP-TRIAGE.md) |
 | Writing or reviewing new human-facing documentation, unless the settings file holds `"docSweep": false` | [docs/DOCUMENTATION-STANDARD.md](docs/DOCUMENTATION-STANDARD.md) |
 | The weekly retro, in a repository whose `docs/ISSUE-TRACKER.md` records it | [docs/WEEKLY-RETRO.md](docs/WEEKLY-RETRO.md) |
@@ -162,10 +159,10 @@ answer gate two names, while the version it names is still the one waiting.
 
 ## Compact instructions
 
-Keep the approved plan's location, the card's acceptance criteria, the worklog and builder handoff template paths, the
-current slice and its state, the evidence still owed, and, word for word, each owner approval with its question and each
-standing owner instruction. Drop discovery output: file listings, search results and file contents, which can be read
-again.
+Keep the approved plan's path, the card's acceptance criteria, the worklog and builder handoff template paths, the
+current slice's state, the review and repair round counts, the evidence still owed, and, word for word, each owner
+approval with its question and each standing owner instruction. Drop file listings, search results and file contents,
+which can be reread.
 
 ## Coding standards and the executed test bar
 
@@ -217,8 +214,9 @@ and leaves an identical one as it is, or by an update to a named release of the 
 verified manifest. An adopter's copy of a shared file differs from the canonical bytes only in the value of a seat's
 model, effort or turn-limit line that the adopter's own committed seat settings file names. An adopter carries no file
 of a runtime its settings file does not name, of the external review add-on unless that file turns it on, of the Herdr
-add-on unless that file turns it on, or of the documentation sweep's shared files where that file turns it off, and a
-file at one of those paths is refused like a changed byte. A shared change reaches adopters when the owner publishes a
+add-on unless that file turns it on, of the documentation sweep's shared files where that file turns it off, or of the seven guides
+`docs/AI-WORKFLOW{,-board,-enforcement,-evidence,-job,-runtimes,-seats}.md` where `workflowGuides` is `false`.
+A file at any such path is refused like a changed byte. A shared change reaches adopters when the owner publishes a
 release and each adopter applies it on an update card; an urgent fix is authored in the canonical repository, released,
 and applied on the owner's decision.
 

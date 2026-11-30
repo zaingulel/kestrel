@@ -327,5 +327,4 @@ never an empty snapshot. The read-only snapshot grants no write authority or per
 
 - [Setup](#setup) connects an Azure DevOps project before the first card.
 - [The resume skill](../.agents/skills/resume/SKILL.md) picks a card and starts its job.
-- [The board](AI-WORKFLOW-board.md) explains what each column means and how the board tools read and move cards.
-- [The issue tracker page](ISSUE-TRACKER.md) names the repository's tracker and how an issue joins the board.
+- [The issue tracker page](ISSUE-TRACKER.md) names the tracker and where its board mappings are configured.

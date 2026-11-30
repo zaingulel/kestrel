@@ -29,10 +29,10 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { main as runLog } from '../run-log.mjs';
-import { fixtureShell } from './posix-shell.mjs';
+import { fixtureShell, withoutHostNpm } from './posix-shell.mjs';
 
 const HOOK = resolve(dirname(fileURLToPath(import.meta.url)), '../../.githooks/pre-push');
 const REUSE_BRIDGE_SOURCE = "\n  import { pathToFileURL } from \"node:url\";\n  const { reusableLocalChecks } = await import(pathToFileURL(process.argv[2]).href);\n  const value = reusableLocalChecks({ allowDirty: process.argv[3] === \"dirty\" });\n  if (!(value.head === null || (typeof value.head === \"string\" && /^[0-9a-f]{40}$/.test(value.head))) ||\n      typeof value.lint !== \"boolean\" || typeof value.scripts !== \"boolean\") process.exit(2);\n  console.log(`${value.head ?? \"unknown\"} ${value.lint ? \"yes\" : \"no\"} ${value.scripts ? \"yes\" : \"no\"}`);\n";
@@ -40,16 +40,6 @@ const NO_SHELL = 'a POSIX shell is required: install Git for Windows';
 
 const SHELL = fixtureShell();
 const HAS_GIT_LFS = Boolean(SHELL) && spawnSync(/** @type {string} */ (SHELL), ['-c', 'command -v git-lfs']).status === 0;
-
-// Git Bash spells the variable PATH, so on Windows the host's real npm.cmd would meet the stand-in process runner;
-// the shared environment drops those folders.
-function withoutHostNpm(env) {
-  if (process.platform !== 'win32') return env;
-  const key = Object.keys(env).find((name) => name.toUpperCase() === 'PATH');
-  if (key === undefined) return env;
-  const kept = env[key].split(delimiter).filter((dir) => !['npm.cmd', 'npx.cmd'].some((name) => existsSync(join(dir.replace(/^"(.*)"$/, '$1'), name))));
-  return { ...env, [key]: kept.join(delimiter) };
-}
 
 function executable(path, source) {
   writeFileSync(path, source);

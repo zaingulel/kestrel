@@ -782,23 +782,40 @@ export function managedPath(path) {
   return typeof path === 'string' && isAbsolute(path) && normalize(path) === path && !CONTROL.test(path);
 }
 
+export function readManagedRecord(path, options) {
+  return readManagedRecordSnapshot(path, options).value;
+}
+
 // Windows has no owner ids or file modes to compare, so `platform` win32 skips those two checks here and in isCanonicalLeadFolder.
-export function readManagedRecord(path, { limit = 16 * 1024, platform = process.platform } = {}) {
+export function readManagedRecordSnapshot(path, { limit = 16 * 1024, platform = process.platform } = {}) {
   const posix = platform !== 'win32';
-  const privateFile = (entry) => entry.isFile() && entry.nlink === 1 && (!posix || entry.uid === /** @type {() => number} */ (process.getuid)())
-    && (!posix || (entry.mode & 0o7777) === 0o600) && entry.size <= limit;
-  const entry = lstatSync(path);
+  const privateFile = (entry) => entry.isFile() && entry.nlink === 1n && (!posix || entry.uid === BigInt(/** @type {() => number} */ (process.getuid)()))
+    && (!posix || (entry.mode & 0o7777n) === 0o600n) && entry.size <= limit;
+  const entry = lstatSync(path, { bigint: true });
   if (!privateFile(entry)) throw new Error('invalid private managed record');
-  const file = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  let file;
   try {
-    const opened = fstatSync(file);
-    if (!privateFile(opened) || opened.dev !== entry.dev || opened.ino !== entry.ino) throw new Error('managed record identity changed');
-    const bytes = Buffer.alloc(opened.size + 1);
-    const length = readSync(file, bytes, 0, bytes.length, 0);
-    if (length !== opened.size) throw new Error('managed record changed during read');
-    return JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, length)));
+    file = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const opened = fstatSync(file, { bigint: true });
+    const { dev, ino } = opened;
+    if (!privateFile(opened) || dev !== entry.dev || ino !== entry.ino) throw new Error('managed record identity changed');
+    const size = Number(opened.size);
+    const buffer = Buffer.alloc(size + 1);
+    const length = readSync(file, buffer, 0, buffer.length, 0);
+    if (length !== size) throw new Error('managed record changed during read');
+    const named = lstatSync(path, { bigint: true });
+    if (!privateFile(named) || named.dev !== dev || named.ino !== ino || named.size !== opened.size) {
+      throw new Error('managed record identity changed');
+    }
+    const bytes = buffer.subarray(0, length);
+    const value = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
+    return { value, bytes, dev, ino };
+  } catch (error) {
+    // Callers treat ENOENT as absence only when the initial lookup finds no record.
+    if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') throw new Error('managed record identity changed');
+    throw error;
   } finally {
-    closeSync(file);
+    if (file !== undefined) closeSync(file);
   }
 }
 

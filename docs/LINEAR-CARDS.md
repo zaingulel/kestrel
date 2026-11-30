@@ -323,5 +323,4 @@ Linear's words. The message names no cap, so neither does `create`.
 
 - [Team setup](#team-setup) prepares the Linear team before the first card.
 - [The resume skill](../.agents/skills/resume/SKILL.md) picks a card and starts its job.
-- [The board](AI-WORKFLOW-board.md) explains what each column means and how the board tools read and move cards.
-- [The issue tracker page](ISSUE-TRACKER.md) names the repository's tracker and how an issue joins the board.
+- [The issue tracker page](ISSUE-TRACKER.md) names the tracker and where its board mappings are configured.

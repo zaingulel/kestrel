@@ -20,50 +20,8 @@ This file is part of the `resume` skill: a section number or quoted heading in i
   for the clean committed head sent to review under the **Receipt reuse** rule in
   [references/deliver.md](deliver.md).
 - **Chronology audit.** Before dispatching the review, and again before the re-review that follows a `strict-tdd`
-  review repair, audit each `strict-tdd` claim's worklog, stage commit and diff for the red and the coordinator
-  validation "5. Build" requires. A record whose red receipt selected exactly the frozen identities and whose
-  validation verdict was recorded before implementation dispatch is complete. Any other gap is settled by its kind:
-
-  | Chronology gap | What the record shows | Who settles it |
-  |---|---|---|
-  | Paperwork slip | The four conditions below hold, but the validation verdict was recorded after implementation dispatch or not at all | The coordinating session |
-  | Selection slip | The four conditions below hold, but the red run selected tests beyond the frozen identities | The coordinating session |
-  | Test-order gap settled on proof | Code before red: implementation for the claim existed before its frozen tests logged their red, or the record cannot show which came first, and a valid executed mutation proves those tests | The coordinating session |
-  | Test-order gap with no possible break | Code before red where no mutation of that code can be made | The owner |
-
-  The four conditions: the test-only stage held evidence changes only, shown by a validation verdict recorded before
-  implementation dispatch or by the stage commit's diff; its red receipt was logged in that stage, and no earlier
-  receipt shows a frozen identity passing with the same frozen assertions under the same validated contract, since a
-  pass before the stage strengthened those assertions, or under a contract since revised, shows nothing about order; the
-  stage report shows the red its handoff named: each frozen identity run and failing for the claimed reason, or the run
-  stopped by exactly the absence failure the plan declared; and the frozen identities and assertions are unchanged
-  since, except through a recorded revised contract. A gap that is both slips is settled as both. Each of these is code
-  before red: implementation built in the same handoff as its test, or before it; red obtained by removing, reverting or
-  stashing implementation; a red run that left out a frozen identity, other than by stopping at the absence failure the
-  plan declared, or failed for a reason neither qualifying nor declared; and a review repair whose new test passed on
-  the reviewed tree when the behaviour it covers is absent at the job base. An `existing behaviour` test is never
-  a chronology gap and never an owner question: a review repair's new test that passes on the reviewed tree is one
-  when its behaviour is present at the job base, and it takes the `evidence-required` route with its executed
-  mutation.
-
-  To settle a slip, record in the worklog, marked as made at this audit, the evidence each condition rests on: the
-  stage commit where its diff shows the stage held evidence changes only, or the validation verdict recorded before
-  implementation dispatch and the red receipt it accepted where that is the proof; the quoted red receipt line; and
-  the check of the frozen contract. For a paperwork slip that record is also its validation verdict. Name the slip
-  with that evidence on the claim's row of the pull request body's Test receipts. A selection slip's red discharges no
-  discrimination proof: the claim takes the executed mutation `docs/TESTING-STRATEGY.md` names. A test-order gap settles
-  on proof: cite that mutation where its receipts still hold for the frozen tests and their code, or have it run as that
-  strategy says. A late test without that proof goes back for it, and one a mutation leaves green goes to a builder
-  under a revised test contract; neither reaches the owner. Name the gap with its receipts on the claim's Test receipts
-  row as a test-order gap settled on proof. No mutation can be made only when no change to the code in the job worktree
-  makes the focused test fail by its own assertion and pass once restored: the code lies outside the worktree, or every
-  break stops the test running. Only that gap goes to the owner before review, to decide only whether to accept the
-  claim without its red run; its discrimination proof stays under the strategy's alternative or stop rule, and the
-  protected-invariant mutation still applies. Follow `AGENTS.md`'s Owner gates and Compact instructions: record the gap
-  and accepted scope, quoting the exact question and owner approval verbatim. Reuse that acceptance only within the
-  session that obtained it and its exact scope, following those gates after compaction; do not repeatedly ask about the
-  same accepted gap there. A fresh session cannot infer approval from an earlier session, worklog or memory. A new claim
-  or gap outside that acceptance needs its own decision.
+  review repair, audit each `strict-tdd` claim as **Chronology audit** in
+  [references/strict-construction.md](strict-construction.md) says, read whole first.
 - Before dispatching the review, file every card the acceptance criteria require, in this repository or another, as
   the `to-tickets` skill says. A card that can only be filed after the merge, such as one that must cite the merge
   commit, is named under **Not done** in the pull request body as closeout's to file.
@@ -164,15 +122,15 @@ This file is part of the `resume` skill: a section number or quoted heading in i
   commit is the diff the `sign-off` tier reviews, whatever the gate says of its paths.
 - `security-reviewer` only when a change widens a surface in the Surfaces table's `security review` row; in a release
   update only an adopter part counts, as **Release update in an adopting repository** below says. Every
-  `security-reviewer` dispatch names its result file, `.claude/worklog/<branch>-security-review.md`. For missing
-  locations, its Claude charter permits only bounded `explorer` discovery, completed before its own trust judgment.
+  Claude Code dispatch names `.claude/worklog/<branch>-security-review.md`. On Codex, use the [specialist route](codex.md#4-plan)
+  and save its reply there. The seat owns bounded location lookups.
 - Under `## Merge Danger`, the pull request body records both answers and why: a line beginning `Undo:` that reads
   `easy` or `hard` with one sentence of reason, a line beginning `Reach:` that reads `narrow` or `wide` with one
   sentence of reason, and one sentence more where the gate's exit or the guard rule set the tier. For a mixed change
   the two lines give the answers of the part that set the tier, each reason names that part, and one sentence more
   says what the other parts take; where two parts take the same heaviest tier, either is the part named. An external
   review not requested, on tier grounds or because the add-on is off, is neither `UNAVAILABLE` nor a clean review.
-- For paired dispatches, wait for the `cross-review` barrier before settling findings. Deduplicate and prove or refute
+- **Repair.** For paired dispatches, wait for the `cross-review` barrier before settling findings. Deduplicate and prove or refute
   the findings. Fix each true finding by the cheapest valid fix it names. A true finding whose every fix costs more than it is worth goes to the owner as a plain-language decision, and the owner may set it aside as deferred; a finding is dismissed,
   with a reason, only when it is false. Then one repair pass, by the same reviewer with its context intact or by the
   session. That pass is given the last reviewed commit, the repair's head commit and the behaviours the repair can
@@ -180,7 +138,7 @@ This file is part of the `resume` skill: a section number or quoted heading in i
   factual claim;
   no third full review follows the paired initial passes. Record the review in the pull request body's review line, in the format the Review section of
   [the pull request template](../../../../.github/pull_request_template.md) specifies.
-- When two repair-and-re-review cycles still produce true findings, new or repeated, judge them. Where most of those
+- **Repair stop.** When two repair-and-re-review cycles still produce true findings, new or repeated, judge them. Where most of those
   two cycles' true findings land on code, tests or a refusal the job added that the card's acceptance criteria do
   not name, and the smallest design without it still meets every acceptance criterion and keeps every required test and
   constraint, stop repairing, since more rounds build what the card never asked for: bring the owner that design,
@@ -191,26 +149,8 @@ This file is part of the `resume` skill: a section number or quoted heading in i
   fix each further true finding by the same repair and scoped re-check without asking, and bring the owner the
   choice only for one that would change the card's outcome, product meaning or a trade-off it rests on, such as one
   whose every fix costs more than it is worth. Findings are never ignored.
-- **Release update in an adopting repository.** A release update's own writes are the shared files and the manifest
-  it writes from the verified release, for `AGENTS.md` its shared region alone, with the seat values the seat
-  settings file names, the shared files it removes because the verified release no longer lists them, and the two
-  compaction settings of its bounded Codex configuration merge. Every other changed line is an adopter part,
-  reviewed as a part of a mixed change above: a change to the settings file or the seat settings file and the seat
-  values that change renders, a customer-owned file edit, any other difference in `.codex/config.toml`, an edit the
-  update merged into included, and any hand step. A setting that turns a runtime or add-on on or off is an adopter
-  part judged as the adopter's choice, while the files it brings or removes are released shared files like the
-  rest. A plain release update has no adopter part. This rule holds only for an update to the installed release or
-  a newer one; any other move is reviewed as an ordinary change. The two questions and the guard rule choose the
-  tier as for any change, and the review judges the update's integrity and each adopter part. A change inside the
-  released shared files carries the canonical repository's evidence, given when it merged there: no plan or review
-  derives a claim from it or asks for its red run, mutation or other proof, and no step asks the owner how to prove
-  it. The pull request body gives the update's receipt, exit 0; a receipt of `check` at the final head, with the
-  drift line of that run quoted beside it, whose drift category is healthy and whose recorded release is the one
-  the card names, whatever its other categories report; the receipts of the repository's own checks; each adopter
-  part; and a link to the canonical repository's notes of each release applied, which link the pull request of each
-  change. A true finding inside a released shared file is fixed only in the canonical repository the manifest
-  names: it is filed there as `to-tickets` step 6 says and named under **Not done**, and whether it holds the update
-  is settled as for any true finding above.
+- **Release update in an adopting repository.** Read [references/release-update.md](release-update.md) whole
+  before planning, choosing the tier of, or reviewing a release update in an adopting repository.
 
 ## 7. Push authorisation (owner gate two)
 

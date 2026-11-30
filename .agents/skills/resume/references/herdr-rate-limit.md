@@ -13,10 +13,12 @@ rate limit was exceeded, it waits one minute, as GitHub directs, the first time 
 refusal it tells the owner with the command's own error, never repeats that read, and still waits one minute.
 
 It waits by setting its alarm to that time, or acts at once as at the alarm's note where the time is at or before now.
-Until the alarm's note it reads and writes nothing on GitHub, and this comes before the reads that **Sleeping** and
-**Moments to read the board** in [herdr-lead.md](herdr-lead.md) and [herdr-stopped-job.md](herdr-stopped-job.md) call
-for: at a wake or a turn end it reads only its jobs through Herdr, and it tells the owner who speaks meanwhile that
-GitHub reads wait. At the note it repeats the refused read and carries on, unless it told the owner of that refusal: it
-then sends no GitHub read on its own, at that note or any later wake, `cards` and `unfinished` included, until the owner
-says to carry on. A command that may have written before its refusal, such as `board-claim`, is not repeated: it follows
+The pause takes precedence over board reads in **Sleeping**, **Moments to read the board** and
+[herdr-stopped-job.md](herdr-stopped-job.md). Until the alarm's note, send no GitHub API reads or writes. Read job state
+through Herdr and tell the owner who speaks meanwhile that GitHub API reads wait. During a pause for a GitHub API refusal, on each wake reconcile independently verified merges
+through Herdr, then run the [root check](herdr-lead.md#root-check) once. Its existing Git fetch is permitted in this case.
+Stop before work selection. A Git transport rate-limit refusal also pauses the root check under the same retry rule.
+At the note it repeats the refused read and carries on, unless it told the owner of that refusal: it then sends no
+GitHub API read on its own, at that note or any later wake, `cards` and `unfinished` included, until the owner says
+to carry on. A command that may have written before its refusal, such as `board-claim`, is not repeated: it follows
 that command's own read-back and recovery instructions.

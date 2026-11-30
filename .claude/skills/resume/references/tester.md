@@ -8,10 +8,10 @@ This file is part of the `resume` skill: a section number or quoted heading in i
 - A job changes code unless every file it changes is documentation. Once a slice that adds or changes tests is
   committed, dispatch the `tester` seat naming the job worktree, the job branch, the slice's commit, each behaviour the
   slice added or changed, and the exact focused test command and test count its handoff named.
-- The tester's copy is the one thing a job writes outside its .claude/worklog/ folder: a system temporary folder keeps
-  the copy's own processes away from the job's files, branch and worklog. Write the tester's report, its receipt lines
-  included, into the job's worklog. Where the report does not confirm the folder was deleted, delete it under closeout's
-  Disposable job cleanup.
+- Create a private clone folder in the job's ignored .claude/worklog/. Use `mktemp -d` in system temp outside
+  Git checkouts to make a private temporary folder. Record both absolute paths in the worklog before dispatch
+  and give them to the tester. Write its report and receipts in the worklog. If cleanup is unconfirmed, settle
+  the recorded temporary folder first, then the clone folder, under closeout's Disposable job cleanup.
 - A behaviour the tester reports `green` goes back to a builder as a true review finding does, unless the session
   refutes it by running the break itself, before any review dispatch: a `strict-tdd` claim through the review-repair
   route of [strict-construction.md](strict-construction.md). The tester then runs once more on the repaired behaviours;

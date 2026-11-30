@@ -67,9 +67,25 @@ merge report and the queue say where only a merge's route decides: a Herdr job m
 with no leading zeros. It is settled when `raised` equals `fixed` plus `dismissed` plus `deferred` and `deferred` is 0,
 so a true finding left unfixed waits; the add-on's counts must also nest as the template says, or the work waits.
 A declaration of how the review ran holds `check` except for a valid
-[Codex primary fallback](review-routes.md#codex-primary-fallback). Before publication, the saved declaration suffices
-for the review part of `check`. When judging an open pull request, a fallback in either copy requires the same valid
-declaration in both the saved write-up and published body. A missing or different declaration holds `check`.
+[Codex primary fallback](review-routes.md#codex-primary-fallback). For the `code` tier, the saved declaration suffices
+for the review part of `check` before publication. When judging an open pull request, a fallback in either copy
+requires the same valid declaration in both the saved write-up and published body. A missing or different
+fallback declaration holds `check`.
+
+For the `sign-off` fallback, the board judgement and owner queue use the saved write-up, the job worktree's
+current `HEAD` and validated fetched `main` settings. Those settings determine which form applies. Use the
+[owner-skip form](review-routes.md#sign-off-fallback-with-an-owner-skip) with the add-on enabled and the
+[six-field form](review-routes.md#sign-off-fallback-with-the-add-on-off) with the add-on off. At ready and merge, both the
+ordinary and pinned pull request routes require matching visible declarations and the full current reviewed commit
+in both copies. With the add-on off, the visible six-field review line must also match. The guard refuses unreadable
+encoding in otherwise qualifying evidence. A missing, stale, malformed or mismatched claim holds delivery. The
+exception clears only the reviewer part of `check` on the pull request route. Direct squash delivery keeps the
+ordinary `check` hold, and all independent holds still apply.
+
+The historical merge report reads the settings at the merge commit's first parent. A recorded wait or an independently
+established hold that applies on every route keeps its outcome. An otherwise eligible published sign-off fallback
+reads `unread` when the report cannot establish both matching saved proof and the reviewed pull request head at delivery.
+
 `Untested:` names only the checks that will not have run when the pull request
 merges: a check the repository's testing strategy records the required `test` check as running is left out, and any
 other check not run is named there and holds the work. A write-up missing its `Failed:` line, its `Untested:` line, an
