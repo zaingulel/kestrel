@@ -1,9 +1,8 @@
 # Kestrel testing strategy
 
 This document owns two questions: which evidence a claim needs, and the executed bar that evidence must
-clear. The `resume` skill owns the mechanics (when each check runs and how its result is recorded),
-[CODING-STANDARDS.md](CODING-STANDARDS.md) owns how the code itself is written, and
-[AI-WORKFLOW.md](AI-WORKFLOW.md) owns the teaching narrative. On a conflict, the mechanics authorities win
+clear. The `resume` skill owns the mechanics (when each check runs and how its result is recorded), and
+[CODING-STANDARDS.md](CODING-STANDARDS.md) owns how the code itself is written. On a conflict, the mechanics authorities win
 on mechanics and this document wins on evidence selection and the executed bar. This document is the one
 authority for the executed test bar and the fail-loud invocation rule.
 
