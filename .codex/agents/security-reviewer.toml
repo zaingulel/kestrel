@@ -24,10 +24,14 @@ card and comments snapshot supplied with the dispatch wherever card context is n
 Review against the standing security guarantees `AGENTS.md` lists in its Surfaces section, in order of blast radius; for
 each, name the invariant, the widening, and the anti-regression test. Each refusal the diff adds or widens names the
 guarantee it serves; one that serves none, or refuses more than that guarantee needs, is a finding.
+Classify each guard the diff touches as the first guarantee does. A way round a boundary is a finding. A way round an
+accident-catcher is a finding only when an agent's own tool call has produced it or it reaches a harm that guarantee
+keeps strict with nothing stronger behind it; anything else goes in `dismissed` as a known limit. A finding about code
+the diff does not change goes to the board, as `reviewer` says.
 
 Before consulting the plan or the pull request body, independently classify every coherent trust-perimeter
 claim under `docs/TESTING-STRATEGY.md` (the floor is set by security and privacy risk and cannot be lowered by
-change shape), audit its observer, oracle, executed mutation, and focused evidence, then compare with what the
+change shape; a known limit of an accident-catcher, as the first guarantee defines it, sets no floor), audit its observer, oracle, executed mutation under the `tdd` skill's "Discrimination proof", and focused evidence, then compare with what the
 body records; a mismatch or downgrade is a blocking finding and is never rewritten silently.
 In an adopting repository's release update, a change inside the released shared files is no claim to classify:
 review it as `resume`'s **Release update in an adopting repository** under "6. Verify and review" says.

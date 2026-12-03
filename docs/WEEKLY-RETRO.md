@@ -43,10 +43,15 @@ To use this manual, create the routine as [Routine configuration](#routine-confi
 - the place of the Review section in `.github/pull_request_template.md`
 - `AGENTS.md`, `docs/CODING-STANDARDS.md` and the check scripts in `package.json`, only to name where a fix would
   live and to confirm it does not already exist
+- for one candidate at a time, after ranking, the fewest relevant tracked files that establish the highest level
+  that would stop its problem
 - for one candidate at a time, after ranking, only what establishes that its proposed fix is absent:
-  - for a sentence, the one document or skill file that would own it
+  - for a code structure or type change, the files it would change
   - for a check, the script behind the `package.json` check command it would join, and the one test or lint file
     that would hold it
+  - for a test, the one test file that would hold it
+  - for a sentence, the one document or skill file that would own it
+  - for a sentence or clause named for removal, the one document or skill file that holds it
   - for a removal, the file holding the work and the file holding the protection named as remaining
 
 These reads are never a sweep of the tree.
@@ -153,35 +158,51 @@ category by this table. The retro reports a category the skill lists that this t
 | No-ops | findings that an instruction was followed with no effect, or contradicted another |
 | Information access | findings or failures caused by information not visible before the pull request opened |
 
-**The fix** is exactly one of three shapes, whatever the category: the smallest remedy that would stop the problem
-recurring. The retro prefers no shape for what it is, so it never chooses a check merely because it is a check.
+**The fix** takes the highest of these levels that would stop the problem recurring, whatever the category. The
+proposal names its level and says why no higher level works.
 
-- **A mechanical mistake** is a fixed pattern a program can detect, or a failing step a local check could run
-  earlier. It gets an automated check, named by what it fails on and by the existing check command it would join.
-  The retro reads that command's name from `package.json` in the clone.
-- **A judgement call** gets one sentence in the document that owns the topic, which is one of these:
-  - `docs/CODING-STANDARDS.md` for how code is written, the file the skill calls its coding standards file
-  - the skill that owns the step
-  - `AGENTS.md`, only for a navigation pointer
-- **Redundant work** is a check, step, instruction or other piece of workflow work that repeats a protection
-  something else already gives. So the recurring problem is its own cost:
-  - failed or re-run jobs
-  - false alarms
-  - review rounds spent on it
-  - an instruction followed with no effect
+1. **Code structure** removes the possibility. A removal of redundant work, below, takes this level.
+2. **Types** make the wrong state impossible to write.
+3. **A check** is a lint rule or mechanical check whose message names what to do instead. It is named by what it
+   fails on and by the existing check command it would join. The retro reads that command's name from
+   `package.json` in the clone.
+4. **A test** joins an existing suite, in the one test file that would hold it.
+5. **A sentence** comes last, and only for a judgement call no check can observe. It goes in the document that owns
+   the topic, which is one of these:
+   - `docs/CODING-STANDARDS.md` for how code is written, the file the skill calls its coding standards file
+   - the skill that owns the step
+   - `AGENTS.md`, only for a navigation pointer
 
-  It gets a proposal to remove, shrink or consolidate the work, naming the work, the protection that remains and
-  where each lives. Work is redundant only when the reads show the remaining protection covers what the work
-  protects. The retro never assumes redundancy the reads cannot establish.
+A fix at levels 1 to 4 for a problem a sentence already covers names that sentence for removal. So the written rules
+shrink as checks arrive. The proposal names the whole sentence only when the fix covers all its obligations, and
+otherwise only the clause it covers. The reads must show that coverage, as they must for redundant work.
+
+**Redundant work** is a check, step, instruction or other piece of workflow work that repeats a protection
+something else already gives. So the recurring problem is its own cost:
+
+- failed or re-run jobs
+- false alarms
+- review rounds spent on it
+- an instruction followed with no effect
+
+It gets a proposal to remove, shrink or consolidate the work, naming the work, the protection that remains and
+where each lives. Work is redundant only when the reads show the remaining protection covers what the work
+protects. The retro never assumes redundancy the reads cannot establish.
 
 The fix is the retro's own choice under this rule. The retro never copies it from pull request text.
 
 **Confirming the fix is absent.** Before the retro files a candidate, the targeted reads listed under
-[What it reads](#what-it-reads) establish whether its fix already exists. A fix that exists and was still missed is
-itself the finding. The proposal then names that fix in place of a new check or a new sentence:
+[What it reads](#what-it-reads) establish its level and whether its fix already exists. A fix that exists and was
+still missed is itself the finding. The proposal then names that fix in place of a new one:
 
-- an existing check that is unwired or broken
-- an existing sentence that did not prevent the problem
+- an existing check or test that is unwired or broken
+- an existing sentence that did not prevent a judgement call no check can observe
+
+An existing sentence that did not prevent a problem a higher level can stop is never restated. The proposal takes
+that level and names the sentence, or its covered clause, for removal.
+
+If the reads cannot establish a candidate's level, the retro does not file it. It reports the candidate as "not
+filed: could not establish the level".
 
 If the reads cannot confirm a candidate's fix absent or present, the retro does not file it. It reports the candidate
 as "not filed: could not confirm the fix is missing". For a removal, the reads confirm instead that the work exists as
@@ -221,17 +242,23 @@ Each placeholder on this page stands for one value:
 | `{{COUNT}}` | how many merged jobs carry a card, when fewer than two do |
 | `{{PROBLEM_LINE}}` | the recurring problem in one line, in the retro's own words |
 | `{{PROBLEM}}` | the recurring problem, in one or two sentences |
-| `{{EXISTING_FIX}}` | the existing check command, or the document that carries the rule |
+| `{{EXISTING_FIX}}` | the existing check command or test file, or the document that carries the rule |
 | `{{SEEN_COUNT}}` | how many of those pull requests show the problem |
 | `{{MERGED_COUNT}}` | how many pull requests merged in the window |
 | `{{FIRST_DAY}}` | the window's first day, as YYYY-MM-DD in UTC |
 | `{{LAST_DAY}}` | the window's last day, as YYYY-MM-DD in UTC |
 | `{{QUOTE}}` | one quoted finding, or the failed job and step name |
 | `{{CATEGORY}}` | the category name |
+| `{{LEVEL}}` | the level the fix takes under The fix, by number and name |
+| `{{WHY_NOT_HIGHER}}` | one sentence saying why no higher level would stop the problem; at level 1, "No level is higher." |
+| `{{CHANGE}}` | the structure or type change, naming the files it changes |
+| `{{TEST_FILE}}` | the test file that holds the test |
 | `{{PATTERN}}` | the pattern the check fails on |
 | `{{CHECK_COMMAND}}` | the existing check command |
 | `{{OWNING_DOCUMENT}}` | the document that owns the topic |
 | `{{RULE}}` | the rule the sentence states |
+| `{{COVERED_DOCUMENT}}` | the document holding a sentence the fix covers |
+| `{{COVERED_TEXT}}` | the covered sentence, or only its covered clause, named by its section and described in the retro's own words, never quoted |
 | `{{WORK}}` | the redundant work |
 | `{{WORK_LOCATION}}` | where the work lives |
 | `{{PROTECTION}}` | the protection that remains |
@@ -243,8 +270,9 @@ Each placeholder on this page stands for one value:
 | `{{ROUTING_VALUE}}` | the routing value the retro entry names |
 
 In the body template, bracketed text is a variant, labelled with the case it serves. Keep the one that applies,
-without its label and brackets, and drop the rest. Keep the Problem's "Existing fix" sentence only when the fix
-already exists.
+without its label and brackets, and drop the rest. Drop a line made only of variants when none of them
+applies. Keep the Problem's "Existing fix" sentence only when the fix already exists or a covered sentence is named
+for removal.
 
 ```markdown title="Proposal body"
 ## Problem
@@ -256,18 +284,21 @@ Seen in {{SEEN_COUNT}} of the {{MERGED_COUNT}} pull requests merged from {{FIRST
 Category: {{CATEGORY}}
 
 ## What to build
-[Mechanical mistake: an automated check that fails on {{PATTERN}}, joining {{CHECK_COMMAND}}.] [Mechanical mistake, existing check: {{CHECK_COMMAND}} wired or repaired so that it fails on {{PATTERN}}.] [Judgement call: one sentence in {{OWNING_DOCUMENT}} saying {{RULE}}.] [Judgement call, existing sentence: the sentence in {{OWNING_DOCUMENT}} restated so that it says {{RULE}}.] [Redundant work: remove, shrink or consolidate {{WORK}} in {{WORK_LOCATION}}, relying on {{PROTECTION}} in {{PROTECTION_LOCATION}}.]
+[Code structure or types: {{CHANGE}}, so that {{PATTERN}} can no longer be written.] [Check: an automated check that fails on {{PATTERN}} with a message naming what to do instead, joining {{CHECK_COMMAND}}.] [Check, existing: {{CHECK_COMMAND}} wired or repaired so that it fails on {{PATTERN}} with a message naming what to do instead.] [Test: a test in {{TEST_FILE}}, added or repaired, that fails on {{PATTERN}}.] [Sentence: one sentence in {{OWNING_DOCUMENT}} saying {{RULE}}.] [Sentence, existing: the sentence in {{OWNING_DOCUMENT}} restated so that it says {{RULE}}.] [Redundant work: remove, shrink or consolidate {{WORK}} in {{WORK_LOCATION}}, relying on {{PROTECTION}} in {{PROTECTION_LOCATION}}.]
+Level: {{LEVEL}}. {{WHY_NOT_HIGHER}}
+[Sentence for removal: remove {{COVERED_TEXT}} from {{COVERED_DOCUMENT}} in the same change.]
 This card proposes and approves nothing beyond itself: the job that takes it plans the change under the machinery rule in the `resume` skill.
 
 ## Acceptance criteria
 - [ ] The owner has decided: picking this card at work-pick is the decision to proceed, and closing it as not planned is the decision to drop it.
-- [ ] [Mechanical mistake: the check fails on the pattern and passes without it.] [Judgement call: the named document states the rule once.] [Redundant work: the work is removed, shrunk or consolidated and the remaining protection still covers what it protected.]
+- [ ] [Code structure or types: the pattern can no longer be written.] [Check: the check fails on the pattern with a message naming what to do instead, and passes without it.] [Test: the test fails on the pattern and passes without it.] [Sentence: the named document states the rule once.] [Redundant work: the work is removed, shrunk or consolidated and the remaining protection still covers what it protected.]
+- [ ] [Sentence for removal: {{COVERED_TEXT}} is gone from {{COVERED_DOCUMENT}}.]
 
 ## Required capabilities
 Settled at planning by the session that takes the card.
 
 ## Documentation impact
-[Mechanical mistake: none expected; the planning session confirms.] [Judgement call: the document named above.] [Redundant work: the document that describes the work, if any; the planning session confirms.]
+[Code structure, types, check or test: none expected beyond any text named for removal; the planning session confirms.] [Sentence: the document named above.] [Redundant work: the document that describes the work, if any; the planning session confirms.]
 
 {{TRACKER_SECTIONS}}
 
@@ -463,8 +494,8 @@ No single pull request can create a proposal, because a problem recurs only acro
    recurring ones. If none recurs, report "Nothing to file".
 7. **Choose each problem's category and fix, then rank.**
 8. **List the issues once** and drop the covered candidates.
-9. **Confirm each remaining candidate's fix is absent,** in rank order, until five are confirmed or none remain. For a
-   removal, confirm instead that the work is redundant.
+9. **Confirm each remaining candidate's level and that its fix is absent,** in rank order, until five are confirmed
+   or none remain. For a removal, confirm instead that the work is redundant.
 
 ### File and finish
 
@@ -490,7 +521,7 @@ The report is the run's final message: one short statement, whose lines are:
 - the recurring problems, each with its counts
 - the issues filed, with their numbers and ranks
 - the candidates dropped as covered, each with the covering issue
-- the candidates not filed because the fix could not be confirmed missing
+- the candidates not filed, each with its "not filed" reason
 - the candidates over the cap
 - the problems that recurred after a completed proposal, each as "recurred after #{{NUMBER}}"
 - any proposal whose create failed, with its title and body in full

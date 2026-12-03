@@ -75,9 +75,14 @@ const SHA256 = /^[0-9a-f]{64}$/;
 const REPOSITORY = /^[^/\s]+\/[^/\s]+$/;
 const GITHUB_REMOTE = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([^/]+\/[^/]+?)(?:\.git)?$/;
 
+// The owner/name a remote URL, in https or ssh form, names on github.com, or null.
+export function githubRepositoryOf(url) {
+  return url?.match(GITHUB_REMOTE)?.[1] ?? null;
+}
+
 // Whether a remote URL, in https or ssh form, is github.com/<repository>.
 export function isGithubRepository(url, repository) {
-  return url?.match(GITHUB_REMOTE)?.[1].toLowerCase() === repository.toLowerCase();
+  return githubRepositoryOf(url)?.toLowerCase() === repository.toLowerCase();
 }
 
 export function checkManifestPath(path) {
@@ -209,7 +214,7 @@ export function honoursFileModes(root) {
 
 // null where the disk holds the executable bit; otherwise each indexed path's git mode, keyed by path, since a
 // checkout that does not honour file modes, as on Windows, keeps that bit only in the index.
-function indexModes(root) {
+export function indexModes(root) {
   if (honoursFileModes(root)) return null;
   const listing = git(root, 'ls-files', '-s', '-z');
   if (listing === null) throw new Error(`cannot read the index modes of ${root}, whose checkout does not honour file modes`);

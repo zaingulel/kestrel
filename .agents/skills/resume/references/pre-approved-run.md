@@ -30,8 +30,7 @@ read each whole too.
 
    No Claude Code run session starts a card session through `scripts/pre-approved-run.mjs`. A sidebar card session carries no deny rules, because they would
    refuse delivery, so the mark the git guard reads is its only bar. Codex retains its non-regressing job state:
-   missing files never reconstruct an earlier phase, and lost lifecycle history is unknown and held. Each card
-   session's probes are item 3 of [pre-approved-phase.md](pre-approved-phase.md).
+   missing files never reconstruct an earlier phase, and lost lifecycle history is unknown and held.
 5. **Selection and capacity.** Reconcile current jobs and retain each job's identity, file and resource reservations.
    A build waits only on an exclusive resource another
    job holds, on a closing job and on the holds below, and overlap with `main` and with other jobs is settled when each
@@ -166,7 +165,7 @@ read each whole too.
 
    A validated prepare, build or deliver stop prevents all new selection, preparation, build and delivery. Account
    already-started work once, retain stopped and unfinished reservations, and include the original reason in the one
-   normal end summary; a valid summary exits 0. A park remains per-job. Cancellation, missing guard witness, unsafe
+   normal end summary; a valid summary exits 0. A park remains per-job. Cancellation, unsafe
    unavailability or outcome-evidence or notification failure is a global safety stop: start no end model and exit 1.
 8. **The end** follows step 9's reporting: the run files no card, and the summary's **Suggested** list
    names every entry the card sessions offered as offered and not filed. Where the run went by card number because a `Ready` card's place was unknown, the summary says so in one line. **Built** also names each card the run
@@ -175,8 +174,8 @@ read each whole too.
 
    Before printing a successful summary or notifying a failed end, write the exclusive `end.outcome.json` with the six
    fields of step 7, the same `runStart`, `phase: end`, null `card` and `claimUrl`, and disposition `summarized`,
-   `failed` or `interrupted`; readers also accept retained historical `timed-out` records. `summarized` requires exit 0, both guard witnesses and nonblank `end.txt`;
-   it means only that a validated summary is available. Failure, missing witness or blank summary is `failed`;
+   `failed` or `interrupted`; readers also accept retained historical `timed-out` records. `summarized` requires exit 0 and nonblank `end.txt`;
+   it means only that a validated summary is available. Failure or blank summary is `failed`;
    interruption includes the cancellation uncertainty in the recorded reason. On success print the summary
    once without an extra notification. On failure or cancellation queue the results folder and the name `end` once and exit 1. If outcome
    storage fails, report it locally and attempt that same attention; the consumer reports unavailable evidence, without
@@ -185,22 +184,11 @@ read each whole too.
    prevent a session rewriting that local ref. A normal fetch makes a change of `waitForOwner` visible at the next launch or
    setting check, including ordinary work-pick and push and marked publication. Setting it to `always`, or marking a card `show-me-first`, does
    not cancel queued auto-merge; the owner turns that off separately.
-   The guard judges only a publish command written plainly. A push or a draft wrapped as, for example,
-   `env gh pr create`, `command git push`, `nohup git push`, `sh -c "..."`, a subshell or a brace group is not seen, nor
-   is one after a background `&`, since the guard does not split a command there. Ready and merge are refused in more
-   places, after a wrapper word, after a lone `&`, inside a substitution and after an assignment, but they too go unseen
-   in shapes the guard cannot read, for example inside a wrapper's string such as `sh -c 'gh pr ready 12'`, in a heredoc
-   fed to a shell or after a backslash-newline between their words; the comments of `scripts/lib/unsafe-git.mjs` name
-   every such shape. A command word quoted, partly quoted or escaped may also hide any of the four: a push whose `git`
-   or `push` is quoted or escaped, such as `"git" push` or `git "push"`, a draft whose `create` is quoted or whose `gh`
-   is escaped, such as `gh pr "create"` or `\gh pr create`, and a ready or merge such as `\gh pr merge` or `gh pr
-   "mer"ge`. Since a Claude Code card session carries no deny rules, no rule behind the guard refuses these
-   forms there: at most auto mode's classifier judges them, and it guarantees nothing. It judges those four delivery
-   forms alone: `gh pr edit --base`, `gh api` and every other GitHub write are not judged, and the git settings gh reads
-   to choose a draft's head, `@{push}`,
-   `branch.<branch>.pushRemote`, `remote.pushDefault`, `branch.<branch>.remote` and, under `push.default` upstream,
-   `branch.<branch>.merge`, and, when the branch's push target is not at HEAD or there is none, any remote whose
-   same-named branch is at HEAD, are not checked, though ready and merge refuse a pull request not from its own branch.
-   Neither guard hook entry sets a timeout, and a Claude Code hook that times out does not block. The write-up the guard
-   judges is one the run declares itself, as **What the guard checks** in [merge-on-evidence.md](merge-on-evidence.md)
-   says.
+   The guard judges only a publish command written plainly, as the head of `scripts/lib/unsafe-git.mjs` says. A wrapped
+   command, a substitution, a command after a background `&` and a quoted or escaped command word go unseen. A Claude
+   Code card session carries no deny rules, so no rule behind the guard refuses these forms there. At most auto mode's
+   classifier judges them, and it guarantees nothing. The guard judges the push, draft, ready and merge forms alone:
+   `gh pr edit --base`, `gh api` and every other GitHub write are not judged. The git settings gh reads to choose a
+   draft's head are not checked, and ready and merge admit any pull request in the repository. Neither guard hook
+   entry sets a timeout, and a Claude Code hook that times out does not block. The guard reads no write-up, except a
+   Herdr job's `Reviewed commit:` line, as **What the guard checks** in [merge-on-evidence.md](merge-on-evidence.md) says.

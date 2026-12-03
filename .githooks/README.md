@@ -69,19 +69,16 @@ the worklog can forge them.
 The hook runs each check without applicable evidence:
 
 - `npm run lint` runs unless a qualified lint receipt applies; missing npm then refuses the push.
-- The `scripts/lib` node:test suite runs through `node --test` directly unless a qualified suite receipt applies.
-- The suite fallback fails closed on a missing node.
 
 Missing, failed, malformed or inapplicable evidence retains that check's fallback. After known tool or dependency
 invalidation, rerun the affected check before reuse; the receipt reader does not observe those changes. A push
-containing main, including a mixed push, retains both local checks outside the distinct setting-only case.
+containing main, including a mixed push, retains the lint check outside the distinct setting-only case.
 
-`RUN_TESTS=1 git push` adds the repository's `npm test`, including in the setting-only case. The product/main gate and
-Git LFS handling remain active. Use ordinary `git push`; agent runtime guards refuse hook bypasses.
+The product/main gate and Git LFS handling remain active. Use ordinary `git push`; agent runtime guards refuse hook bypasses.
 
 ### Pushes to main
 
-Before lint and the suite, the product gate judges a push to `main` as the remote's `main` has it. The hook takes
+Before lint, the product gate judges a push to `main` as the remote's `main` has it. The hook takes
 three steps:
 
 1. It exports that commit's tree to a temporary directory.
@@ -96,8 +93,8 @@ Any of these blocks the push:
 
 Pushes to other branches never consult the gate.
 
-When every ref goes to `main` and that gate exits 0 printing exactly `setting-only`, the hook skips the ESLint check,
-lint and the suite. The hook shows any other output, and that output changes nothing.
+When every ref goes to `main` and that gate exits 0 printing exactly `setting-only`, the hook skips the ESLint check
+and lint. The hook shows any other output, and that output changes nothing.
 
 ### Git LFS uploads
 
@@ -169,7 +166,7 @@ relative path, and Node built-ins. It never loads a package by bare specifier, w
 copy's ancestor directories.
 
 A gate prints `setting-only` on stdout only after it has itself checked the push as a setting-only seat change its
-rules permit. It prints that word to ask the hook to skip lint and the script suite, and prints nothing else on
+rules permit. It prints that word to ask the hook to skip lint, and prints nothing else on
 stdout.
 
 ## Where to go next

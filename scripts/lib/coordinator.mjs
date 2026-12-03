@@ -14,18 +14,18 @@ import { basename, dirname, isAbsolute, join, normalize, posix as posixPath, rel
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { herdrCommand, jobTerminals, interpretTerminal, isLive, LAUNCH_PROGRAM, readRecord } from './board-claim.mjs';
-import { BOARD_OWNER, BOARD_REPOSITORY } from './board-config.mjs';
 import { moveCards } from './board-move.mjs';
-import { fetchBoard, fetchCardDetails, isClaim, isContentUnresolved, newestClaim, normalizeItem, pickable, sortForDisplay } from './board.mjs';
+import { CONFIGURED_BOARD, fetchBoard, fetchCardDetails, isClaim, isContentUnresolved, newestClaim, normalizeItem, pickable, sortForDisplay } from './board.mjs';
 import { classifyLsofStderr, parseLsof, parsePs, parseWorktreeList, pathRelation } from './closeout-cleanup.mjs';
 import { gitEnvironment } from './factory-sync.mjs';
+import { deliveryOriginSlug, projectKey } from './home-project.mjs';
 import { ghExec } from './gh-exec.mjs';
 import { checkLeadFile, lockLeadFile, openLeadFile } from './cap-lock.mjs';
 import { cardIneligibility, COMMIT_TEXT, originRepository, readCoordinator, readOrigin, showFirstAmong } from './merge-evidence.mjs';
 import { coordinatedWatchIsLive, defaultStateDir, platformProcessTable, SETTLE_AFTER_MS, watchRecordPath } from './merge-watch.mjs';
 import { activeCodexJobQuestion } from './owner-menu.mjs';
 import { insideWindowsProfile, isCanonicalLeadFolder, managedPath, readManagedRecord, readManagedRecordSnapshot, readyOnBoard } from './pre-approved-run.mjs';
-import { CODEX_MODELS, EFFORT_LEVELS, isRecord, LOCAL_HERDR_TERMINAL, MODEL_NAME, readSettingsHeader } from './runtimes.mjs';
+import { claudeSessionOf, CODEX_MODELS, coordinatorRuntimesOf, EFFORT_LEVELS, isRecord, jobRuntimeUnder, LOCAL_HERDR_TERMINAL, MODEL_NAME, readSettingsHeader } from './runtimes.mjs';
 import { cardRef } from './tracker.mjs';
 import { onReviewedMain, repairWorkflowSnapshot, selectWorkflowVersion, verifyJobPin, verifyWorkflowSnapshot, workflowDrift, workflowStore } from './workflow-pin.mjs';
 
@@ -36,6 +36,11 @@ export { herdrCommand };
 export const COORDINATOR_TAB = 'Coordinator';
 const TURNED_OFF = 'HERDR_OFF';
 
+// The coordinator runtime each Herdr foreground program name runs.
+export const COORDINATOR_PROGRAMS = new Map([['claude', 'claude'], ['codex', 'codex'], ['agy', 'antigravity']]);
+// The coordinator runtimes reached only at a Herdr status showing they can take a typed line.
+const STATUS_GATED = new Set(['codex', 'antigravity']);
+
 const coordinatorPrompt = (login) => `Coordinate this project from its Herdr space: read .agents/skills/resume/references/herdr-lead.md whole and follow its "Coordinator" section.\n${JSON.stringify({ login })}`;
 
 // What starts the coordinator for `login` on `runtime` with the `model` and `effort` of `coordinator`: the `NAME=value` words of its
@@ -43,6 +48,7 @@ const coordinatorPrompt = (login) => `Coordinate this project from its Herdr spa
 /** @param {string} runtime @param {{ model?: string, effort?: string }} coordinator @param {string} login */
 function coordinatorCommand(runtime, { model, effort }, login) {
   const prompt = coordinatorPrompt(login);
+  if (runtime === 'antigravity') return { environment: [], program: 'agy', args: ['--mode', 'auto', '--model', model, '--effort', effort, '-i', prompt] };
   return runtime === 'codex'
     ? { environment: ['FABRAIK_COORDINATED_COORDINATOR=1'], program: 'codex', args: ['--no-daemon', '--enable', 'default_mode_request_user_input', '--', prompt] }
     : { environment: [`ANTHROPIC_MODEL=${model}`, `CLAUDE_CODE_EFFORT_LEVEL=${effort}`, 'FABRAIK_COORDINATED_COORDINATOR=1'],
@@ -52,7 +58,7 @@ function coordinatorCommand(runtime, { model, effort }, login) {
 // Runs the coordinator in this terminal, as a Windows Coordinator tab does through `coordinator.mjs launch`: the prompt reaches the
 // runtime as one argument, past Herdr's PowerShell wrapping. Returns the runtime's exit status; 1, printed why, where it did not
 // run, and 1 where a signal ended it.
-/** @param {Record<string, any>} options */
+/** @param {Record<string, any>} options any because the options are the launcher's injected seams and settings, read by name. */
 export function launchCoordinator({ runtime, login, model, effort, env, spawn, print }) {
   const { environment, program, args } = coordinatorCommand(runtime, { model, effort }, login);
   return runWithEnvironment({ environment, program, args, env, spawn, print, refusal: 'Coordinator not started' });
@@ -107,7 +113,7 @@ const sameFolder = (folder, root, platform) => (platform === 'win32' ? win32.isA
 export const sameLaunchFolder = (folder, path, platform) => (platform === 'win32' ? typeof folder === 'string' && normalize(folder).toLowerCase() === path.toLowerCase() : folder === path);
 // Whether the Windows folder `folder` is `root` or inside it, compared as resolved paths with case folded.
 const insideFolder = (folder, root) => win32.isAbsolute(folder) && (win32.resolve(folder).toLowerCase() + '\\').startsWith(win32.resolve(root).toLowerCase().replace(/\\?$/, '\\'));
-/** @param {any[]} spaces @param {string} root @param {string} [platform] */
+/** @param {any[]} spaces @param {string} root @param {string} [platform] any because each space is Herdr's parsed JSON record. */
 const localProjectSpaces = (spaces, root, platform = process.platform) => spaces.filter(({ folder, machine }) => sameFolder(folder, root, platform) && machine === null);
 
 // The one local space whose folder is the project's root: `{ space }`, `{ space: undefined }` where there is none, or `{ code }`
@@ -214,7 +220,7 @@ export async function openCoordinator({ root, login, runtimeOverride, git, herdr
     return code === TURNED_OFF ? 3 : 1;
   }
   const runtime = runtimeOverride ?? coordinator.runtime;
-  if (!coordinator.installed.includes(runtime)) {
+  if (!coordinatorRuntimesOf(coordinator, coordinator.installed).includes(runtime)) {
     print(`Coordinator not opened: runtime ${runtime} is not installed in the project settings on fetched main.`);
     return 1;
   }
@@ -240,10 +246,11 @@ export async function openCoordinator({ root, login, runtimeOverride, git, herdr
         }
         if (!soleTab) await closeStoppedCoordinatorTab(herdrApp, tab.id);
       }
-      const { environment, program, args } = coordinatorCommand(runtime, coordinator, login);
+      const session = runtime === 'claude' ? claudeSessionOf(coordinator) : coordinator;
+      const { environment, program, args } = coordinatorCommand(runtime, session, login);
       const argv = JSON.stringify(windows
         ? [node, win32.join(root, 'scripts', 'coordinator.mjs'), 'launch', '--runtime', runtime, '--login', login,
-          ...(runtime === 'codex' ? [] : ['--model', coordinator.model, '--effort', coordinator.effort])]
+          ...(runtime === 'codex' ? [] : ['--model', session.model, '--effort', session.effort])]
         : [LAUNCH_PROGRAM, ...environment, program, ...args]);
       const spaceName = windows ? win32.basename(root) : basename(root);
       const opened = await herdrApp(space
@@ -272,8 +279,10 @@ export async function openCoordinator({ root, login, runtimeOverride, git, herdr
   }
 }
 
-// What the tracker tools take: the raw `gh` the reads run and where the command prints.
-/** @typedef {{ rawGh: (args: string[]) => string, print: (line: string) => void }} TrackerTools */
+// What the tracker tools take: the raw `gh` the reads run and where the command prints. `readBoard`, for a project a home
+// coordinates, reads that project's board identity through the gated `gh`, so a quota refusal there ends the command as any
+// other tracker read does; without it the tools read the configured board.
+/** @typedef {{ rawGh: (args: string[]) => string, print: (line: string) => void, readBoard?: (gh: (args: string[]) => string) => import('./board.mjs').BoardIdentity }} TrackerTools */
 
 // The exit a command takes where GitHub refused one of its tracker reads for quota.
 const HELD_EXIT = 6;
@@ -312,15 +321,15 @@ function trackerGate(rawGh) {
 
 // The startable Ready cards, `{ number, title }` in build order: the Ready cards the coordinator's own candidate rule takes on the
 // board's facts, `readyOnBoard`, that are no proposal, in the board's own order; or undefined, printed why, when the read
-// holds card content that did not resolve, so what is startable is unknown. One board read through the gated `gh`.
-/** @param {(args: string[]) => string} gh @param {(line: string) => void} print */
-function startableCards(gh, print) {
-  const board = fetchBoard(gh);
-  if (board.some(isContentUnresolved)) {
+// holds card content that did not resolve, so what is startable is unknown. One read of `board` through the gated `gh`.
+/** @param {(args: string[]) => string} gh @param {(line: string) => void} print @param {import('./board.mjs').BoardIdentity} [board] */
+function startableCards(gh, print, board) {
+  const rows = fetchBoard(gh, { board });
+  if (rows.some(isContentUnresolved)) {
     print('The board read holds unresolved card content, so the startable Ready cards are unknown; ask again.');
     return undefined;
   }
-  return sortForDisplay(pickable(board)).map(normalizeItem).filter((card) => readyOnBoard(card) && !cardIneligibility(card))
+  return sortForDisplay(pickable(rows)).map(normalizeItem).filter((card) => readyOnBoard(card) && !cardIneligibility(card))
     .map(({ number, title }) => ({ number, title }));
 }
 
@@ -331,7 +340,7 @@ export async function listCards({ print, ...tracker }) {
   const gate = trackerGate(tracker.rawGh);
   let cards;
   try {
-    cards = startableCards(gate.gh, print);
+    cards = startableCards(gate.gh, print, tracker.readBoard?.(gate.gh));
   } catch (error) {
     const ended = gate.ended(print);
     if (ended === undefined) throw error;
@@ -360,11 +369,14 @@ const isPowerShellWrapper = ([program, noExit, command]) => win32.basename(progr
 // The Windows launcher puts the command verb immediately after the coordinator script.
 const isLaunchCommand = (argv, verb = 'launch') => Array.isArray(argv) && typeof argv[1] === 'string' && !argv[1].startsWith('-') && win32.basename(argv[1]).toLowerCase() === 'coordinator.mjs'
   && argv[2] === verb;
-/** @param {string} address @param {any} record @param {string} [platform] */
+/** @param {string} address @param {any} record @param {string} [platform] any because the record is Herdr's parsed JSON terminal record. */
 function interpretCoordinatorTerminal(address, record, platform = process.platform) {
   if (record.state !== 'live' && record.state !== 'finished') throw new Error();
   const state = interpretTerminal(record, record.state === 'live');
   const foregroundName = record.foreground?.name;
+  // A status gated coordinator whose Herdr status names another program has no readable status, as a null one has none.
+  const own = COORDINATOR_PROGRAMS.get(foregroundName ?? '');
+  if (record.state === 'live' && own && STATUS_GATED.has(own) && typeof record.status?.app === 'string' && record.status.app !== own) state.status = undefined;
   if (record.state === 'live') {
     if (record.pid <= 0 || record.foreground.pid <= 0 || typeof foregroundName !== 'string' || !foregroundName || !record.argv[0]
       || !record.argv.every((arg) => typeof arg === 'string')) {
@@ -374,7 +386,7 @@ function interpretCoordinatorTerminal(address, record, platform = process.platfo
     if (platform === 'win32' && isPowerShellWrapper(record.argv)) {
       // Running is only Node on this project's launch command in the wrapper's foreground; another program the shell started is neither a coordinator nor a stopped tab.
       if (state.running ? foregroundName !== 'node.exe' || !isLaunchCommand(record.foreground.argv) : (foregroundName !== 'powershell.exe' || record.foreground.pid !== record.pid || record.status !== null)) throw new Error();
-    } else if (foregroundName !== 'claude' && foregroundName !== 'codex' && program !== LAUNCH_PROGRAM) {
+    } else if (!COORDINATOR_PROGRAMS.has(foregroundName) && program !== LAUNCH_PROGRAM) {
       if (!INTERACTIVE_SHELLS.has(interactiveShellName(program))) throw new Error();
       if (!state.running) {
         // Herdr keeps the launch arguments after its wrapper execs an interactive shell at the same PID.
@@ -385,8 +397,9 @@ function interpretCoordinatorTerminal(address, record, platform = process.platfo
     }
   }
   const launched = platform === 'win32' && state.running && isPowerShellWrapper(record.argv) ? record.foreground.argv[record.foreground.argv.indexOf('--runtime') + 1] : undefined;
+  // A live coordinator program runs even as the terminal's own process, as a directly started agy is.
   return { address, state: record.state, foregroundName, pid: record.pid, createdMs: record.created_ms,
-    ...(launched && { runtime: launched }), ...state };
+    ...(launched && { runtime: launched }), ...state, ...(record.state === 'live' && COORDINATOR_PROGRAMS.has(foregroundName) && { running: true }) };
 }
 
 /** @param {HerdrCommand} hc @param {string} address @param {string} [platform] */
@@ -414,23 +427,29 @@ function coordinatorTabAddresses(tab) {
   return addresses;
 }
 
-// The project space, its Coordinator tab (undefined where there is none) and the tab's terminals, each `{ address, state, running,
-// foregroundName, status, pid, createdMs }` as `hc get` reads it, or throws, naming the cause, when the space holds more than one Coordinator tab,
-// a tab or terminal identity is ambiguous, or a record cannot prove that the terminal is running or stopped on `platform`.
-/** @param {{ root: string, herdrApp: HerdrCommand, hc: HerdrCommand, platform?: string }} options */
-export async function coordinatorTerminals({ root, herdrApp, hc, platform = process.platform }) {
+// The project space, the Coordinator tab of the coordinator's space (undefined where there is none) and the tab's terminals, each
+// `{ address, state, running, foregroundName, status, pid, createdMs }` as `hc get` reads it, or throws, naming the cause, when
+// either space is ambiguous, the coordinator's space holds more than one Coordinator tab, a tab or terminal identity is ambiguous,
+// or a record cannot prove that the terminal is running or stopped on `platform`. The coordinator's space is the one whose
+// folder is `coordinatorRoot`: the project's own unless a home coordinates the project at `root`, whose space still holds its tabs.
+/** @param {{ root: string, coordinatorRoot?: string, herdrApp: HerdrCommand, hc: HerdrCommand, platform?: string }} options */
+export async function coordinatorTerminals({ root, coordinatorRoot = root, herdrApp, hc, platform = process.platform }) {
   const spaces = await listSpaces(herdrApp);
-  const here = localProjectSpaces(spaces, root, platform);
-  if (here.length > 1) throw new Error(manySpaces(here, root));
-  const [space] = here;
-  const tabs = space?.tabs.filter(({ name }) => name === COORDINATOR_TAB) ?? [];
+  const soleSpace = (folder) => {
+    const here = localProjectSpaces(spaces, folder, platform);
+    if (here.length > 1) throw new Error(manySpaces(here, folder));
+    return here[0];
+  };
+  const coordinatorSpace = soleSpace(coordinatorRoot);
+  const space = coordinatorRoot === root ? coordinatorSpace : soleSpace(root);
+  const tabs = coordinatorSpace?.tabs.filter(({ name }) => name === COORDINATOR_TAB) ?? [];
   if (tabs.length > 1) {
-    throw new Error(`herdr-app ls lists ${tabs.length} ${COORDINATOR_TAB} tabs (${tabs.map(({ id }) => id).join(', ')}) in space ${space.id}; close all but one`);
+    throw new Error(`herdr-app ls lists ${tabs.length} ${COORDINATOR_TAB} tabs (${tabs.map(({ id }) => id).join(', ')}) in space ${coordinatorSpace.id}; close all but one`);
   }
   const [tab] = tabs;
   if (!tab) return { space, tab, terminals: [] };
   if (!tab.id || spaces.flatMap(({ tabs }) => tabs).filter(({ id }) => id === tab.id).length !== 1) {
-    throw new Error(`herdr-app ls lists an ambiguous ${COORDINATOR_TAB} tab identity in space ${space.id}`);
+    throw new Error(`herdr-app ls lists an ambiguous ${COORDINATOR_TAB} tab identity in space ${coordinatorSpace.id}`);
   }
   const terminals = [];
   for (const address of coordinatorTabAddresses(tab)) {
@@ -442,8 +461,9 @@ export async function coordinatorTerminals({ root, herdrApp, hc, platform = proc
 const WAKE_LINE = 'A card moved to Ready.';
 const JOB_QUESTION_WAKE = 'A job is waiting for an answer in the queue.';
 
-// What a running terminal is: its runtime where it runs under the Windows launcher and Herdr reports its status, else its foreground.
-const programOf = ({ runtime, status, foregroundName }) => runtime && status != null ? runtime : foregroundName;
+// What a running terminal is: its runtime where it runs under the Windows launcher and Herdr reports its status, else the
+// runtime its foreground runs, else its foreground.
+const programOf = ({ runtime, status, foregroundName }) => runtime && status != null ? runtime : COORDINATOR_PROGRAMS.get(foregroundName) ?? foregroundName;
 
 // A job question wakes the sole receptive live Coordinator. The Ready notice keeps its existing Claude preference.
 // Exit 0 sent; 4 no suitable target, with the reason printed; 1 a Herdr reply could not be read or the send failed.
@@ -457,18 +477,18 @@ export async function wakeCoordinator({ root, herdrApp, hc, print, platform = pr
   }
   const running = found.terminals.filter(({ state, running }) => state === 'live' && running);
   const claudes = running.filter((terminal) => programOf(terminal) === 'claude');
-  const codex = claudes.length === 0 ? running.find((terminal) => programOf(terminal) === 'codex') : undefined;
-  if ((jobQuestion || codex) && running.length > 1) {
+  const gated = claudes.length === 0 ? running.find((terminal) => STATUS_GATED.has(programOf(terminal))) : undefined;
+  if ((jobQuestion || gated) && running.length > 1) {
     print('The coordinator is not woken: more than one terminal is running in the Coordinator tab, so the target is ambiguous.');
     return 4;
   }
 
   let target = claudes.find(({ status }) => (jobQuestion ? ['idle', 'done', 'working'].includes(status) : status !== 'blocked'));
-  if (codex && ['idle', 'done', 'working'].includes(codex.status)) target = codex;
+  if (gated && ['idle', 'done', 'working'].includes(gated.status)) target = gated;
   if (!target) {
-    const blocked = claudes[0] ?? (codex?.status === 'blocked' ? codex : undefined);
+    const blocked = claudes[0] ?? (gated?.status === 'blocked' ? gated : undefined);
     if (blocked) print(`The coordinator ${blocked.address} is asking the owner; it reads the board once the owner has answered.`);
-    else if (codex?.status !== undefined) print(`The coordinator ${codex.address} is not woken: its status is ${JSON.stringify(codex.status)}.`);
+    else if (gated?.status !== undefined) print(`The coordinator ${gated.address} is not woken: its status is ${JSON.stringify(gated.status)}.`);
     else if (running.length > 0) print('The coordinator is still starting; it reads the board at its start.');
     else print(`No coordinator is running Claude in ${found.tab ? `the ${COORDINATOR_TAB} tab ${found.tab.id}` : `a ${COORDINATOR_TAB} tab`}; open it with coordinator.mjs open.`);
     return 4;
@@ -483,7 +503,7 @@ export async function wakeCoordinator({ root, herdrApp, hc, print, platform = pr
 }
 
 // Sends the queue panel's answer `line` to the project's one receptive coordinator: the only terminal running in the
-// Coordinator tab, where it is Claude Code not asking the owner or Codex that is idle or done, a Windows coordinator
+// Coordinator tab, where it is Claude Code not asking the owner or Codex or Antigravity that is idle or done, a Windows coordinator
 // running under the launcher read by its runtime once Herdr reports its status. Any other tab sends nothing; an answer
 // never reaches a guessed or busy terminal. The caller's `hc` runs without HC_TERMINAL_ID, so the
 // line arrives bare, as the coordinator takes the panel's answer. Resolves `{ code, message }`, the message one line:
@@ -506,9 +526,9 @@ export async function relayToCoordinator({ root, herdrApp, hc, line, platform = 
   const [target] = running;
   const program = programOf(target);
   const receptive = program === 'claude' ? target.status !== 'blocked'
-    : program === 'codex' && ['idle', 'done'].includes(target.status);
+    : STATUS_GATED.has(program) && ['idle', 'done'].includes(target.status);
   if (!receptive) {
-    const why = program === 'claude' || program === 'codex' ? `its status is ${JSON.stringify(target.status ?? null)}` : 'it is still starting';
+    const why = program === 'claude' || STATUS_GATED.has(program) ? `its status is ${JSON.stringify(target.status ?? null)}` : 'it is still starting';
     return { code: 4, message: `the answer is not sent: the coordinator ${target.address} cannot take it now, as ${why}; answer in your coordinator chat` };
   }
   const sent = await hc(['send', target.address, line]);
@@ -638,15 +658,16 @@ async function removeForwarder(hc, address, print) {
 }
 
 // Starts forwardNotes for coordinator `parent` as its notifying hc child in tab `job notes` of the project's space, only while a
-// job of space that an earlier coordinator started is live. Finished forwarders of another coordinator are removed first.
+// job of space that an earlier coordinator started is live. A home coordinating the project at `root` from `coordinatorRoot` runs
+// its own copy from the home, under a name carrying the project's key, so each enrolled project has its own forwarder. Finished forwarders of another coordinator are removed first.
 // With no such job it removes this coordinator's finished forwarders that exited 0, then closes, by id, only the tabs the
 // `herdr.tab` labels of the forwarders it removed name, so a tab it did not make keeps running.
 // Exit 0 started and showing `forward-ready`, already running, or nothing to forward; 1 where `parent` is not a local Herdr
-// terminal (before any change) or the sole running Claude or Codex Coordinator, a read or change fails, this coordinator's
+// terminal (before any change) or the sole running Claude, Codex or Antigravity Coordinator, a read or change fails, this coordinator's
 // forwarder stopped with a failure (printed with its last line and kept for reading, none started), or the started watch shows
 // no `forward-ready` within 50 reads 100 ms apart (left visible).
-/** @param {{ root: string, herdrApp: HerdrCommand, hc: HerdrCommand, parent: string | undefined, print: (line: string) => void }} options */
-export async function startForwarder({ root, herdrApp, hc, parent, print }) {
+/** @param {{ root: string, coordinatorRoot?: string, herdrApp: HerdrCommand, hc: HerdrCommand, parent: string | undefined, print: (line: string) => void }} options */
+export async function startForwarder({ root, coordinatorRoot = root, herdrApp, hc, parent, print }) {
   // The parent is typed into the watch's command line, so only an address Herdr gives passes.
   if (!parent || !LOCAL_HERDR_TERMINAL.test(parent)) {
     print('Job notes not started: HC_TERMINAL_ID names no coordinator terminal.');
@@ -659,7 +680,7 @@ export async function startForwarder({ root, herdrApp, hc, parent, print }) {
     return 1;
   }
   try {
-    const { currentSpace } = await soleCoordinator({ root, herdrApp, hc, space: space.id, parent });
+    const { currentSpace } = await soleCoordinator({ root, coordinatorRoot, herdrApp, hc, space: space.id, parent });
     const forwarders = await forwarderRecords(hc, space.id);
     const removedTabs = new Set();
     for (const { address, state, parent: owner, tab } of forwarders) {
@@ -696,9 +717,10 @@ export async function startForwarder({ root, herdrApp, hc, parent, print }) {
     }
 
     const { tab, helpPane } = await openHelpTab({ root, herdrApp, space: space.id, tabs: currentSpace.tabs, tabName: NOTES_TAB });
-    const launched = await hc(['run', '--bg', '--parent', parent, '--name', `${parent}-notes`, '--cwd', root,
+    const name = coordinatorRoot === root ? `${parent}-notes` : `${parent}-notes-${projectKey(root)}`;
+    const launched = await hc(['run', '--bg', '--parent', parent, '--name', name, '--cwd', coordinatorRoot,
       '--label', `herdr.space=${space.id}`, '--label', `herdr.tab=${tab.id}`, '--label', 'fabraik.role=forwarder', '--label', `fabraik.space=${space.id}`,
-      '--json', '--', process.execPath, join(root, 'scripts', 'coordinator.mjs'), 'forward-watch', '--coordinator', parent, '--space', space.id]);
+      '--json', '--', process.execPath, join(coordinatorRoot, 'scripts', 'coordinator.mjs'), 'forward-watch', '--coordinator', parent, '--space', space.id]);
     if (launched.code !== 0) throw new Error(`hc run failed: ${launched.stderr.trim() || `exit ${launched.code}`}`);
     const address = launchedAddress(launched, parent, 'hc run returned no distinct local forwarder terminal');
     if (helpPane) {
@@ -947,21 +969,21 @@ function unfinishedVerdicts({ root, sources, cards, details, running, hostname }
 // and the comments of each card found through the gated `gh`, and Herdr through `hc`. A card missing from the board read is
 // read from its issue: a closed one enters `cards` as closed, an open one throws in unfinishedVerdicts, and one whose issue cannot
 // be read throws here, naming the card and the cause; it throws, naming the cause, where any read fails.
-/** @param {{ root: string, git: (args: string[]) => string, gate: ReturnType<typeof trackerGate>, hc: HerdrCommand, space: string | undefined, hostname: string, only?: number, platform?: NodeJS.Platform, worktrees?: Map<number, string>, except?: string, stoppedWindowsLaunchers?: boolean }} reads */
-async function unfinishedJobs({ root, git, gate, hc, space, hostname, only, platform = process.platform,
+/** @param {{ root: string, git: (args: string[]) => string, gate: ReturnType<typeof trackerGate>, board?: import('./board.mjs').BoardIdentity, hc: HerdrCommand, space: string | undefined, hostname: string, only?: number, platform?: NodeJS.Platform, worktrees?: Map<number, string>, except?: string, stoppedWindowsLaunchers?: boolean }} reads */
+async function unfinishedJobs({ root, git, gate, board, hc, space, hostname, only, platform = process.platform,
   worktrees = registeredWorktrees(root, git, platform), except, stoppedWindowsLaunchers }) {
   const { gh } = gate;
   const sources = jobSources({ worktrees, git, gh });
   if (only !== undefined) for (const card of sources.keys()) if (card !== only) sources.delete(card);
   if (sources.size === 0) return [];
   const numbers = [...sources.keys()];
-  const cards = new Map(readOf('the board', () => fetchBoard(gh)).map(normalizeItem).map((card) => [card.number, card]));
+  const cards = new Map(readOf('the board', () => fetchBoard(gh, { board })).map(normalizeItem).map((card) => [card.number, card]));
   for (const card of numbers) {
     if (cards.has(card)) continue;
-    const { state } = readOf(`card ${cardRef(card)}'s issue`, () => JSON.parse(gh(['issue', 'view', String(card), '--repo', claimRepository, '--json', 'state'])));
+    const { state } = readOf(`card ${cardRef(card)}'s issue`, () => JSON.parse(gh(['issue', 'view', String(card), '--repo', claimRepository(board), '--json', 'state'])));
     if (state === 'CLOSED') cards.set(card, { state });
   }
-  const details = fetchCardDetails(gh, numbers);
+  const details = fetchCardDetails(gh, numbers, undefined, board);
   gate.check();
   const running = await runningTerminals({ hc, space, except, platform, stoppedWindowsLaunchers,
     worktrees: new Map([...sources].map(([card, { worktree }]) => [card, worktree])) });
@@ -981,7 +1003,7 @@ export async function listUnfinished({ root, herdrApp, hc, git, hostname, print,
   try {
     const here = localProjectSpaces(await listSpaces(herdrApp), root, platform);
     if (here.length > 1) throw new Error(manySpaces(here, root));
-    verdicts = await unfinishedJobs({ root, git, gate, hc, space: here[0]?.id, hostname, platform });
+    verdicts = await unfinishedJobs({ root, git, gate, board: tracker.readBoard?.(gate.gh), hc, space: here[0]?.id, hostname, platform });
   } catch (error) {
     const ended = gate.ended(print);
     if (ended !== undefined) return ended;
@@ -1241,27 +1263,27 @@ function boundCodexJob(native, receipt, options) {
   return binding;
 }
 
-const claimRepository = `${BOARD_OWNER}/${BOARD_REPOSITORY}`;
+// The issue repository of the cards on `board`.
+const claimRepository = (board = CONFIGURED_BOARD) => `${board.owner}/${board.repository}`;
 const nonempty = (value) => typeof value === 'string' && value.trim().length > 0;
 
-function readClaimState(gh, card) {
+function readClaimState(gh, card, board) {
   const { state, assignees, comments } = readOf('the claim card', () => JSON.parse(gh([
-    'issue', 'view', String(card), '--repo', claimRepository, '--json', 'state,assignees,comments',
+    'issue', 'view', String(card), '--repo', claimRepository(board), '--json', 'state,assignees,comments',
   ])));
   if (typeof state !== 'string' || !Array.isArray(assignees) || !assignees.every((entry) => nonempty(entry?.login))
     || !Array.isArray(comments) || !comments.every((entry) => typeof entry?.body === 'string')) {
     throw new Error('the card state, assignees or comments are incomplete');
   }
-  const rows = fetchBoard(gh);
+  const rows = fetchBoard(gh, { board });
   const cards = rows.filter(({ content }) => content?.number === card);
   if (cards.length !== 1 || !nonempty(cards[0].id) || rows.some(isContentUnresolved)) {
     throw new Error('the board does not show one unambiguous card');
   }
   const [item] = cards;
-  const board = { ...normalizeItem(item), id: item.id };
   const logins = assignees.map(({ login }) => login).sort();
   const index = comments.findLastIndex(({ body }) => isClaim(body));
-  return { state, board, logins, comments, claim: comments[index], position: index + 1 };
+  return { state, board: { ...normalizeItem(item), id: item.id }, logins, comments, claim: comments[index], position: index + 1 };
 }
 
 function claimStateEligible(read, status, login) {
@@ -1272,10 +1294,10 @@ function claimStateEligible(read, status, login) {
     && !comments.some(({ body }) => body.trimStart().startsWith('Needs owner:'));
 }
 
-function verifiedClaim(read, { card, runStart }, login) {
+function verifiedClaim(read, { card, runStart }, login, board) {
   if (!nonempty(login) || !claimStateEligible(read, 'In progress', login)) throw new Error('the card is not eligible for stale claim repair');
   const { claim, comments } = read;
-  const prefix = `https://github.com/${claimRepository}/issues/${card}#issuecomment-`;
+  const prefix = `https://github.com/${claimRepository(board)}/issues/${card}#issuecomment-`;
   const claimedAt = Date.parse(claim?.createdAt);
   if (!nonempty(claim?.id) || claim.author?.login !== login || !RUN_START.test(claim.createdAt)
     || !(claimedAt >= Date.parse(runStart)) || new Date(claimedAt).toISOString() !== claim.createdAt.replace('Z', '.000Z')
@@ -1319,19 +1341,19 @@ function repairedClaimState(read, before) {
   return claimStateEligible(read, 'Ready', undefined) && read.board.id === before.board.id && isDeepStrictEqual(read.claim, before.claim);
 }
 
-function repairClaim(gh, card, login, before, print) {
+function repairClaim(gh, card, login, before, print, board) {
   let step = 'remove the assignee';
   let writeFailure;
   try {
-    if (before.logins.length) gh(['issue', 'edit', String(card), '--repo', claimRepository, '--remove-assignee', login]);
+    if (before.logins.length) gh(['issue', 'edit', String(card), '--repo', claimRepository(board), '--remove-assignee', login]);
     step = 'move the card to Ready';
-    moveCards([{ issueNumber: card, statusName: 'Ready' }], gh);
+    moveCards([{ issueNumber: card, statusName: 'Ready' }], gh, undefined, board);
   } catch (error) {
     writeFailure = `could not confirm the attempt to ${step}: ${oneLine(/** @type {Error} */ (error).message)}`;
   }
   let readBack;
   try {
-    readBack = readClaimState(gh, card);
+    readBack = readClaimState(gh, card, board);
   } catch (error) {
     throw new Error(`${writeFailure ? `${writeFailure}; ` : ''}stale claim repair read-back failed: ${oneLine(/** @type {Error} */ (error).message)}`);
   }
@@ -1507,16 +1529,17 @@ function coordinatorSetting(git) {
 }
 
 // The project space as listed now, its sole running Coordinator terminal and that terminal's runtime, or a throw where
-// terminal `parent` is not the one running Claude or Codex Coordinator in space `space`.
-/** @param {{ root: string, herdrApp: HerdrCommand, hc: HerdrCommand, space: string, parent: string, platform?: string }} options */
-async function soleCoordinator({ root, herdrApp, hc, space, parent, platform = process.platform }) {
-  const { space: currentSpace, terminals } = await coordinatorTerminals({ root, herdrApp, hc, platform });
+// terminal `parent` is not the one running Claude, Codex or Antigravity Coordinator in the space of `coordinatorRoot` (see
+// coordinatorTerminals) or the project space is not `space`.
+/** @param {{ root: string, coordinatorRoot?: string, herdrApp: HerdrCommand, hc: HerdrCommand, space: string, parent: string, platform?: string }} options */
+async function soleCoordinator({ root, coordinatorRoot = root, herdrApp, hc, space, parent, platform = process.platform }) {
+  const { space: currentSpace, terminals } = await coordinatorTerminals({ root, coordinatorRoot, herdrApp, hc, platform });
   const running = terminals.filter((terminal) => terminal.running);
   const [coordinator] = running;
-  const runtime = coordinator?.runtime ?? coordinator?.foregroundName;
-  if (currentSpace?.id !== space || running.length !== 1 || (runtime !== 'claude' && runtime !== 'codex')
+  const runtime = coordinator?.runtime ?? COORDINATOR_PROGRAMS.get(coordinator?.foregroundName);
+  if (currentSpace?.id !== space || running.length !== 1 || ![...COORDINATOR_PROGRAMS.values()].includes(runtime)
     || coordinator.address !== parent) {
-    throw new Error(`HC_TERMINAL_ID ${parent} is not the sole running Claude or Codex Coordinator in space ${space}`);
+    throw new Error(`HC_TERMINAL_ID ${parent} is not the sole running Claude, Codex or Antigravity Coordinator in space ${space}`);
   }
   return { currentSpace, coordinator, runtime };
 }
@@ -1958,7 +1981,7 @@ function windowsManualWorktreeHolder(ops, terminals, folders, holders) {
   for (const [pid, path] of workingDirectories) {
     if (inside(canonical(path, 'directory'))) active.add(rows.get(pid).rootPid);
   }
-  return terminals.find(({ pid, cwd }) => !idle.has(pid) && (active.has(pid) || inside(canonical(cwd, 'directory'))))?.address;
+  return terminals.find(({ pid, cwd }) => !idle.has(pid) && (active.has(pid) || inside(launchFolder(cwd, (path) => canonical(path, 'directory'), win32))))?.address;
 }
 
 const MANUAL_PS_FIELDS = ['pid=', 'ppid=', 'pgid=', 'tpgid=', 'tty=', 'lstart='];
@@ -1971,6 +1994,22 @@ function manualDirectory(path) {
   const canonical = realpathSync(path);
   if (!lstatSync(canonical).isDirectory()) throw new Error();
   return canonical;
+}
+
+// A deleted launch folder, such as a removed job worktree, is judged by its nearest existing ancestor with the
+// missing part kept; any other resolution error still refuses.
+function launchFolder(path, resolve, paths) {
+  const missing = [];
+  for (let folder = path; ; folder = paths.dirname(folder)) {
+    try {
+      return paths.join(resolve(folder), ...missing);
+    } catch (error) {
+      if (/** @type {NodeJS.ErrnoException} */ (error).code !== 'ENOENT' || paths.dirname(folder) === folder) throw error;
+      // A dangling link or junction still exists as an entry, so it is no missing folder.
+      if (lstatSync(paths.join(paths.dirname(folder), paths.basename(folder)), { throwIfNoEntry: false })) throw error;
+      missing.unshift(paths.basename(folder));
+    }
+  }
 }
 
 const hasControllingTerminal = ({ tty }) => !/^\?+$/.test(tty);
@@ -2027,17 +2066,19 @@ function posixScope({ ops, terminals, holders, coordinatorPid, platform }) {
 /** @typedef {ReturnType<typeof posixScope>} PosixScope */
 /** @typedef {PosixScope['parents'][number]} NativeProcessRow */
 
-/** @param {ProcessHandle} handle @param {NativeProcessRow} row */
-function linuxGeneration(handle, row) {
+/** @param {ProcessHandle} handle @param {NativeProcessRow} row @param {boolean} mayExit */
+function linuxGeneration(handle, row, mayExit) {
   const stat = handle.readFile('stat', 16 * 1024).toString('utf8');
   const end = stat.lastIndexOf(') ');
   if (!stat.startsWith(`${row.pid} (`) || end < row.pid.length + 2) throw new Error();
   const fields = stat.slice(end + 2).trimEnd().split(' ');
   const [state, ppid, pgid, session, device, tpgid] = fields;
   const start = Number(fields[19]);
-  if (!state || /[ZXx]/.test(state) || ppid !== row.ppid || pgid !== row.pgid || tpgid !== row.tpgid
+  // An unreaped single-threaded member keeps its stat identity but has no cwd and nothing left running.
+  const exited = state === 'Z';
+  if (!state || /[Xx]/.test(state) || (exited && (!mayExit || fields[17] !== '1')) || ppid !== row.ppid || pgid !== row.pgid || tpgid !== row.tpgid
     || !positiveNumber(Number(session)) || !Number.isSafeInteger(Number(device)) || !positiveNumber(start)) throw new Error();
-  return { start, session, device };
+  return { start, session, device, exited };
 }
 
 /** @param {ProcessHandle} handle @param {string} field */
@@ -2089,14 +2130,16 @@ function darwinForegroundDirectories(ops, pids, folders) {
 function linuxScopeGenerations(scope, handles) {
   const rows = new Map([...scope.parents, ...scope.groups.flatMap(({ terminal, members }) => [terminal, ...members])].map((row) => [row.pid, row]));
   const generations = new Map();
+  const fixed = new Set([...scope.parents, ...scope.groups.map(({ terminal }) => terminal)].map(({ pid }) => pid));
   for (const [pid, row] of rows) {
     const handle = handles.get(pid);
     if (!handle) throw new Error();
-    generations.set(pid, linuxGeneration(handle, row));
+    generations.set(pid, linuxGeneration(handle, row, !fixed.has(pid)));
   }
   for (const { terminal, members } of scope.groups) {
     const root = generations.get(terminal.pid);
     if (root.session !== terminal.pid || Number(root.device) === 0 || generations.get(terminal.ppid).start > root.start
+      || members.every(({ pid }) => generations.get(pid).exited)
       || members.some(({ pid }) => {
         const member = generations.get(pid);
         return member.session !== root.session || member.device !== root.device || member.start < root.start;
@@ -2105,12 +2148,11 @@ function linuxScopeGenerations(scope, handles) {
   return generations;
 }
 
-/** @param {{ ops: ManualProcessOps, terminals: PosixTerminal[], folders: string[], platform: NodeJS.Platform, coordinatorPid: number, scope: PosixScope, currentScope: () => PosixScope }} options */
-function posixManualWorktreeHolder({ ops, terminals, folders, platform, coordinatorPid, scope, currentScope }) {
+/** @param {{ ops: ManualProcessOps, terminals: PosixTerminal[], folders: string[], platform: NodeJS.Platform, coordinatorPid: number, scope: PosixScope, currentScope: () => PosixScope, enterStage: (stage: string) => void }} options */
+function posixManualWorktreeHolder({ ops, terminals, folders, platform, coordinatorPid, scope, currentScope, enterStage }) {
   const linux = platform === 'linux';
   const groups = scope.groups.filter(({ terminal }) => Number(terminal.pid) !== coordinatorPid);
-  const possibleShells = groups.flatMap(({ terminal, members }) =>
-    terminal.pid === terminal.tpgid && members.length === 1 && members[0].pid === terminal.pid ? [terminal.pid] : []);
+  enterStage('working directories');
   const canonicalFolders = groups.length ? folders.map(manualDirectory) : [];
   const inWorktree = (path) => canonicalFolders.some((folder) => beneath(path, folder));
   const verifyScope = () => {
@@ -2118,6 +2160,9 @@ function posixManualWorktreeHolder({ ops, terminals, folders, platform, coordina
   };
   /** @type {Map<string, ProcessHandle>} */
   const handles = new Map();
+  /** @type {Set<string>} */
+  const exited = new Set();
+  const live = (members) => members.filter(({ pid }) => !exited.has(pid));
   const handle = (pid) => {
     const process = handles.get(pid);
     if (!process) throw new Error();
@@ -2125,6 +2170,7 @@ function posixManualWorktreeHolder({ ops, terminals, folders, platform, coordina
   };
   const sample = () => {
     if (linux) {
+      enterStage('terminal markers');
       const socket = ops.socket;
       if (!nonempty(socket)) throw new Error();
       for (const { address, pid } of terminals) {
@@ -2136,7 +2182,12 @@ function posixManualWorktreeHolder({ ops, terminals, folders, platform, coordina
       }
     }
     const idle = new Set();
+    const possibleShells = groups.flatMap(({ terminal, members }) => {
+      const running = live(members);
+      return terminal.pid === terminal.tpgid && running.length === 1 && running[0].pid === terminal.pid ? [terminal.pid] : [];
+    });
     if (possibleShells.length) {
+      enterStage('shell detection');
       if (!linux) verifyScope();
       const images = linux
         ? new Map(possibleShells.map((pid) => [pid, posixPath.basename(handle(pid).readLink('exe'))]))
@@ -2152,23 +2203,25 @@ function posixManualWorktreeHolder({ ops, terminals, folders, platform, coordina
       }
     }
     const active = groups.filter(({ terminal }) => !idle.has(terminal.pid));
-    const pids = active.flatMap(({ members }) => members.map(({ pid }) => pid));
+    const pids = active.flatMap(({ members }) => live(members).map(({ pid }) => pid));
+    enterStage('working directories');
     if (!linux && pids.length) verifyScope();
     const directories = linux
       ? new Map(pids.map((pid) => [pid, manualDirectory(handle(pid).readLink('cwd'))]))
       : pids.length ? darwinForegroundDirectories(ops, pids, [...folders, ...canonicalFolders]) : new Map();
     const launches = new Map();
     for (const { terminal, members } of active) {
-      if (!members.some(({ pid }) => inWorktree(directories.get(pid)))) {
+      if (!live(members).some(({ pid }) => inWorktree(directories.get(pid)))) {
         const launch = terminals.find(({ pid }) => String(pid) === terminal.pid);
         if (!launch) throw new Error();
-        launches.set(terminal.pid, manualDirectory(launch.cwd));
+        launches.set(terminal.pid, launchFolder(launch.cwd, manualDirectory, posixPath));
       }
     }
     return { idle, directories, launches };
   };
 
   try {
+    enterStage('process identity');
     if (linux) {
       const { openProcess } = ops;
       if (!openProcess) throw new Error();
@@ -2178,7 +2231,9 @@ function posixManualWorktreeHolder({ ops, terminals, folders, platform, coordina
       verifyScope();
     }
     const generations = linux ? linuxScopeGenerations(scope, handles) : undefined;
+    for (const [pid, generation] of generations ?? []) if (generation.exited) exited.add(pid);
     const verify = () => {
+      enterStage('process recheck');
       verifyScope();
       if (linux && !isDeepStrictEqual(generations, linuxScopeGenerations(scope, handles))) throw new Error();
     };
@@ -2186,9 +2241,10 @@ function posixManualWorktreeHolder({ ops, terminals, folders, platform, coordina
     verify();
     const second = sample();
     verify();
+    enterStage('sample comparison');
     if (!isDeepStrictEqual(first, second)) throw new Error();
     const holder = groups.find(({ terminal, members }) => !second.idle.has(terminal.pid)
-      && (members.some(({ pid }) => inWorktree(second.directories.get(pid))) || inWorktree(second.launches.get(terminal.pid))));
+      && (live(members).some(({ pid }) => inWorktree(second.directories.get(pid))) || inWorktree(second.launches.get(terminal.pid))));
     return holder && terminals.find(({ pid }) => String(pid) === holder.terminal.pid)?.address;
   } finally {
     for (const process of handles.values()) process.close();
@@ -2277,14 +2333,17 @@ async function rootJobActivity({ hc, space, worktrees, platform, coordinator }) 
 }
 
 // The caller has preflighted root ownership, operations, collisions, delivery artifacts and activation at these refs.
-/** @param {{ root: string, herdrApp: HerdrCommand, hc: HerdrCommand, parent?: string, capLock: <T>(work: () => Promise<T>) => Promise<T>, git: (args: string[]) => string, print: (line: string) => void, platform?: NodeJS.Platform, localOid: string, fetchedOid: string, manualProcessOps?: ManualProcessOps }} options */
-export async function followMain({ root, herdrApp, hc, parent, capLock, git, print, platform = process.platform, localOid, fetchedOid, manualProcessOps = nativeManualProcessOps }) {
+// A home updating the project at `root` passes its own root as `coordinatorRoot`, whose space holds the sole Coordinator.
+/** @param {{ root: string, coordinatorRoot?: string, herdrApp: HerdrCommand, hc: HerdrCommand, parent?: string, capLock: <T>(work: () => Promise<T>) => Promise<T>, git: (args: string[]) => string, print: (line: string) => void, platform?: NodeJS.Platform, localOid: string, fetchedOid: string, manualProcessOps?: ManualProcessOps, enrolledProjects?: () => { name: string, root: string }[] }} options */
+export async function followMain({ root, coordinatorRoot = root, herdrApp, hc, parent, capLock, git, print, platform = process.platform, localOid, fetchedOid, manualProcessOps = nativeManualProcessOps, enrolledProjects = () => [] }) {
   const report = (code, line) => {
     print(oneLine(line).slice(0, 300));
     return code;
   };
   if (!parent) return report(1, 'Root update unavailable: HC_TERMINAL_ID names no coordinator terminal.');
-  const terminalUnavailable = 'Root update unavailable: terminal worktree activity could not be verified.';
+  // Always a constant label, never an error's text, so no process detail reaches the report.
+  let stage = 'job inventory';
+  const terminalUnavailable = () => report(1, `Root update unavailable: terminal worktree activity could not be verified (stage: ${stage}).`);
   const inventoryFailure = 'Root update unavailable: the local Herdr project space could not be verified.';
   try {
     const { space, code } = await projectSpace({ root, herdrApp, platform, inventoryFailure, print: (line) => report(1, line) });
@@ -2301,13 +2360,29 @@ export async function followMain({ root, herdrApp, hc, parent, capLock, git, pri
         if (!details.has(address)) details.set(address, hc(args));
         return details.get(address);
       };
-      const sole = await soleCoordinator({ root, herdrApp, hc: observe, space: space.id, parent, platform }).catch(() => undefined);
+      const sole = await soleCoordinator({ root, coordinatorRoot, herdrApp, hc: observe, space: space.id, parent, platform }).catch(() => undefined);
       if (!sole) return report(1, 'Root update unavailable: the sole Coordinator could not be verified for this terminal.');
       const { coordinator } = sole;
       const worktrees = registeredWorktrees(root, git, platform);
       const initial = await rootJobActivity({ hc: observe, space: space.id, worktrees, platform }).catch(() => undefined);
-      if (!initial) return report(1, terminalUnavailable);
-      const { running, retained } = initial;
+      if (!initial) return terminalUnavailable();
+      // A coordinated project's jobs carry that project's space, so they hold this root through their own inventory.
+      let projectRunning;
+      let projectRetained;
+      const seenSpaces = new Set([space.id]);
+      for (const project of enrolledProjects()) {
+        const { space: projectSpaceOf, code: projectCode } = await projectSpace({ root: project.root, herdrApp, platform, inventoryFailure, print: (line) => report(1, line) });
+        if (projectCode !== undefined) return projectCode;
+        if (!projectSpaceOf) continue;
+        if (seenSpaces.has(projectSpaceOf.id)) return report(1, inventoryFailure);
+        seenSpaces.add(projectSpaceOf.id);
+        const activity = await rootJobActivity({ hc: observe, space: projectSpaceOf.id, worktrees: new Map(), platform }).catch(() => undefined);
+        if (!activity) return terminalUnavailable();
+        if (activity.running && !projectRunning) projectRunning = { name: project.name, address: activity.running };
+        projectRetained ??= activity.retained;
+      }
+      const { running } = initial;
+      const retained = initial.retained ?? projectRetained;
       const read = (...args) => git(args).trim();
       const hold = (reason) => report(7, `Root update held: ${reason}`);
       const holdTerminal = (address) => hold(`a live job or worktree holder is running in terminal ${address}.`);
@@ -2331,6 +2406,7 @@ export async function followMain({ root, herdrApp, hc, parent, capLock, git, pri
       if (status()) return hold('the root checkout is dirty.');
       if (localOid === fetchedOid) return report(0, `Root already current at ${localOid}.`);
       if (running) return holdTerminal(running);
+      if (projectRunning) return hold(`a live job of project ${projectRunning.name} is running in terminal ${projectRunning.address}.`);
 
       if (read('cat-file', '-t', fetchedOid) !== 'commit') throw new Error('fetched main does not name a commit');
       try {
@@ -2348,32 +2424,39 @@ export async function followMain({ root, herdrApp, hc, parent, capLock, git, pri
       if (retained && pinChanges()) return pinHold(retained);
 
       try {
+        stage = 'job inventory';
         const currentWorktrees = registeredWorktrees(root, git, platform);
         const current = await rootJobActivity({ hc, space: space.id, worktrees: currentWorktrees, platform, coordinator });
         if (current.running) return holdTerminal(current.running);
         if (!retained && current.retained && pinChanges()) return pinHold(current.retained);
         const folders = [...currentWorktrees.values()];
         if (platform === 'win32') {
+          stage = 'native process observation';
           const holder = current.manual.length && windowsManualWorktreeHolder(manualProcessOps, current.manual, folders, (await terminalHolders(hc)).map(({ pid }) => pid));
           if (holder) return holdTerminal(holder);
         } else if (folders.length) {
           if ((platform !== 'linux' && platform !== 'darwin')
             || !current.local.some(({ address }) => address === coordinator.address)) throw new Error();
+          stage = 'Herdr server list';
           const holders = await posixHolders(hc);
           const options = { ops: manualProcessOps, terminals: current.local, holders, coordinatorPid: coordinator.pid, platform };
           const currentScope = () => posixScope(options);
+          stage = 'process table';
           const scope = currentScope();
           if (platform === 'darwin') {
+            stage = 'job inventory';
             const confirmed = await rootJobActivity({ hc, space: space.id, worktrees: currentWorktrees, platform, coordinator });
             if (confirmed.running) return holdTerminal(confirmed.running);
             if (!retained && confirmed.retained && pinChanges()) return pinHold(confirmed.retained);
-            if (!isDeepStrictEqual(current.local, confirmed.local) || !isDeepStrictEqual(holders, await posixHolders(hc))) throw new Error();
+            if (!isDeepStrictEqual(current.local, confirmed.local)) throw new Error();
+            stage = 'Herdr server list';
+            if (!isDeepStrictEqual(holders, await posixHolders(hc))) throw new Error();
           }
-          const holder = posixManualWorktreeHolder({ ...options, folders, scope, currentScope });
+          const holder = posixManualWorktreeHolder({ ...options, folders, scope, currentScope, enterStage: (next) => { stage = next; } });
           if (holder) return platform === 'darwin' ? hold('a live worktree holder is running.') : holdTerminal(holder);
         }
       } catch {
-        return report(1, terminalUnavailable);
+        return terminalUnavailable();
       }
 
       // Native observation can outlast the early Git checks. Verify the branch closest to the write.
@@ -2460,7 +2543,7 @@ async function closeAdoptedHelpPane({ root, herdrApp, space, tab, tabName, helpP
 // read fails; a card with none needs a startable Ready card or a verified same-parent Codex stale claim. Under `capLock` it
 // counts running places, the live job terminals running that are not blocked on the owner, and refuses at `cap()` of them. It verifies the parent is the project's sole running Coordinator on an installed
 // runtime and rereads recorded jobs and registered worktree holders before choosing the runtime. A new job uses the
-// requested runtime, else its named model's runtime, else the live Coordinator's runtime. Existing jobs keep their runtime. A conflicting request refuses
+// requested runtime, else its named model's runtime, else the live Coordinator's runtime, except that under an Antigravity Coordinator a fresh job runs Claude Code (Codex where Claude Code is not installed) and a Claude job there uses Opus at medium (`jobRuntimeUnder`, `claudeSessionOf`). Existing jobs keep their runtime. A conflicting request refuses
 // before any mutation. Launching Codex requires a preflight and binding reader. An unreadable reply, record, cap or
 // lock refuses, naming its cause. Exit 0 started the session.
 // On `stopped` it continues that live terminal under the same cap check: it removes the `fabraik.stopped` label, then sends
@@ -2468,9 +2551,14 @@ async function closeAdoptedHelpPane({ root, herdrApp, space, tab, tabName, helpP
 // After a restart, Claude resumes the recorded session and removes the old records after the replacement's labels match.
 // Codex resumes the bound native thread, observes its replacement's own binding outside the cap lock, and reacquires it to
 // recheck eligibility and both records before removing the predecessor. Failed Codex proof leaves both records available.
-/** @param {TrackerTools & { root: string, card: number, login?: string, runtimeOverride?: 'claude' | 'codex', jobChoice?: { model: string, effort: string, runtime: 'claude' | 'codex' }, herdrApp: HerdrCommand, hc: HerdrCommand, parent: string | undefined, hostname: string, transcript: (session: string) => 'file' | 'link' | undefined, newSessionId: () => string, now: () => number, cap: () => number, capLock: <T>(work: () => Promise<T>) => Promise<T>, git: (args: string[]) => string, platform?: NodeJS.Platform, node?: string, checkCodexHooks?: (options: { root: string }) => CodexHookPreflight | Promise<CodexHookPreflight>, readCodexBinding?: (options: { root: string, address: string, wait: boolean }) => CodexBinding | null | Promise<CodexBinding | null>, readCodexClaimHistory?: (options: { root: string, threadId: string }, preflight: CodexHookPreflight) => unknown | Promise<unknown> }} options */
-export async function startJob({ root, card, login, runtimeOverride, jobChoice, herdrApp, hc, parent, hostname, transcript, newSessionId, now, cap, capLock, git, print,
-  platform = process.platform, node = process.execPath, checkCodexHooks, readCodexBinding: observeCodexBinding, readCodexClaimHistory, ...tracker }) {
+// A home coordinating the project at `root` from `coordinatorRoot` reads and moves the board `readBoard` names, verifies `parent`
+// in its own space and opens tabs in the project's. Its Coordinator runs under the home's own settings, so only the job's
+// runtime is checked against the project's installed runtimes. Before any label, send or run it refuses, exit 1, while the
+// project's own space runs a Coordinator, and refuses any Codex job, fresh, recorded or stopped, whose binding needs a
+// Coordinator in the project's space.
+/** @param {TrackerTools & { root: string, coordinatorRoot?: string, card: number, login?: string, runtimeOverride?: 'claude' | 'codex', jobChoice?: { model: string, effort: string, runtime: 'claude' | 'codex' }, herdrApp: HerdrCommand, hc: HerdrCommand, parent: string | undefined, hostname: string, transcript: (session: string) => 'file' | 'link' | undefined, newSessionId: () => string, now: () => number, cap: () => number, capLock: <T>(work: () => Promise<T>) => Promise<T>, git: (args: string[]) => string, platform?: NodeJS.Platform, node?: string, checkCodexHooks?: (options: { root: string }) => CodexHookPreflight | Promise<CodexHookPreflight>, readCodexBinding?: (options: { root: string, address: string, wait: boolean }) => CodexBinding | null | Promise<CodexBinding | null>, readCodexClaimHistory?: (options: { root: string, threadId: string }, preflight: CodexHookPreflight) => unknown | Promise<unknown> }} options */
+export async function startJob({ root, coordinatorRoot = root, card, login, runtimeOverride, jobChoice, herdrApp, hc, parent, hostname, transcript, newSessionId, now, cap, capLock, git, print,
+  platform = process.platform, node = process.execPath, checkCodexHooks, readCodexBinding: observeCodexBinding, readCodexClaimHistory, readBoard, ...tracker }) {
   if (!parent) {
     print(`Card ${card} not started: HC_TERMINAL_ID names no coordinator terminal.`);
     return 1;
@@ -2488,6 +2576,19 @@ export async function startJob({ root, card, login, runtimeOverride, jobChoice, 
     print(`No Herdr space has folder ${root}; open the coordinator first.`);
     return 1;
   }
+  if (coordinatorRoot !== root) {
+    let own;
+    try {
+      own = await coordinatorTerminals({ root, herdrApp, hc, platform });
+    } catch (error) {
+      print(`Card ${card} not started: ${/** @type {Error} */ (error).message}`);
+      return 1;
+    }
+    if (own.terminals.some(({ running }) => running)) {
+      print(`Card ${card} not started: ${root} is coordinated from the home, but its own space ${space.id} still runs a Coordinator; close it first.`);
+      return 1;
+    }
+  }
   // hc names are unique among live terminals and 1-32 of a-z 0-9 - _; the folder is cut to leave room for the card.
   const suffix = `-job-${card}`;
   const name = basename(root).toLowerCase().replace(/[^a-z0-9_-]/g, '-').slice(0, 32 - suffix.length) + suffix;
@@ -2504,13 +2605,16 @@ export async function startJob({ root, card, login, runtimeOverride, jobChoice, 
     return 1;
   }
   const gate = trackerGate(tracker.rawGh);
+  /** @type {import('./board.mjs').BoardIdentity | undefined} */
+  let board;
   let unfinished;
   let earlierWorktree;
   const stoppedWindowsLaunchers = runtimeOverride !== undefined && platform === 'win32';
   try {
+    board = readBoard?.(gate.gh);
     const worktrees = registeredWorktrees(root, git);
     earlierWorktree = worktrees.get(card);
-    [unfinished] = await unfinishedJobs({ root, git, gate, hc, space: space.id, hostname, only: card, worktrees, stoppedWindowsLaunchers });
+    [unfinished] = await unfinishedJobs({ root, git, gate, board, hc, space: space.id, hostname, only: card, worktrees, stoppedWindowsLaunchers });
   } catch (error) {
     const ended = gate.ended(print);
     if (ended !== undefined) return ended;
@@ -2521,7 +2625,7 @@ export async function startJob({ root, card, login, runtimeOverride, jobChoice, 
   if (!unfinished && !prebranchCodex) {
     let cards;
     try {
-      cards = startableCards(gate.gh, print);
+      cards = startableCards(gate.gh, print, board);
     } catch (error) {
       const ended = gate.ended(print);
       if (ended === undefined) throw error;
@@ -2549,8 +2653,10 @@ export async function startJob({ root, card, login, runtimeOverride, jobChoice, 
         print(`Card ${card} not started: ${taken.length} of ${limit} running places are taken (cards ${taken.join(', ')}); a job waiting on the owner takes none.`);
         return 1;
       }
-      const { currentSpace, coordinator, runtime } = await soleCoordinator({ root, herdrApp, hc, space: space.id, parent, platform });
-      if (!settings.installed.includes(runtime)) throw new Error(`the Coordinator runtime ${runtime} is not installed on fetched main`);
+      const { currentSpace, coordinator, runtime } = await soleCoordinator({ root, coordinatorRoot, herdrApp, hc, space: space.id, parent, platform });
+      if (coordinatorRoot === root && !coordinatorRuntimesOf(settings, settings.installed).includes(runtime)) {
+        throw new Error(`the Coordinator runtime ${runtime} is not installed on fetched main`);
+      }
 
       const worktree = registeredWorktrees(root, git).get(card);
       const holders = await runningTerminals({ hc, space: space.id, worktrees: new Map([[card, worktree]]), stoppedWindowsLaunchers });
@@ -2575,6 +2681,13 @@ export async function startJob({ root, card, login, runtimeOverride, jobChoice, 
         }
         if (!settings.installed.includes(jobRuntime)) throw new Error(`the job runtime ${jobRuntime} is not installed on fetched main`);
       };
+      const recordedRuntime = prebranchCodex || records.some(isCodexJobRecord)
+        ? 'codex' : records.length > 0 ? 'claude' : undefined;
+      if (coordinatorRoot !== root && (runtimeOverride === 'codex' || jobChoice?.runtime === 'codex'
+        || (recordedRuntime ?? runtimeOverride ?? jobChoice?.runtime ?? jobRuntimeUnder(runtime, settings.installed)) === 'codex')) {
+        print(`Card ${card} not started: a Codex job in a project the home coordinates cannot bind to its coordinator; start it as a Claude Code job.`);
+        return 1;
+      }
       if (stopped) {
         if (runtimeOverride !== undefined) {
           const address = stopped.address;
@@ -2595,20 +2708,18 @@ export async function startJob({ root, card, login, runtimeOverride, jobChoice, 
         if (jobChoice) print(KEPT_CHOICE_LINE(card));
         return 0;
       }
-      const recordedRuntime = prebranchCodex || records.some(isCodexJobRecord)
-        ? 'codex' : records.length > 0 ? 'claude' : undefined;
       const recorded = recordedRuntime === 'claude' ? recordedSession(records, transcript) : undefined;
       if (recorded?.cause) {
         print(`Card ${card}'s session ${recorded.session} could not be resumed: ${recorded.cause}; nothing was started. hc rm ${old.join(' and hc rm ')} lets start begin card ${card} as a new session.`);
         return 1;
       }
-      const jobRuntime = recordedRuntime ?? runtimeOverride ?? jobChoice?.runtime ?? runtime;
+      const jobRuntime = recordedRuntime ?? runtimeOverride ?? jobChoice?.runtime ?? jobRuntimeUnder(runtime, settings.installed);
       requireJobRuntime(jobRuntime);
       if (jobChoice && recordedRuntime === undefined && jobChoice.runtime !== jobRuntime) {
         throw new Error(`the model ${jobChoice.model} runs only a ${RUNTIME_NAMES[jobChoice.runtime]} job, not this ${RUNTIME_NAMES[jobRuntime]} job`);
       }
       const verifyPrebranchStart = async (step) => {
-        const liveParent = await coordinatorTerminals({ root, herdrApp, hc, platform });
+        const liveParent = await coordinatorTerminals({ root, coordinatorRoot, herdrApp, hc, platform });
         const live = liveParent.terminals.filter(({ running }) => running);
         if (liveParent.space?.id !== space.id || live.length !== 1 || !isDeepStrictEqual(live[0], coordinator)) {
           throw new Error(`the sole native Coordinator changed before ${step}`);
@@ -2638,13 +2749,13 @@ export async function startJob({ root, card, login, runtimeOverride, jobChoice, 
           predecessor = { binding, argv: native.argv, live: native.state === 'live', choice: recordedCodexChoice(native.labels, native.argv, binding.threadId) };
           if (prebranchCodex) {
             const { gh } = gate;
-            const before = readClaimState(gh, card);
+            const before = readClaimState(gh, card, board);
             if (claimStateEligible(before, 'Ready', undefined)) {
               prebranchReady = before;
             } else {
               if (binding.parentAddress !== parent) throw new Error('the stopped Codex job belongs to a different Coordinator; the stale claim was kept');
               if (!readCodexClaimHistory) throw new Error('native Codex claim history is unavailable');
-              verifiedClaim(before, binding, login);
+              verifiedClaim(before, binding, login, board);
               const items = await readCodexClaimHistory({ root, threadId: binding.threadId }, codexPreflight);
               verifyClaimHistory(items, binding, before, login);
               await verifyPrebranchStart('stale claim repair');
@@ -2652,9 +2763,9 @@ export async function startJob({ root, card, login, runtimeOverride, jobChoice, 
               if (!isDeepStrictEqual(latest, records)) throw new Error('the job records changed before stale claim repair');
               const confirmed = await observeCodexBinding({ root, address, wait: false });
               if (!isDeepStrictEqual(confirmed, binding)) throw new Error('the Codex binding changed before stale claim repair');
-              const current = readClaimState(gh, card);
+              const current = readClaimState(gh, card, board);
               if (!isDeepStrictEqual(current, before)) throw new Error('the tracker card or claim changed before stale claim repair');
-              prebranchReady = repairClaim(gh, card, login, before, print);
+              prebranchReady = repairClaim(gh, card, login, before, print, board);
             }
           }
         }
@@ -2754,7 +2865,7 @@ export async function startJob({ root, card, login, runtimeOverride, jobChoice, 
         }
         if (prebranchReady) {
           await verifyPrebranchStart('Codex recovery launch');
-          if (!isDeepStrictEqual(readClaimState(gate.gh, card), prebranchReady)) {
+          if (!isDeepStrictEqual(readClaimState(gate.gh, card, board), prebranchReady)) {
             throw new Error('the Ready tracker card or claim changed before Codex recovery launch');
           }
         }
@@ -2778,7 +2889,8 @@ export async function startJob({ root, card, login, runtimeOverride, jobChoice, 
       }
       const session = recorded ? recorded.session : newSessionId();
       const workflow = /** @type {{ commit: string }} */ (pin).commit;
-      const { model, effort } = recorded ? { model: recorded.model ?? settings.model, effort: recorded.effort ?? settings.effort } : jobChoice ?? settings;
+      const fallback = claudeSessionOf(settings);
+      const { model, effort } = recorded ? { model: recorded.model ?? fallback.model, effort: recorded.effort ?? fallback.effort } : jobChoice ?? fallback;
       const labels = { 'fabraik.card': String(card), 'fabraik.session': session, 'fabraik.runstart': runStart, 'fabraik.workflow': workflow, 'fabraik.model': model, 'fabraik.effort': effort };
       // Windows has no /usr/bin/env: its tab runs this repository's launch-job command, which sets the same marks.
       const launcher = platform === 'win32' ? [node, win32.join(root, 'scripts', 'coordinator.mjs'), 'launch-job'] : marks.slice(0, 1);
@@ -2884,14 +2996,14 @@ export async function startJob({ root, card, login, runtimeOverride, jobChoice, 
         // The replacement can finish claiming while Herdr reads are in flight.
         await verifyCleanupRecords();
         if (prebranchReady) {
-          const claimState = readClaimState(gate.gh, card);
+          const claimState = readClaimState(gate.gh, card, board);
           if (isDeepStrictEqual(claimState, prebranchReady)) {
             if (current) throw new Error('a job source appeared without a verified replacement claim');
           } else {
             if (claimState.board.id !== prebranchReady.board.id || claimState.position <= prebranchReady.position || claimState.logins.length !== 1) {
               throw new Error('the Ready card changed without a new claim on the same board item');
             }
-            verifiedClaim(claimState, binding, login);
+            verifiedClaim(claimState, binding, login, board);
             const { id, url } = claimState.claim;
             if (prebranchReady.comments.some((comment) => comment.id === id || comment.url === url)) {
               throw new Error('the replacement claim was already present before launch');
@@ -2900,7 +3012,7 @@ export async function startJob({ root, card, login, runtimeOverride, jobChoice, 
             const items = await readCodexClaimHistory({ root, threadId: binding.threadId }, codexPreflight);
             verifyClaimHistory(items, binding, claimState, login);
             await verifyCleanupRecords();
-            if (!isDeepStrictEqual(readClaimState(gate.gh, card), claimState)) {
+            if (!isDeepStrictEqual(readClaimState(gate.gh, card, board), claimState)) {
               throw new Error('the tracker card or claim changed before Codex predecessor cleanup');
             }
           }
@@ -2988,14 +3100,6 @@ function sameDeliveryProcess({ pid, start }, readProcessStart) {
   } catch {
     return false;
   }
-}
-
-function deliveryOriginSlug(origin) {
-  const scp = /^(?:[^/@:\s]+@)?github\.com:\/?([^/]+\/[^/]+)$/i.exec(origin);
-  if (scp) return scp[1].replace(/\.git$/i, '');
-  const parsed = new URL(origin);
-  if (parsed.hostname.toLowerCase() !== 'github.com' || parsed.port) throw deliveryError('the origin is not an explicit github.com repository.');
-  return parsed.pathname.slice(1).replace(/\.git$/i, '');
 }
 
 function verifyDeliveryOrigin({ git, gh, origin, slug, binding }) {
@@ -3633,7 +3737,7 @@ async function watchHeldDelivery(context, pr) {
   let watchReason;
   const result = await context.watch(String(pr), {
     output: { error: (line) => context.output.error(line), log: (line) => { watchReason = line; } },
-    ghExec: context.gh, now: context.now, untilSignal: monitor, stateDir: context.watchStateDir,
+    ghExec: context.ghRead, now: context.now, untilSignal: monitor, stateDir: context.watchStateDir,
     coordinated: { repo, beforeForward, head: receipt.head },
   });
   if (result !== 0) throw deliveryError(watchReason ?? 'the merge watch did not complete.');
@@ -3652,7 +3756,7 @@ async function watchHeldDelivery(context, pr) {
 export async function runDelivery(/** @type {DeliveryForm} */ options, dependencies) {
   const {
     cwd = process.cwd(), gitExec: git = (args) => execFileSync('git', args, { cwd, env: gitEnvironment(), encoding: 'utf8', stdio: 'pipe', timeout: 15_000 }),
-    hc = herdrCommand('hc', 5_000), env = process.env, ghExec: gh, output, watch,
+    hc = herdrCommand('hc', 5_000), env = process.env, ghExec: gh, ghRead, output, watch,
     pid = process.pid, now = Date.now, sleep = delay,
     readLiveCodexBinding: liveBinding = readLiveCodexBinding, readDeliveryLease = localDeliveryLease, untilSignal = () => new Promise(() => {}),
   } = dependencies;
@@ -3795,7 +3899,7 @@ export async function runDelivery(/** @type {DeliveryForm} */ options, dependenc
     const pull = (target) => exactDeliveryPull(gh, target.repo ?? repo, target);
     const context = { ...records, id, base, repo, card, codex, worktree, generation, origin, processIdentity, signal,
       label, assertLive, liveRow, waitTo, requireLease, readProcessStart, signalProcess,
-      output, pull, now, watch, gh, verifyOrigin, watchStateDir, pinned, platform, lockRecord: dependencies.lockRecord ?? lockLeadFile };
+      output, pull, now, watch, gh, ghRead, verifyOrigin, watchStateDir, pinned, platform, lockRecord: dependencies.lockRecord ?? lockLeadFile };
     if (options.mode === 'hold') return await holdDelivery(context);
     if (options.mode === 'pr') return await observeDeliveryPull(context, options);
     return await watchHeldDelivery(context, options.pr);

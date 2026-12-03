@@ -61,15 +61,11 @@ A session whose first message is the prompt of step 3 is one card's whole job. I
 as [pre-approved-phase.md](pre-approved-phase.md) items 2 and 6 give them, and these:
 
 - **Its mark.** The third line of its first message is its run mark. The git guard reads it there, so the session
-  publishes only its own card's job branch and pull request, only when the card's newest claim was made by the same
-  account during that run, only while `waitForOwner` on fetched `main` reads
-  `on-screen` or `when-needed`, pushes only while its pull request is neither ready nor has a merge queued, and readies or merges it
-  only where the judgement of [merge-on-evidence.md](merge-on-evidence.md) finds no wait reason in the saved write-up
-  or the published pull request body, including `show-me-first` on its card and, at `on-screen`, work on screen. Where the guard cannot read that first message in the desktop app, it refuses every push and merge.
-- **Its probes.** After the hook check under "Before intake" it runs
-  `git push --dry-run ./.pre-approved-run-no-remote HEAD` as one plain command on its own, and stops unless the guard
-  refuses it with a reason beginning `a pre-approved run session`. A session whose first message differs from step 3's
-  form by a character stops here.
+  publishes only inside its own repository and pushes only its own branch. It readies, merges or pushes to `main` only
+  while its card does not carry `show-me-first`. The rest is the session's own reading: the card's claim, `waitForOwner`
+  on fetched `main`, and the judgement of [merge-on-evidence.md](merge-on-evidence.md) on the saved write-up and the
+  published body. Where the guard cannot read that first message in the desktop app, it refuses every push and merge.
+- **Its prompt.** A session whose first message differs from step 3's form by a character stops before its job.
 - **Its job.** It reads the board intake as section 1 says, picks nothing, and runs "3. Start the job" onward for the
   card its JSON names: the Free check and claim, the worktree, the plan and its reviews, the build, the final review,
   then delivery as [pre-approved-deliver.md](pre-approved-deliver.md) says, with its own closeout. It stops where the

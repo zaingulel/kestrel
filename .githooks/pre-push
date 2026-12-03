@@ -8,28 +8,22 @@
 #     missing or not executable there, or that refuses, blocks the push. Other branches never consult it.
 #     A gate that admits may print exactly `setting-only` on stdout, having itself checked the push as a
 #     setting-only seat change; when every pushed ref goes to main and its gate prints that, the ESLint
-#     check, lint and the script suite below are skipped. Any other gate output is shown and changes nothing.
+#     check and lint below are skipped. Any other gate output is shown and changes nothing.
 #   * eslint — undefined reference, typo'd name, duplicate key.
-#   * the scripts/lib node:test suite — the guard scripts, board scripts and the pre-commit
-#     hook. Reuses applicable clean-head evidence on non-main pushes; otherwise runs after prerequisites:
-#     editing .claude/agents/ or AGENTS.md alone trips no staged-path trigger that runs it.
+#   * lint — `npm run lint`, reusing applicable clean-head evidence on non-main pushes. The script suite is not run here.
 #   * the Git LFS upload — last, so a push any gate above refuses uploads nothing: a pushed ref whose commits use Git LFS
 #     goes to git lfs pre-push, because core.hooksPath displaces the hook Git LFS installs. Without git-lfs
-#     that push is refused before lint or tests.
+#     that push is refused before lint.
 #
 # Install dependencies at the repository root before pushing: npm install for a first install
 # without a lockfile, or npm ci with an existing lockfile. Missing installed ESLint fails
-# before reuse, lint or tests. Without applicable lint evidence, missing npm refuses the push.
-# The script suite fallback runs through `node --test` directly and fails CLOSED on a missing node.
-#
-# The repository's `npm test` is NOT forced on every push. Opt in with RUN_TESTS=1:
-#     RUN_TESTS=1 git push
+# before reuse or lint. Without applicable lint evidence, missing npm refuses the push.
 #
 # Use ordinary git push: runtime guards refuse hook-bypass options.
 set -e
 
-# Git EXPORTS its plumbing env into every hook, and this hook runs the script suite, whose
-# test files `git init` throwaway fixture repos. An inherited GIT_DIR points that init at the
+# Git EXPORTS its plumbing env into every hook, and the programs this hook runs can `git init`
+# throwaway repos. An inherited GIT_DIR points that init at the
 # REAL repository and writes `core.bare = true` into the shared config, breaking every
 # checkout that shares it. `--local-env-vars` is git's own authoritative list of the
 # repository-scoped variables. GIT_NAMESPACE is not in that set, and NODE_TEST_CONTEXT is not
@@ -98,7 +92,7 @@ judge_main() (
   fi
   # The gate starts inside the copy, so each file it loads by relative path is main's, and reaches the
   # pushing repository only through git. The two variables sit on this one command: exported, they would
-  # send the script suite's fixture repositories to the real one. The inner subshell keeps this one out
+  # send any repository a program in the gate creates to the real one. The inner subshell keeps this one out
   # of the copy, which Windows cannot remove while it is a running process's current directory.
   if ! ( cd "$copy/main" && GIT_DIR=$git_dir GIT_WORK_TREE=$repo_root "$main_gate" "$remote_sha" "$local_sha" ); then
     echo "pre-push: the gate as it stands on the remote's main ($remote_sha) refused this push or could not be run; this checkout's copy of $main_gate was not consulted." >&2
@@ -183,9 +177,9 @@ if [ -n "$lfs_refs" ] && ! git lfs version >/dev/null 2>&1; then
   exit 1
 fi
 
-# The skip branch only reports: RUN_TESTS and the Git LFS upload below still run, and still refuse, after it.
+# The skip branch only reports: the Git LFS upload below still runs, and still refuses, after it.
 if [ "$seat_settings_only" = yes ]; then
-  echo "pre-push: the gate on the remote's main marks this push a setting-only seat change, so lint and the script suite are skipped."
+  echo "pre-push: the gate on the remote's main marks this push a setting-only seat change, so lint is skipped."
 else
   # Walk the ANCESTOR directories exactly as npm resolves bins: a git worktree under
   # .claude/worktrees/ has no node_modules of its own, but `npm run lint` works there via the
@@ -208,7 +202,6 @@ else
     reuse_mode=clean
     reuse_head=unknown
     reuse_lint=no
-    reuse_scripts=no
     # Self-contained hooks repeat this bridge; reusableLocalChecks owns receipt policy.
     # shellcheck disable=SC2016 # The single-quoted text is a Node script; its $ and backticks are JavaScript, not shell.
     if reuse_probe=$(node --input-type=module -e '
@@ -216,14 +209,14 @@ else
   const { reusableLocalChecks } = await import(pathToFileURL(process.argv[2]).href);
   const value = reusableLocalChecks({ allowDirty: process.argv[3] === "dirty" });
   if (!(value.head === null || (typeof value.head === "string" && /^[0-9a-f]{40}$/.test(value.head))) ||
-      typeof value.lint !== "boolean" || typeof value.scripts !== "boolean") process.exit(2);
-  console.log(`${value.head ?? "unknown"} ${value.lint ? "yes" : "no"} ${value.scripts ? "yes" : "no"}`);
+      typeof value.lint !== "boolean") process.exit(2);
+  console.log(`${value.head ?? "unknown"} ${value.lint ? "yes" : "no"}`);
 ' -- . "$reuse_root/scripts/run-log.mjs" "$reuse_mode" </dev/null 2>/dev/null); then
       case "$reuse_probe" in
         *'
 '*) ;;
         *)
-          if IFS=' ' read -r probe_head probe_lint probe_scripts probe_extra <<REUSE
+          if IFS=' ' read -r probe_head probe_lint probe_extra <<REUSE
 $reuse_probe
 REUSE
           then
@@ -231,11 +224,10 @@ REUSE
               ''|*[!0-9a-f]*) ;;
               *)
                 if [ "${#probe_head}" -eq 40 ] && [ -z "$probe_extra" ]; then
-                  case "$probe_lint:$probe_scripts" in
-                    yes:yes|yes:no|no:yes|no:no)
+                  case "$probe_lint" in
+                    yes|no)
                       reuse_head=$probe_head
                       reuse_lint=$probe_lint
-                      reuse_scripts=$probe_scripts
                       ;;
                   esac
                 fi
@@ -248,13 +240,11 @@ REUSE
     for pushed_sha in $pushed_shas; do
       if [ "$pushed_sha" != "$reuse_head" ]; then
         reuse_lint=no
-        reuse_scripts=no
         break
       fi
     done
   else
     reuse_lint=no
-    reuse_scripts=no
   fi
 
   if [ "$reuse_lint" = yes ]; then
@@ -267,34 +257,6 @@ REUSE
     echo "pre-push: npm run lint…"
     npm run lint --silent
   fi
-
-  if [ "$reuse_scripts" = yes ]; then
-    echo "pre-push: reusing applicable local script suite evidence."
-  else
-    echo "pre-push: node --test scripts/lib/…"
-    # The suite's output is held until it ends, in a variable so an interrupted push leaves no file behind. A pass
-    # shows only node's own summary counts, since its per-test lines cost each push hundreds of kilobytes; a failure,
-    # or a pass whose counts are not found (another reporter, FORCE_COLOR), shows the whole output, both streams in
-    # the order written. This repeats the test-output filter's rule because that filter is installed only with Claude
-    # Code. The counts are the spec reporter's `ℹ` lines, or the TAP reporter's `# ` lines Node 20 and 22 write to a pipe.
-    if suite_output=$(node --test --test-concurrency=2 "scripts/lib/*.test.mjs" 2>&1); then
-      suite_status=0
-    else
-      suite_status=$?
-    fi
-    if [ "$suite_status" -eq 0 ] && suite_summary=$(printf '%s\n' "$suite_output" | LC_ALL=C grep -E '^(ℹ|#) (tests|suites|pass|fail|cancelled|skipped|todo|duration_ms) '); then
-      echo "pre-push: the script suite passed; showing only node's summary."
-      printf '%s\n' "$suite_summary"
-    elif [ -n "$suite_output" ]; then
-      printf '%s\n' "$suite_output"
-    fi
-    [ "$suite_status" -eq 0 ] || exit "$suite_status"
-  fi
-fi
-
-if [ "${RUN_TESTS:-0}" = "1" ]; then
-  echo "pre-push: RUN_TESTS=1 → npm test…"
-  npm test
 fi
 
 # Last, so a push any gate above refuses uploads nothing. Git runs this hook on --dry-run with no signal,

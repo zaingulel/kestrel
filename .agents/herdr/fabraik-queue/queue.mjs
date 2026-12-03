@@ -23,7 +23,7 @@
 //   node queue.mjs show-first <key> <on|off> --home <dir>
 //                                                hand a card's Show me first state on the cached item `key` to its repository
 //
-//   node queue.mjs open-coordinator <repository> <claude|codex> --home <dir>
+//   node queue.mjs open-coordinator <repository> <claude|codex|antigravity> --home <dir>
 //                                                ask a registered project to open its Coordinator for this session
 //
 // Exit 0: done. 1: it could not (the reason is one line on stderr). 2: any other argument shape, refused before any
@@ -156,9 +156,9 @@ const RELEASE_DIGEST = /^sha256:[0-9a-f]{64}$/;
 const RELEASE_KEYS = ['assetId', 'digest', 'id', 'tag'];
 // The panel reads no larger cache.
 const CACHE_MAX_BYTES = 1024 * 1024;
-const USAGE = 'usage: node queue.mjs refresh [<terminals>] --home <dir> | menus [<terminals>] --home <dir> | clear-digest --home <dir> | act <key> <action> <version> [<reply>|<proposal>] --home <dir> | undo <key> <action> <record> --home <dir> | move <key> <move> <version> [<place>] --home <dir> | report <key> --home <dir> | show-first <key> <on|off> --home <dir> | waiting-menu <terminal> --home <dir> | answer-menu <terminal> <askId> --answer <json> --home <dir> | notify [--initialize] --home <dir> | open-coordinator <repository> <claude|codex> --home <dir>';
+const USAGE = 'usage: node queue.mjs refresh [<terminals>] --home <dir> | menus [<terminals>] --home <dir> | clear-digest --home <dir> | act <key> <action> <version> [<reply>|<proposal>] --home <dir> | undo <key> <action> <record> --home <dir> | move <key> <move> <version> [<place>] --home <dir> | report <key> --home <dir> | show-first <key> <on|off> --home <dir> | waiting-menu <terminal> --home <dir> | answer-menu <terminal> <askId> --answer <json> --home <dir> | notify [--initialize] --home <dir> | open-coordinator <repository> <claude|codex|antigravity> --home <dir>';
 // The project's coordinator setting names one of these runtimes (scripts/lib/runtimes.mjs).
-const COORDINATOR_RUNTIMES = ['claude', 'codex'];
+const COORDINATOR_RUNTIMES = ['claude', 'codex', 'antigravity'];
 // The panel's answers, as the repository's `owner-queue.mjs act` takes them, and those of them it can take back; an
 // answer and a pick have no Undo.
 const ACTIONS = ['park', 'answer', 'keep', 'drop', 'pick'];
@@ -942,10 +942,11 @@ function boardOf({ board, sources }) {
   if (isUnread(coordinator) && firstLine(coordinator.unread)) {
     return { ...board, coordinator: { unread: firstLine(coordinator.unread).slice(0, 500) } };
   }
-  // The saved runtime may be uninstalled. The mod repeats this check because it reads the cache without loading this file.
+  // The saved runtime may be uninstalled; Antigravity is installed exactly when it is the runtime. The mod repeats this check because it reads the cache without loading this file.
   const valid = isObject(coordinator) && Object.keys(coordinator).length === 2 && COORDINATOR_RUNTIMES.includes(coordinator.runtime)
     && listOf(coordinator.installed, (runtime) => COORDINATOR_RUNTIMES.includes(runtime)) && coordinator.installed.length > 0
-    && new Set(coordinator.installed).size === coordinator.installed.length;
+    && new Set(coordinator.installed).size === coordinator.installed.length
+    && coordinator.installed.includes('antigravity') === (coordinator.runtime === 'antigravity');
   return valid ? board : { ...board, coordinator: { unread: 'the queue reader returned invalid coordinator settings' } };
 }
 
@@ -992,7 +993,7 @@ function boardsOf(repositories, read) {
  * that breaks the shapes `isQueueDocument` checks), or a document of another format is one problem line with no items, a null digest and no `fetchedAt`;
  * each source the document could not read is a problem line beside its items.
  *
- * @returns {Promise<{ problems: any[], items: any[], digest: any, board: any, fetchedAt?: string | null }>}
+ * @returns {Promise<{ problems: unknown[], items: unknown[], digest: unknown, board: unknown, fetchedAt?: string | null }>}
  */
 async function readRepository(repository, runCollector, tag) {
   const failed = (problem, rawLine) => ({

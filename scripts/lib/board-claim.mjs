@@ -2,7 +2,10 @@
 //
 // Exit codes: 0 free, 1 refused (bad argument, runtime, hostname or tracker), 2 could not confirm
 // before any write, 3 not free, 4 another claim is first, 5 could not confirm after writing began.
-// Every refusal happens before any `gh` call. The free check judges the card read and the board
+// Every refusal happens before any `gh` call, except that `--project` reads the listed board owner's
+// account type and refuses an answer that is neither a User nor an Organization. With `--project`,
+// run from a home, every read and write is on the board and repository of the project the home's
+// `.agents/home-projects.json` lists under that name (homeProject, home-project.mjs). The free check judges the card read and the board
 // read against the intake document exactly as the resume skill's hand claim steps do, which
 // `references/claim-reads.md` holds. Claim mode then claims a free card as those steps do: the
 // move to In progress, the assignee and the `Claim:` comment, in that order, then the card read
@@ -17,11 +20,12 @@ import { readFileSync } from 'node:fs';
 import { hostname as machineHostname } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { foldCardTextLine, isClaim, newestClaim } from './board.mjs';
+import { CONFIGURED_BOARD, foldCardTextLine, isClaim, newestClaim } from './board.mjs';
 import * as boardConfig from './board-config.mjs';
 import { moveCards } from './board-move.mjs';
 import { parseWorktreeList } from './closeout-cleanup.mjs';
 import { ghExec } from './gh-exec.mjs';
+import { workingHomeProject } from './home-project.mjs';
 import { LOCAL_HERDR_TERMINAL } from './runtimes.mjs';
 import { trackerOf } from './tracker.mjs';
 
@@ -33,6 +37,7 @@ const ISSUE = /^[1-9]\d*$/;
 export const BOARD_CLAIM_USAGE =
   'usage: node scripts/board-claim.mjs <issue#> --intake <file> --runtime "<Claude Code|Codex|Claude Code cloud>"\n' +
   '       node scripts/board-claim.mjs <issue#> --intake <file> --check\n' +
+  '       node scripts/board-claim.mjs <issue#> --project <name> --intake <file> <--runtime "<name>"|--check>   from a home, on the board of the project <name> the home lists\n' +
   '       node scripts/board-claim.mjs --help   prints the modes, with no board read';
 
 export const BOARD_CLAIM_HELP = [
@@ -41,6 +46,7 @@ export const BOARD_CLAIM_HELP = [
   '  --intake <file>   the board intake the card was picked from, judged against the live reads',
   '  --runtime <name>  claim the card for this runtime, when it is free',
   '  --check           judge whether the card is free and write nothing',
+  '  --project <name>  read and claim on the board and repository of the project <name> the home lists',
   '  exit codes: 0 free, 1 refused, 2 could not confirm, 3 not free, 4 another claim is first,',
   '              5 could not confirm after writing began',
 ].join('\n');
@@ -57,7 +63,7 @@ function parseArgs(args) {
     const flag = rest[i];
     if (flag === '--check' && !call.check) {
       call.check = true;
-    } else if ((flag === '--intake' || flag === '--runtime') && call[flag.slice(2)] === undefined && valueAfter(rest, i) !== undefined) {
+    } else if ((flag === '--intake' || flag === '--runtime' || flag === '--project') && call[flag.slice(2)] === undefined && valueAfter(rest, i) !== undefined) {
       call[flag.slice(2)] = valueAfter(rest, i);
       i += 1;
     } else {
@@ -92,9 +98,8 @@ function readJson(exec, args, what) {
 // A comment's first line as the hand card read cuts it: after leading whitespace, up to the first CR or LF.
 const firstLine = (body) => body.trimStart().split(/[\r\n]/)[0];
 
-// The card read, oldest comment first, and its lines in the hand read's form.
-function readCard(exec, issue) {
-  const repo = `${boardConfig.BOARD_OWNER}/${boardConfig.BOARD_REPOSITORY}`;
+// The card read in `repo`, oldest comment first, and its lines in the hand read's form.
+function readCard(exec, issue, repo) {
   const reply = readJson(exec, ['issue', 'view', String(issue), '--repo', repo, '--json', 'state,assignees,comments'], 'card read');
   const { state, assignees, comments } = reply ?? {};
   if (typeof state !== 'string' || !Array.isArray(assignees) || !assignees.every((a) => typeof a?.login === 'string')
@@ -113,11 +118,12 @@ function readCard(exec, issue) {
 
 const BOARD_QUERY = 'query($owner: String! $repo: String! $issue: Int!) { repository(owner: $owner name: $repo) { issue(number: $issue) { projectItems(first: 20) { totalCount nodes { project { number owner { ... on User { login } ... on Organization { login } } } fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } } } } } } }';
 
-// The board read's lines in the hand read's form: one `board` line per project the card is on, then `boards`.
-function readBoard(exec, issue) {
+// The board read of the card in `repo`, in the hand read's form: one `board` line per project the card is on, then `boards`.
+function readBoard(exec, issue, repo) {
+  const [owner, name] = repo.split('/');
   const reply = readJson(exec, [
     'api', 'graphql',
-    '-f', `owner=${boardConfig.BOARD_OWNER}`, '-f', `repo=${boardConfig.BOARD_REPOSITORY}`, '-F', `issue=${issue}`,
+    '-f', `owner=${owner}`, '-f', `repo=${name}`, '-F', `issue=${issue}`,
     '-f', `query=${BOARD_QUERY}`,
   ], 'board read');
   const items = reply?.data?.repository?.issue?.projectItems;
@@ -130,24 +136,25 @@ function readBoard(exec, issue) {
 
 const nonblank = (value) => typeof value === 'string' && value.trim() !== '';
 
-// The card's column on the configured board, from a complete board read only.
-function boardColumn(lines) {
+// The card's column on the target's board, from a complete board read only.
+function boardColumn(lines, { board, label }) {
   const boards = lines.slice(0, -1);
   const count = lines.at(-1)[1];
   if (!Number.isInteger(count) || count !== boards.length) throw new Unconfirmed(`the board read is incomplete: it counts ${JSON.stringify(count)} project(s) and lists ${boards.length}`);
   if (!boards.every(([, owner, number]) => nonblank(owner) && Number.isInteger(number) && number > 0)) {
     throw new Unconfirmed('the board read is incomplete: a project has no owner or number');
   }
-  const matches = boards.filter(([, owner, number]) => owner === boardConfig.BOARD_OWNER && number === boardConfig.BOARD_PROJECT_NUMBER);
-  if (matches.length !== 1) throw new Unconfirmed(`the board read is incomplete: ${matches.length} of its projects are the configured board`);
+  // GitHub logins ignore letter case, so the board read's owner may differ from the list's only by it.
+  const matches = boards.filter(([, owner, number]) => owner.toLowerCase() === board.owner.toLowerCase() && number === board.project);
+  if (matches.length !== 1) throw new Unconfirmed(`the board read is incomplete: ${matches.length} of its projects are the ${label}`);
   const column = matches[0][3];
-  if (!nonblank(column)) throw new Unconfirmed('the board read is incomplete: the card has no column on the configured board');
+  if (!nonblank(column)) throw new Unconfirmed(`the board read is incomplete: the card has no column on the ${label}`);
   return column;
 }
 
 // The intake document's facts about the card: its column, assignees and latest claim, from three
 // anchored matches: the board line first, the end line last, and the card's summary section.
-function readIntake(path, issue) {
+function readIntake(path, issue, { board: identity }) {
   let text;
   try {
     text = readFileSync(path, 'utf8');
@@ -156,7 +163,8 @@ function readIntake(path, issue) {
   }
   const lines = text.split(/\r?\n/);
   if (lines.at(-1) === '') lines.pop();
-  const board = `${boardConfig.BOARD_OWNER}/${boardConfig.BOARD_REPOSITORY} project ${boardConfig.BOARD_PROJECT_NUMBER}`;
+  // The board line as board.mjs's intake prints it for this identity.
+  const board = `${identity.owner}/${identity.repository} project ${identity.project}`;
   if (!lines[0]?.startsWith(`Board ${board} — `)) throw new Unconfirmed(`the intake's first line does not name the board ${board}`);
   if (lines.at(-1) !== `board intake: end of document, ${lines.length} line(s).`) {
     throw new Unconfirmed(`the intake does not end with the end line counting its ${lines.length} line(s)`);
@@ -210,17 +218,17 @@ function notFreeReason(card, column, intake) {
 
 // The free check: the reads, each printed as `before:` lines, then the intake's facts as `intake:`
 // lines, then the judgment with the card read's lines. Throws Unconfirmed for anything it cannot judge.
-function freeCheck(call, exec, output) {
-  const intake = readIntake(call.intake, call.issue);
-  const { card, lines: cardLines } = readCard(exec, call.issue);
-  const boardLines = readBoard(exec, call.issue);
+function freeCheck(call, target, exec, output) {
+  const intake = readIntake(call.intake, call.issue, target);
+  const { card, lines: cardLines } = readCard(exec, call.issue, target.repo);
+  const boardLines = readBoard(exec, call.issue, target.repo);
   for (const line of [...cardLines, ...boardLines]) output.log(`before: ${JSON.stringify(line)}`);
   for (const line of [
     ['column', intake.column],
     ['assignees', intake.assignees],
     intake.claim === null ? ['claim', 'none'] : ['claim', intake.claim.position, ...intake.claim.lines],
   ]) output.log(`intake: ${JSON.stringify(line)}`);
-  return { notFree: notFreeReason(card, boardColumn(boardLines), intake), before: cardLines };
+  return { notFree: notFreeReason(card, boardColumn(boardLines, target), intake), before: cardLines };
 }
 
 const CLAIM_COLUMN = 'In progress';
@@ -234,8 +242,7 @@ const claimsOf = (lines) => lines.filter(([kind]) => kind === 'claim');
 // then the card read again, printed as `after:` lines and judged against the read before the claim.
 // Returns the exit: 0 the session's own claim holds the card, 4 another claim is first, 5 a write
 // failed, with no later write made, or the card read again cannot confirm the hold.
-function claim(call, exec, { hostname, now }, before, output) {
-  const repo = `${boardConfig.BOARD_OWNER}/${boardConfig.BOARD_REPOSITORY}`;
+function claim(call, { board, repo }, exec, { hostname, now }, before, output) {
   const body = `Claim: ${hostname}, ${call.runtime}, ${claimTime(now())}`;
   const wrote = (line) => output.log(`wrote: ${JSON.stringify(line)}`);
   const unconfirmed = (reason) => {
@@ -245,7 +252,7 @@ function claim(call, exec, { hostname, now }, before, output) {
   /** @type {[string, () => unknown][]} */
   const writes = [
     ['the move to In progress', () => {
-      const [{ skipped }] = moveCards([{ issueNumber: call.issue, statusName: CLAIM_COLUMN }], exec);
+      const [{ skipped }] = moveCards([{ issueNumber: call.issue, statusName: CLAIM_COLUMN }], exec, 'Status', board);
       wrote(['column', CLAIM_COLUMN, ...(skipped ? ['already there'] : [])]);
     }],
     ['the assignee write', () => {
@@ -281,7 +288,7 @@ function claim(call, exec, { hostname, now }, before, output) {
 
   let after;
   try {
-    after = readCard(exec, call.issue);
+    after = readCard(exec, call.issue, repo);
   } catch (err) {
     if (!(err instanceof Unconfirmed)) throw err;
     return unconfirmed(err.message);
@@ -340,10 +347,21 @@ export function main(args = process.argv.slice(2), deps = {}) {
     return refuse(`this command serves only the GitHub Projects tracker, not "${tracker}"; claim by hand as references/claim-reads.md of the resume skill says`);
   }
   const exec = deps.ghExec ?? ghExec;
+  // The board and repository every read and write uses: the configured ones, or with --project the listed entry's,
+  // resolved before any board read.
+  let target = { board: CONFIGURED_BOARD, repo: `${boardConfig.BOARD_OWNER}/${boardConfig.BOARD_REPOSITORY}`, label: 'configured board' };
+  if (call.project !== undefined) {
+    try {
+      const { board, repository } = workingHomeProject(call.project, exec);
+      target = { board, repo: repository, label: `board of project "${call.project}"` };
+    } catch (err) {
+      return refuse(/** @type {Error} */ (err).message);
+    }
+  }
   let notFree;
   let before;
   try {
-    ({ notFree, before } = freeCheck(call, exec, output));
+    ({ notFree, before } = freeCheck(call, target, exec, output));
   } catch (err) {
     if (!(err instanceof Unconfirmed)) throw err;
     output.log(`outcome: Could not confirm: ${err.message}`);
@@ -357,31 +375,42 @@ export function main(args = process.argv.slice(2), deps = {}) {
     output.log('outcome: Free: the card is open, in its intake column, with its intake assignees and latest claim and no owner question');
     return 0;
   }
-  return claim(call, exec, { hostname, now: deps.now ?? (() => new Date()) }, before, output);
+  return claim(call, target, exec, { hostname, now: deps.now ?? (() => new Date()) }, before, output);
 }
 
 // A Herdr command line, `hc` or `herdr-app`, run with its arguments: its exit code and output.
 /** @typedef {(args: string[]) => Promise<{ code: number, stdout: string, stderr: string }>} HerdrCommand */
 
-// A Herdr command line, `hc` or `herdr-app`: resolves its exit code and output, and rejects only when it cannot run.
+// A Herdr command line, `hc` or `herdr-app`: resolves its exit code and output, and rejects when it cannot run or, with a
+// `timeout` in ms, runs past it. The limit is kept here, not in execFile, whose late kill discards the output yet reports exit 0.
 export const herdrCommand = (executable, timeout = 0) => (commandArgs) => new Promise((resolve, reject) => {
-  execFile(executable, commandArgs, { encoding: 'utf8', timeout }, (error, stdout, stderr) => {
-    if (error && typeof error.code !== 'number') reject(error);
+  let timer;
+  let timedOut = false;
+  const child = execFile(executable, commandArgs, { encoding: 'utf8' }, (error, stdout, stderr) => {
+    clearTimeout(timer);
+    if (timedOut) reject(new Error(`${[executable, ...commandArgs].join(' ')} timed out after ${timeout} ms`));
+    else if (error && typeof error.code !== 'number') reject(error);
     else resolve({ code: error ? error.code : 0, stdout, stderr });
   });
+  if (timeout > 0) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      child.kill();
+    }, timeout);
+  }
 });
 
 // The terminals `hc ls` lists with the labels `labels` (`key=value` words), finished ones too where `all`, or throws, naming the
-// cause, when it cannot list them.
+// cause, when it cannot list them or an entry is no record with a nonblank address.
 export async function jobTerminals(hc, labels, all = false) {
   const listing = await hc(['ls', ...labels.flatMap((label) => ['--label', label]), ...(all ? ['--all'] : []), '--json']);
   try {
     if (listing.code !== 0) throw new Error();
     const { terminals } = JSON.parse(listing.stdout);
-    if (!Array.isArray(terminals)) throw new Error();
+    if (!Array.isArray(terminals) || terminals.some((terminal) => !nonblank(terminal?.address))) throw new Error();
     return terminals;
   } catch {
-    throw new Error(`hc ls could not list the job terminals: ${listing.stderr.trim() || `exit ${listing.code}`}`);
+    throw new Error(`hc ls could not list the job terminals: ${listing.stderr.trim() || (listing.code === 0 ? 'unreadable reply' : `exit ${listing.code}`)}`);
   }
 }
 
@@ -445,20 +474,31 @@ function claimCheck(detail, hostname) {
 }
 
 // Whether a live Herdr job terminal of `card`, launched from the integration checkout `checkout`, is running its job. Its
-// foreground counts only where its `hc get` record names the same terminal and is live by its own state; a live local job
-// terminal with no launch folder, or a record of another terminal, leaves it unavailable.
+// foreground counts only where its `hc get` record names the same terminal and is live by its own state. Every listed terminal
+// is judged: a running one answers at once, and one that cannot be judged (a live local one with no launch folder, a record of
+// another terminal or one in a state other than Herdr's live or finished) leaves the card unavailable only when none runs.
 /** @param {HerdrCommand} hc */
 async function jobLiveness(hc, card, checkout) {
   try {
+    /** @type {string | null} */
+    let unreadable = null;
     for (const { address, state, cwd } of await jobTerminals(hc, ['fabraik.role=job', `fabraik.card=${card}`])) {
-      if (!LOCAL_HERDR_TERMINAL.test(address) || (typeof cwd === 'string' && cwd !== checkout) || !isLive(address, state)) continue;
-      if (typeof cwd !== 'string') throw new Error(`hc ls gave job terminal ${address} no launch folder`);
-      const read = await readRecord(hc, address, 'tell whether it is running and its status',
-        (record) => (record.address === address ? interpretTerminal(record, record.state === 'live') : null));
-      if (read === null) throw new Error(`hc get ${address} returned another terminal`);
-      if (read.running) return { running: address };
+      try {
+        if (!LOCAL_HERDR_TERMINAL.test(address) || (typeof cwd === 'string' && cwd !== checkout) || !isLive(address, state)) continue;
+        if (typeof cwd !== 'string') throw new Error(`hc ls gave job terminal ${address} no launch folder`);
+        const read = await readRecord(hc, address, 'tell whether it is running and its status', (record) => {
+          if (record.address !== address) return null;
+          if (record.state !== 'live' && record.state !== 'finished') throw new Error();
+          return interpretTerminal(record, record.state === 'live');
+        });
+        if (read === null) throw new Error(`hc get ${address} returned another terminal`);
+        if (read.running) return { running: address };
+      } catch (error) {
+        if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') throw error;
+        unreadable ??= /** @type {Error} */ (error).message;
+      }
     }
-    return { running: null };
+    return unreadable === null ? { running: null } : { unavailable: unreadable };
   } catch (error) {
     const { code, message } = /** @type {NodeJS.ErrnoException} */ (error);
     return { unavailable: code === 'ENOENT' ? 'hc is not available' : message };
@@ -473,7 +513,7 @@ const errorCode = (error) => /** @type {NodeJS.ErrnoException} */ (error).code ?
 /**
  * @param {Date} claimedAt
  * @param {WorklogReads} reads
- * @param {{ parseReceipt: (line: string) => any, worklogFileName: (branch: string) => string }} runLog
+ * @param {{ parseReceipt: (line: string) => unknown, worklogFileName: (branch: string) => string }} runLog
  */
 function worklogActivity(card, worktree, claimedAt, reads, runLog) {
   const { readDir, stat, readFile } = reads;
@@ -515,7 +555,7 @@ function worklogActivity(card, worktree, claimedAt, reads, runLog) {
 // names another machine or a cloud build, which reads neither Herdr nor any file; else the liveness of its Herdr job
 // terminal, its last activity and its last recorded step. `git worktree list` is read once, and only for a checkable claim.
 /**
- * @param {{ claims: { number: number }[], details: Map<number, any>, hostname: string, now: Date, rungit: GitRunner, hc: HerdrCommand } & WorklogReads} options
+ * @param {{ claims: { number: number }[], details: Map<number, unknown>, hostname: string, now: Date, rungit: GitRunner, hc: HerdrCommand } & WorklogReads} options
  * @returns {Promise<Map<number, Observation>>}
  */
 export async function observeClaims({ claims, details, hostname, now, rungit, hc, readDir, stat, readFile }) {

@@ -21,7 +21,7 @@ import { FORMAT } from './owner-queue.mjs';
 
 const QUEUE = fileURLToPath(new URL('../../.agents/herdr/fabraik-queue/queue.mjs', import.meta.url));
 // What `queue.mjs` prints on stderr, with exit 2, for any argument shape it does not take.
-const QUEUE_USAGE = 'usage: node queue.mjs refresh [<terminals>] --home <dir> | menus [<terminals>] --home <dir> | clear-digest --home <dir> | act <key> <action> <version> [<reply>|<proposal>] --home <dir> | undo <key> <action> <record> --home <dir> | move <key> <move> <version> [<place>] --home <dir> | report <key> --home <dir> | show-first <key> <on|off> --home <dir> | waiting-menu <terminal> --home <dir> | answer-menu <terminal> <askId> --answer <json> --home <dir> | notify [--initialize] --home <dir> | open-coordinator <repository> <claude|codex> --home <dir>\n';
+const QUEUE_USAGE = 'usage: node queue.mjs refresh [<terminals>] --home <dir> | menus [<terminals>] --home <dir> | clear-digest --home <dir> | act <key> <action> <version> [<reply>|<proposal>] --home <dir> | undo <key> <action> <record> --home <dir> | move <key> <move> <version> [<place>] --home <dir> | report <key> --home <dir> | show-first <key> <on|off> --home <dir> | waiting-menu <terminal> --home <dir> | answer-menu <terminal> <askId> --answer <json> --home <dir> | notify [--initialize] --home <dir> | open-coordinator <repository> <claude|codex|antigravity> --home <dir>\n';
 
 const A = join('/', 'repos', 'a');
 const B = join('/', 'repos', 'b');
@@ -1941,11 +1941,11 @@ const isDisabled = (node) => called(node, 'disabled').at(-1)?.[0] === true;
 /**
  * @typedef {{ code: number, stdout: string, stderr: string }} ExecResult
  * @typedef {ExecResult | ((program: string, args: string[], options?: { timeout?: number }) => ExecResult | Promise<ExecResult>)} Exec what the stub `exec` resolves
- * @typedef {any} PanelHost the stub host a test drives: a mutable fixture, whose fields the tests set and read freely
+ * @typedef {any} PanelHost any because typing the host as an object with named members, or an index of unknown, fails tsc at about 700 uses (TS18046 'host.render' is of type 'unknown') across tests that set and read its fields freely
  */
 /**
  * @param {Exec} execResult
- * @param {any} [props]
+ * @param {object} [props]
  * @param {{ lifecycle?: boolean }} [options]
  * @returns {Promise<PanelHost>}
  */
@@ -2031,7 +2031,7 @@ async function loadPanel(execResult, props = {}, { lifecycle = false } = {}) {
     watchFolder: (path) => {
       if (starting !== null) starting.watcher = true;
       const entry = { path, settled: false, cancelled: false };
-      /** @type {Promise<any> & { cancel?: () => void }} */
+      /** @type {Promise<unknown> & { cancel?: () => void }} */
       const watch = new Promise((resolve, reject) => {
         entry.resolve = (paths) => { entry.settled = true; resolve(paths); };
         entry.reject = (error) => { entry.settled = true; reject(error); };
@@ -2301,7 +2301,7 @@ test("panel controls match each item's category and send its key, version and ac
   const boxed = { responses: ['Put aside', sendName(5)], boxes: [MERGE_PLACEHOLDER] };
   const unboxed = { responses: ['Put aside'], boxes: [] };
   const linearMerge = queueItem('merge', 'ENG-7', { version: versionOf(7) });
-  /** @type {{ why: string, item: any, responses: string[], boxes: string[], texts?: string[], answerLabel?: string, answer?: string, press?: string, expected?: any[] }[]} */
+  /** @type {{ why: string, item: ReturnType<typeof queueItem>, responses: string[], boxes: string[], texts?: string[], answerLabel?: string, answer?: string, press?: string, expected?: string[] }[]} */
   const rows = [
     { why: 'a merge answered by the send control', item: merge(), ...boxed, answerLabel: 'Answer to card 5', answer: 'yes',
       texts: [CARRY_LINE], press: sendName(5), expected: ['act', keyOf(5), 'answer', versionOf(5), 'yes'] },
@@ -2339,7 +2339,7 @@ test("panel controls match each item's category and send its key, version and ac
       assert.ok(!isDisabled(named(host.render(), row.press)), `${row.why}: the send control is on once the box holds words`);
     }
     if (row.press !== undefined) await host.click(named(host.render(), row.press));
-    assert.deepEqual(ran(host), row.press === undefined ? [] : [queueCall(.../** @type {any[]} */ (row.expected))], `${row.why}: the commands run`);
+    assert.deepEqual(ran(host), row.press === undefined ? [] : [queueCall(.../** @type {string[]} */ (row.expected))], `${row.why}: the commands run`);
   }
 
   // While a command of the item runs, the pressed button reads Working or the send control shows the spinner, and the
@@ -3125,14 +3125,14 @@ const herdrAgent = (address, status, n) => ({
 });
 const READ_IN_DECISIONS = "Read it in Decisions";
 // A queue whose `menus` prints `printed()`, a document or raw text, as it stands at each run; every other command succeeds.
-const menusPrint = (/** @type {() => any} */ printed) => (/** @type {string} */ _program, /** @type {string[]} */ args) => {
+const menusPrint = (/** @type {() => unknown} */ printed) => (/** @type {string} */ _program, /** @type {string[]} */ args) => {
   if (args[1] !== 'menus') return OK;
   const now = printed();
   return { code: 0, stdout: typeof now === 'string' ? now : `${JSON.stringify(now)}\n`, stderr: '' };
 };
 const commandsRun = (host) => ran(host).map(({ args }) => args[1]);
 
-/** @param {{ agents: any[], printed?: () => any, cache?: any, execResult?: Exec }} options */
+/** @param {{ agents: object[], printed?: () => unknown, cache?: object | null, execResult?: Exec }} options */
 async function inboxScene({ agents, printed = () => ({ items: [], problems: [] }), cache = panelCache([]), execResult = menusPrint(printed) }) {
   const host = await loadPanel(execResult, {}, { lifecycle: true });
   host.agentList = agents;
@@ -4108,25 +4108,25 @@ test('the open Floor sheet takes the keyboard when a press replaces the control 
   // 1 to 6. Each press starts with the keyboard on one handle and ends with it where the press leaves it. Steps 1 to 4
   // press a failure's Dismiss, whose receipt replaces it with Undo; a read then swaps the failure for a merge, whose
   // Put aside steps 5 and 6 press.
-  const pressFrom = async (/** @type {any[]} */ [number, start, name, result, after, drawn]) => {
+  const pressFrom = async (/** @type {[number, 'control' | 'Close', string, ExecResult, string, () => void]} */ [number, start, name, result, after, drawn]) => {
     answer = result;
     starts[start].focus();
     await host.click(buttonOf(host.render(), keyOf(5), name));
     assert.equal(holder(), after, `step ${number}: ${name} with the keyboard on ${start}`);
     drawn();
   };
-  for (const step of [
+  for (const step of /** @type {Parameters<typeof pressFrom>[0][]} */ ([
     [1, 'control', 'Dismiss', OK, 'sheet', line('Dismissed')],
     [2, 'control', 'Undo', OK, 'sheet', button('Dismiss')],
     [3, 'Close', 'Dismiss', OK, 'Close', line('Dismissed')],
     [4, 'Close', 'Undo', OK, 'Close', button('Dismiss')],
-  ]) await pressFrom(step);
+  ])) await pressFrom(step);
   host.setCache(waiting(versionOf(5)));
   await host.panel.load();
-  for (const step of [
+  for (const step of /** @type {Parameters<typeof pressFrom>[0][]} */ ([
     [5, 'control', 'Put aside', refused, 'sheet', line(`Put aside failed: ${refusal}`)],
     [6, 'control', 'Put aside', OK, 'sheet', line('Put aside; the queue confirms on its next read')],
-  ]) await pressFrom(step);
+  ])) await pressFrom(step);
 
   // An answer that lands after its press: `meanwhile` runs between the press and the answer.
   const lands = async (meanwhile) => {
@@ -4366,12 +4366,12 @@ const litIn = (role) => [role, `${role}1F`];
 const worktreeIn = (project, card) => `/repos/${project}/.claude/worktrees/job-${card}`;
 // A terminal as Herdr's terminals() gives it: `cwd` is the folder it was launched in, `live` its running program's folder,
 // and a null `state` is no report.
-const agentTerminal = (address, /** @type {{ name?: string | null, cwd?: string | null, live?: string | null, state?: string | null, app?: string, program?: any }} */ { name = null, cwd = null, live = null, state = null, app = 'claude-code', program = CLAUDE } = {}) => ({
+const agentTerminal = (address, /** @type {{ name?: string | null, cwd?: string | null, live?: string | null, state?: string | null, app?: string, program?: typeof CLAUDE }} */ { name = null, cwd = null, live = null, state = null, app = 'claude-code', program = CLAUDE } = {}) => ({
   address, name, cwd, foreground: live === null ? null : { cwd: live }, report: state === null ? null : { state, app }, program,
 });
 
 // floorScene loads at once, and the Floor asks knownAgents() as it loads, so Herdr's two lists are set first here.
-async function agentScene(boards, terminalList, /** @type {any} */ agentPrograms = KNOWN_AGENTS) {
+async function agentScene(boards, terminalList, /** @type {unknown} */ agentPrograms = KNOWN_AGENTS) {
   const host = await loadPanel(OK, FLOOR);
   host.terminalList = terminalList;
   host.agentPrograms = agentPrograms;
@@ -4812,7 +4812,7 @@ test("ANTI-REGRESSION: a project with no lead shows its own Coordinator's state 
       herdrPane('p0', 's1-coordinator', null, SHELL_PROGRAM), herdrPane('p1', 's1-coordinator', status),
     ] };
   };
-  /** @type {[string, any, string][]} */
+  /** @type {[string, { spaces: object[], machines: object[], panes: object[] }, string][]} */
   const cases = [
     ['a working Coordinator', scene('working'), 'Coordinator working'],
     ['a Coordinator waiting on you', scene('blocked'), 'Coordinator waiting on you'],
@@ -4866,6 +4866,82 @@ test('ANTI-REGRESSION: a Coordinator tab holding agents in several states says w
   }
 });
 
+test('1211 the Decisions tile saves Antigravity and offers Open Antigravity once only where Herdr lists it installed', async () => {
+  const repository = '/repos/a';
+  const ANTIGRAVITY = { key: 'antigravity', name: 'Antigravity', icon: 'icons/antigravity.svg', tint: false, agent: true, run: ['agy'], installed: true };
+  const listed = [...KNOWN_AGENTS, ANTIGRAVITY];
+  const missing = [...KNOWN_AGENTS, { ...ANTIGRAVITY, installed: false }];
+  const optedIn = { runtime: 'antigravity', installed: ['claude', 'codex', 'antigravity'] };
+  const button = 'Open Antigravity once';
+  const sceneOf = async (coordinator, programs) => decisionsAgentScene([], [{ repository, folder: repository, cards: [], moves: true, places: true, coordinator }], programs);
+  const openers = (tree) => buttonsIn(tree).filter((found) => controlName(found) === button);
+  const opens = (tree) => buttonsIn(tree).map(controlName).filter((name) => name?.startsWith('Open ')).sort();
+
+  const host = await sceneOf(optedIn, listed);
+  const tree = host.render();
+  assert.ok(strings(tree).includes('Saved default: Antigravity'), `the saved Antigravity default is drawn: ${strings(tree).join(' | ')}`);
+  assert.equal(colourOf(tree, 'Saved default: Antigravity'), 'muted');
+  assert.deepEqual(openers(tree).map(isDisabled), [false], 'one enabled Open Antigravity once control is drawn');
+  assert.deepEqual(opens(tree), ['Open Antigravity once', 'Open Claude Code once', 'Open Codex once'], 'Claude and Codex keep their controls');
+  await host.click(openers(tree)[0]);
+  assert.deepEqual(ran(host), [queueCall('open-coordinator', repository, 'antigravity')]);
+  assert.ok(strings(host.render()).includes('Requested Antigravity for this session.'));
+
+  const absent = (await sceneOf(optedIn, missing)).render();
+  assert.deepEqual(openers(absent), [], 'no control where Herdr lists Antigravity as not installed');
+  assert.ok(strings(absent).includes('Antigravity is not installed on this machine.'), strings(absent).join(' | '));
+  assert.equal(colourOf(absent, 'Antigravity is not installed on this machine.'), 'muted');
+
+  const unread = (await sceneOf(optedIn, new Error('herdr is starting'))).render();
+  assert.deepEqual(openers(unread), [], 'no control where the program list is unread');
+  assert.ok(strings(unread).includes('Antigravity availability not read: herdr is starting'), strings(unread).join(' | '));
+
+  const unsaved = (await sceneOf({ runtime: 'claude', installed: ['claude', 'codex'] }, listed)).render();
+  assert.deepEqual(openers(unsaved), [], 'no control without the opt-in');
+  assert.doesNotMatch(strings(unsaved).join('\n'), /Antigravity/, 'no Antigravity line without the opt-in');
+  assert.deepEqual(opens(unsaved), ['Open Claude Code once', 'Open Codex once']);
+
+  const tab = herdrTab('s1-coordinator', 'Coordinator');
+  const running = await sceneOf(optedIn, listed);
+  Object.assign(running, { spaceList: [herdrSpace('s1', repository, [tab])], paneList: [herdrPane('p1', tab.id, 'idle', { ...CLAUDE_CODE, key: 'antigravity', name: 'Antigravity' })] });
+  const busy = running.render();
+  assert.deepEqual(openers(busy).map(isDisabled), [true], 'a running agy pane disables opening');
+  assert.ok(strings(busy).includes('Coordinator is already open.'), strings(busy).join(' | '));
+});
+
+test('1211 the Decisions tile offers Antigravity only from a consistent saved choice and one readable program entry', async (t) => {
+  const repository = '/repos/a';
+  const ANTIGRAVITY = { key: 'antigravity', name: 'Antigravity', icon: 'icons/antigravity.svg', tint: false, agent: true, run: ['agy'], installed: true };
+  const button = 'Open Antigravity once';
+  const sceneOf = async (coordinator, programs) => decisionsAgentScene([], [{ repository, folder: repository, cards: [], moves: true, places: true, coordinator }], programs);
+  const opens = (tree) => buttonsIn(tree).map(controlName).filter((name) => name?.startsWith('Open '));
+  const inconsistentChoices = [{ runtime: 'claude', installed: ['claude', 'antigravity'] }, { runtime: 'antigravity', installed: ['claude'] }];
+
+  for (const inconsistent of inconsistentChoices) {
+    const tree = (await sceneOf(inconsistent, [...KNOWN_AGENTS, ANTIGRAVITY])).render();
+    assert.ok(strings(tree).join('\n').includes('invalid coordinator settings'), `${JSON.stringify(inconsistent)}: ${strings(tree).join(' | ')}`);
+    assert.ok(!opens(tree).includes(button), `${JSON.stringify(inconsistent)} draws no ${button}`);
+  }
+
+  const saved = { runtime: 'antigravity', installed: ['claude', 'antigravity'] };
+  const { installed, ...withoutInstalled } = ANTIGRAVITY;
+  for (const programs of [[...KNOWN_AGENTS, withoutInstalled], [...KNOWN_AGENTS, ANTIGRAVITY, { ...ANTIGRAVITY, installed: false }]]) {
+    const tree = (await sceneOf(saved, programs)).render();
+    const note = strings(tree).find((line) => line.startsWith('Antigravity availability not read:'));
+    assert.ok(note, strings(tree).join(' | '));
+    assert.equal(colourOf(tree, note), 'muted');
+    assert.ok(!opens(tree).includes(button), `no ${button} control`);
+    assert.ok(opens(tree).includes('Open Claude Code once'), 'Claude keeps its control');
+  }
+
+  const root = realpathSync(temporaryFolder(t, 'herdr-coordinator-'));
+  const { home, cache } = releasedHome(t, [root]);
+  for (const coordinator of inconsistentChoices) {
+    await refresh({ home, runCollector: () => collectorDocument({ board: { cards: [], moves: true, places: true, coordinator } }), terminals: NO_TERMINALS });
+    assert.deepEqual(cache().boards[0].coordinator, { unread: 'the queue reader returned invalid coordinator settings' }, JSON.stringify(coordinator));
+  }
+});
+
 test('a coordinator line draws its label muted and its state word in the foreground, on the Board header, the Floor row and the Decisions tile', async () => {
   const spaces = [herdrSpace('s1', '/repos/a', [herdrTab('s1-coordinator', 'Coordinator')])];
   // A blocked Coordinator, since the Floor row draws a coordinator line only when it waits on the owner.
@@ -4907,6 +4983,8 @@ if (process.argv.at(-1) === 'claude') {
   });
   const opened = cli('open-coordinator', repository, 'codex');
   assert.equal(opened.status, 0, opened.stdout + opened.stderr);
+  const antigravity = cli('open-coordinator', repository, 'antigravity');
+  assert.equal(antigravity.status, 0, antigravity.stdout + antigravity.stderr);
   const already = cli('open-coordinator', repository, 'claude');
   assert.equal(already.status, 5, already.stdout + already.stderr);
   assert.match(already.stdout + already.stderr, /already open/i);
@@ -4922,6 +5000,7 @@ if (process.argv.at(-1) === 'claude') {
   }
   assert.deepEqual(readFileSync(record, 'utf8').trim().split('\n').map((line) => JSON.parse(line)), [
     { cwd: repository, args: ['open', '--runtime', 'codex'], input: '' },
+    { cwd: repository, args: ['open', '--runtime', 'antigravity'], input: '' },
     { cwd: repository, args: ['open', '--runtime', 'claude'], input: '' },
   ], 'each allowed press starts one opener with fixed arguments, and refusals start none');
 
@@ -5274,7 +5353,7 @@ test("the Board's Needs you claims no count and nothing waiting while some cards
   const incomplete = 'Not every card was read, so more may be waiting on you';
   const unreadCard = boardCard(3, 'Unread one', 'In progress', 1, { unread: 'its details were not read' });
   const readCard = boardCard(3, 'Read one', 'In progress', 1);
-  for (const [why, items, cards, fields, cacheFields] of /** @type {[string, any[], any[], Record<string, any>?, Record<string, any>?][]} */ ([
+  for (const [why, items, cards, fields, cacheFields] of /** @type {[string, object[], object[], object?, object?][]} */ ([
     ['a card whose details were not read', [], [unreadCard]],
     ["its own project's problem item", [{ category: 'problem', repository: '/repos/a', problem: 'could not be read' }], [readCard]],
     ["its own project's problem line", [], [readCard], { problems: [A_LINE] }],
@@ -5571,7 +5650,7 @@ test('a card with no column, drawn in Backlog, offers Move to Ready', async () =
 
 test("a Board move press keeps the keyboard on the moved card's title", async () => {
   const raised = [MOVE_CARDS[0], MOVE_CARDS[1], { ...MOVE_CARDS[3], order: 1 }, { ...MOVE_CARDS[2], order: 2 }, MOVE_CARDS[4]];
-  for (const [name, card, after, ready] of /** @type {[string, number, any[], string[]][]} */ ([
+  for (const [name, card, after, ready] of /** @type {[string, number, object[], string[]][]} */ ([
     ['Move card 1 to Ready', 1, READIED_CARDS, ['Top work', 'Second work', 'Later']],
     ['Move card 6 up to place 1', 6, raised, ['Second work', 'Top work']],
   ])) {
@@ -5782,7 +5861,7 @@ test('while a card is dragged over a column that would take it the column is out
 });
 
 test('a release away from a column that takes the card, Esc from the press on, or a press after a release the Board never saw ends the drag with no move', async () => {
-  for (const [why, end, drop] of /** @type {[string, (drag: any, host?: any) => unknown, boolean][]} */ ([
+  for (const [why, end, drop] of /** @type {[string, (drag: ReturnType<typeof dragOn>, host: PanelHost) => unknown, boolean][]} */ ([
     ['a release outside every column', async (drag) => { drag.move(OUTSIDE); await drag.release(OUTSIDE); }, false],
     ['Esc', (_drag, host) => host.press('escape'), true],
     ['a press elsewhere on the Board', (drag) => drag.press(null, IN_READY), true],
@@ -5967,7 +6046,7 @@ test('ANTI-REGRESSION: a Board card shows Show me first as its read holds it, sa
   assert.equal(strings(tree).filter((text) => text === SHOW_FIRST_QUEUED).length, 1, 'only the In review card says a queued merge is not stopped');
   for (const line of [NOT_GITHUB, OLD_READER, SHOW_FIRST_OLD_READER]) assert.ok(!strings(tree).includes(line), `a board whose cards all carry their marker draws no "${line}"`);
 
-  for (const [why, cards, fields, line, switches] of /** @type {[string, any[], Record<string, any>, string, number[]][]} */ ([
+  for (const [why, cards, fields, line, switches] of /** @type {[string, object[], object, string, number[]][]} */ ([
     ['a board on another tracker', SHOW_CARDS, { moves: false }, NOT_GITHUB, []],
     ['a reader that predates moves', SHOW_CARDS, { moves: undefined }, OLD_READER, []],
     ['a reader that predates Show me first on one card', markedAs(4, undefined), {}, SHOW_FIRST_OLD_READER, [6, 7, 8]],
@@ -7392,7 +7471,7 @@ test('the Merged column shows the newest three and every merge whose record does
 
 // One public initialization per group supplies the opaque source fingerprint; the remaining cases clone its
 // valid journal and inject only the clock, collectors and native command boundary. No account or network is used.
-/** @typedef {any} NotificationBox one case of the fixture: a mutable record the tests read and the injected boundaries write */
+/** @typedef {any} NotificationBox any because a typed record fails tsc where `box.options`, `box.tick` and `box.prompt` are added after the literal (TS2722 'possibly undefined' if optional, a missing-property error at the literal if required) and `read()` returns the journal as JSON.parse reads it */
 function notificationFixture(t, notificationTick) {
   const folder = realpathSync(temporaryFolder(t, 'herdr-notification-'));
   const roots = [join(folder, 'first'), join(folder, 'second')];
@@ -7433,7 +7512,7 @@ function notificationFixture(t, notificationTick) {
   assert.equal(repeated.stderr, 'queue: notification unavailable: state-unavailable\n');
   assert.deepEqual(readFileSync(initializedJournal), before);
   let serial = 0;
-  const make = (/** @type {{ at?: string, started?: string, morningKey?: string | null, lastAttemptAt?: string | number | null, events?: any[], waits?: any[], morning?: any }} */ {
+  const make = (/** @type {{ at?: string, started?: string, morningKey?: string | null, lastAttemptAt?: string | number | null, events?: object[], waits?: object[], morning?: { time: string, timeZone: string } }} */ {
     at = '2026-11-06T03:00:00Z', started = '2026-11-05T14:00:00Z', morningKey = null,
     lastAttemptAt = null, events = [], waits = [{ card: 1, kind: 'question' }], morning = configuration.morning } = {}) => {
     writeConfiguration({ ...configuration, morning });
@@ -7495,7 +7574,7 @@ function notificationFixture(t, notificationTick) {
     box.prompt = () => box.calls.filter(({ argv }) => argv[0] === '--bg').at(-1)?.argv.at(-1);
     return box;
   };
-  const event = (card, at, /** @type {Record<string, any>} */ fields = {}) => ({ format: 1, root: roots[0], login: 'owner', account,
+  const event = (card, at, /** @type {object} */ fields = {}) => ({ format: 1, root: roots[0], login: 'owner', account,
     card, phase: 'build', disposition: 'built', at: new Date(at).toISOString(), id: sha256(`${card}/${at}/${JSON.stringify(fields)}`), ...fields });
   return { folder, roots, home, account, trustedDirectory, configuration, configHome, configPath, writeConfiguration,
     stateHome, initialState, initializedJournal, env, make, event };
@@ -7859,7 +7938,7 @@ test('phone notifications exclude private and foreign-account evidence', async (
   });
   const entry = (box, fields = {}) => ({ id: '7a4c17cf', name: box.read().pending.name, cwd: fixture.trustedDirectory,
     kind: 'background', startedAt: 1793923200000, state: 'done', ...fields });
-  for (const [name, response] of /** @type {[string, (box?: any) => string][]} */ ([
+  for (const [name, response] of /** @type {[string, (box: NotificationBox) => string][]} */ ([
     ['invalid JSON', () => markers[3]],
     ['object instead of array', () => '{}'],
     ['missing identity', () => '[]'],
@@ -7886,7 +7965,7 @@ test('phone notifications exclude private and foreign-account evidence', async (
       clean([box.logs, box.read()]);
     });
   }
-  for (const [name, response, id = null] of /** @type {[string, (box?: any) => string, string?][]} */ ([
+  for (const [name, response, id = null] of /** @type {[string, (box: NotificationBox) => string, string?][]} */ ([
     ['invalid JSON', () => markers[3]],
     ['object instead of array', () => '{}'],
     ['null unrelated entry', () => '[null]'],
@@ -8202,7 +8281,7 @@ test("a menu answer reads delivered only once the job's own hook signal shows it
   const undelivered = { answerable: false, delivery: 'undelivered', words: WORDS };
   // Each ask by its number: its terminal, that terminal's state (null: not in the list), the files it holds, and what the
   // queue must show. `answerable` is checked where given; `delivery` undefined means none of the three states.
-  /** @type {Record<number, { [field: string]: any }>} */
+  /** @type {Record<number, { at: string, state: string | null, pid?: number, fields?: object, files?: (id: string) => object, expect: { answerable?: boolean, delivery?: string, words?: any, optional?: boolean, unlisted?: boolean } }>} any because `words` is read as a string only where `delivery` is 'undelivered', which `string | undefined` fails to type (TS2345 at `includes(expect.words)`) without changing the assertion */
   const asks = {
     1: { at: 't1', state: 'blocked', expect: { answerable: true } },
     2: { at: 't2', state: 'blocked', files: answered, expect: { answerable: false, delivery: 'sent' } },

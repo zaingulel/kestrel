@@ -22,8 +22,6 @@ is edited, branched, or committed there; the git guard refuses the branching and
 worktree, never inside another job worktree, and all of the job's work happens there; the `resume` skill says where it
 lives and how the session enters it on each runtime.
 
-Before applying any bundled PostgreSQL example, read [docs/POSTGRES-EXAMPLES.md](docs/POSTGRES-EXAMPLES.md) whole and apply its caveats.
-
 The session that talks to the owner coordinates: it plans the cards that need no architect, hands every edit to a
 builder seat, settles reviews, and delivers; it never builds, except two changes it makes itself. One is wording-only: a
 change that touches no code, test, hook, guard or setting, and whose every replacement sentence the reviewed plan fixes
@@ -53,8 +51,7 @@ Planned work: the board card and its acceptance criteria (`node scripts/board.mj
 checks, never a prose status claim. In-flight work: a branch and its draft pull request. Durable constraints: this file,
 the scoped rules, and the standards and record documents indexed in [docs/README.md](docs/README.md). History: git, so
 an operating document is a current manual: no dates, backstory, stale counts or superseded status, and rationale only
-where it changes what the reader does. Explanation: When the guides are installed, `docs/AI-WORKFLOW.md` is their front page
-and links one page per topic, none of which owns a rule.
+where it changes what the reader does.
 
 Every owner question opens with one plain sentence naming the card and what the agent was doing, then says plainly what
 happened, what to decide and the options, before any workflow vocabulary. It names each card or pull request by
@@ -208,14 +205,15 @@ to the owner as a decision.
 ## Shared workflow adoption
 
 The files `.agents/factory-manifest.json` lists are shared workflow bytes, and `AGENTS.md` shares only the text between
-its `factory-shared` markers. Each shared file is authored only in the manifest's `canonical` repository, under `src/`,
-and reaches any other repository only through the manifest: by an install, which writes a shared file only where none is
-and leaves an identical one as it is, or by an update to a named release of the canonical repository through its
-verified manifest. An adopter's copy of a shared file differs from the canonical bytes only in the value of a seat's
-model, effort or turn-limit line that the adopter's own committed seat settings file names. An adopter carries no file
+its `factory-shared` markers. Each shared file is authored only in the manifest's `canonical` repository, under
+`src/`, and reaches any other repository only through the manifest. A workflow install writes a shared file only
+where none is and leaves an identical one as it is. A workflow update uses a named release of the canonical
+repository and its verified manifest. The standalone docs command extracts only its listed builder files from the
+same verified release into a versioned folder.
+An adopter's copy of a shared file differs from the canonical bytes only in the value of a seat's model, effort or
+turn-limit line that the adopter's own committed seat settings file names. An adopter carries no file
 of a runtime its settings file does not name, of the external review add-on unless that file turns it on, of the Herdr
-add-on unless that file turns it on, of the documentation sweep's shared files where that file turns it off, or of the seven guides
-`docs/AI-WORKFLOW{,-board,-enforcement,-evidence,-job,-runtimes,-seats}.md` where `workflowGuides` is `false`.
+add-on unless that file turns it on, or of the documentation sweep's shared files where that file turns it off.
 A file at any such path is refused like a changed byte. A shared change reaches adopters when the owner publishes a
 release and each adopter applies it on an update card; an urgent fix is authored in the canonical repository, released,
 and applied on the owner's decision.

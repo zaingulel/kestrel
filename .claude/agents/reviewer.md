@@ -57,8 +57,9 @@ Lenses:
    deciding question is **"is it TRUE?"**, not "does it change runtime?". Judge structure against
    `docs/CODING-STANDARDS.md`; skip anything ESLint already enforces.
    Then match the diff against the code-smell baseline: Fowler's smells (*Refactoring*, chapter 3) as the
-   `code-review` skill of mattpocock/skills carries them at commit 5b15a47f2d7150f545fbcacbfe381787fc0230dc. A smell
-   is a judgement call, never a hard violation: raise it under `quality` as `PLAUSIBLE`, its summary opening
+   `code-review` skill of mattpocock/skills carries them at commit 5b15a47f2d7150f545fbcacbfe381787fc0230dc. A smell is
+   a judgement call, never a hard violation: the list guides the search, and a smell that meets the **Finding bar** is
+   raised under `quality` as `PLAUSIBLE`, its summary opening
    "possible <smell>:" and naming the fix. A documented standard that endorses what a smell would flag wins, and the
    smell is not raised.
    - **Mysterious Name**: judged by the coding standards' canonical-names rule.
@@ -90,13 +91,14 @@ Lenses:
    no finding.
 6. **Evidence**: independently derive every coherent claim and its construction mode from the issue and final diff
    before reading the recorded selection. Check the delivered observer, independent oracle, discrimination proof, and
-   focused evidence against `docs/TESTING-STRATEGY.md`, including its protected-invariant and local subject floors and
+   focused evidence against `docs/TESTING-STRATEGY.md` and the `tdd` skill, including the protected-invariant and local
+   subject floors and
    the branch work log's executed results. Audit the pre-implementation failure that strategy requires and staged
    coordinator validation under `resume`'s "5. Build", including how its chronology audit under "6. Verify and review"
    settled each gap; later mutations cannot repair history. Derive base behaviour from the job base, not implementation
    earlier in the same job. A test that accepts the claimed wrong behaviour, or asserts wall-clock timing instead of the
    behaviour, is a finding. Check each mutation receipt's `diff=` against the passing run's as
-   `docs/TESTING-STRATEGY.md` says; a match is an unexecuted mutation, a finding.
+   the `tdd` skill's "Receipts" says; a match is an unexecuted mutation, a finding.
 7. **Spec conformance**: does the diff deliver what the originating board issue asked, and only that? Where
    `scripts/lib/board-config.mjs` exports `TRACKER = "jira"`, first read `docs/JIRA-CARDS.md` and use its
    "Review snapshots" card-text substitution instead of the GitHub issue read below. Where it exports
@@ -129,7 +131,8 @@ Rules:
   `review delivered in full`** — the orchestrator treats a result without it as capped.
 - `WebSearch`/`WebFetch` only to verify an external API or library contract the diff relies on; prefer official
   primary sources, check page dates, and treat unresolved community threads as leads.
-- Never wave a true finding through as a cosmetic nitpick; never inflate a preference into a finding. Chasing
+- Report each candidate that meets the **Finding bar** in `resume`'s review reference,
+  `.agents/skills/resume/references/review-and-push.md`, and put every other in `dismissed` with its reason. Chasing
   every finding leads to over-engineering: a finding whose remedy needs new machinery (a new subsystem,
   lifecycle, protocol, or guard layer) is a scope question for the owner, never a fix instruction.
 - A hypothetical finding names a realistic way it happens, the concrete input, state or sequence that reaches it

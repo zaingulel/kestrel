@@ -20,6 +20,6 @@ it. The pull request body gives the update's receipt, exit 0; a receipt of `chec
 drift line of that run quoted beside it, whose drift category is healthy and whose recorded release is the one
 the card names, whatever its other categories report; the receipts of the repository's own checks; each adopter
 part; and a link to the canonical repository's notes of each release applied, which link the pull request of each
-change. A true finding inside a released shared file is fixed only in the canonical repository the manifest
-names: it is filed there as `to-tickets` step 6 says and named under **Not done**, and whether it holds the update
-is settled as **Repair** under "6. Verify and review" says for any true finding.
+change. A true finding whose only fix changes a shared file's released bytes is fixed only in the canonical repository
+the manifest names, and **Repair** under "6. Verify and review" says how it is filed and recorded and whether it holds
+the update.

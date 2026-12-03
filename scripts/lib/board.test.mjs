@@ -10,18 +10,19 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { installFakeGh } from './fake-gh.mjs';
-import { fileURLToPath } from 'node:url';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { GITHUB_TEST_CONFIG, NEEDS_PARSER, copyToolkit, flagLiterals } from './board-toolkit-copy.mjs';
+import { GITHUB_TEST_CONFIG, MARKDOWN_TEST_CONFIG, NEEDS_PARSER, copyToolkit, flagLiterals } from './board-toolkit-copy.mjs';
 
 const toolkit = copyToolkit(GITHUB_TEST_CONFIG);
 after(() => toolkit.cleanup());
 
 // The fixtures load untyped; only the builders the recovery fixture is made of carry their module's types.
 /** @typedef {'hydratedItem' | 'issuesPage' | 'membership' | 'membershipsPage' | 'walkedIssue'} RecoveryBuilder */
-/** @typedef {Pick<typeof import('./board-fixtures.mjs'), RecoveryBuilder> & { [Name in Exclude<keyof typeof import('./board-fixtures.mjs'), RecoveryBuilder>]: any }} RecoveryFixtures */
+/** @typedef {Pick<typeof import('./board-fixtures.mjs'), RecoveryBuilder> & { [Name in Exclude<keyof typeof import('./board-fixtures.mjs'), RecoveryBuilder>]: any }} RecoveryFixtures any because typing every fixture export from its module fails tsc (TS2345 at 416, 540, 600, 601 and 1227: `string | undefined` and `content: ... | null` reach parameters that need `string` and an Issue card) without changing the assertions */
 
 const {
   boardReadExec,
@@ -185,6 +186,8 @@ test('BOARD_HELP names exactly the flags the parser accepts, and each one parses
     '--waits': ['--waits', '1'],
     '--herdr': ['--waits', '1', '--herdr'],
     '--intake': ['--intake', 'folder'],
+    '--project': ['--project', 'enrolled'],
+    '--worktree': ['--waits', '1', '--project', 'enrolled', '--worktree', 'folder'],
   };
   for (const flag of accepted) {
     assert.doesNotThrow(() => parseBoardArgs(validForm[flag] ?? [flag]), flag);
@@ -1285,6 +1288,12 @@ test('parseBoardPage throws when a page is not the configured, open project', ()
     () => parseMutated((project, owner) => { owner.login = 'someone-else'; }),
     new RegExp(`answered for ${BOARD_OWNER_TYPE} "someone-else".*BOARD_OWNER is "${BOARD_OWNER}".*board-config\\.mjs`, 's'),
   );
+  for (const login of [undefined, 7]) {
+    assert.throws(
+      () => parseMutated((project, owner) => { owner.login = login; }),
+      new RegExp(`answered for ${BOARD_OWNER_TYPE} "${login}".*BOARD_OWNER is "${BOARD_OWNER}".*board-config\\.mjs`, 's'),
+    );
+  }
   assert.throws(
     () => parseMutated((project) => { project.number = wrongProjectNumber; }),
     new RegExp(`answered for project ${wrongProjectNumber}.*BOARD_PROJECT_NUMBER is ${BOARD_PROJECT_NUMBER}.*board-config\\.mjs`, 's'),
@@ -1484,6 +1493,16 @@ test('normalizeItem keeps a blocker from another repository in openBlockers and 
   const card = normalizeItem(items[0]);
   assert.deepEqual(card.openBlockers, [11, 14]);
   assert.deepEqual(card.foreignBlockers, [{ repository: other, number: 11 }]);
+});
+
+test('normalizeItem does not tag a blocker from the board repository spelled in other letter case as foreign', () => {
+  const ownRepository = `${BOARD_OWNER}/${BOARD_REPOSITORY}`;
+  const otherCase = ownRepository.toUpperCase();
+  assert.notEqual(otherCase, ownRepository);
+  const { items } = parseNodes(guardNode({ blockers: [{ number: 15, state: 'OPEN', repository: { nameWithOwner: otherCase } }] }));
+  const card = normalizeItem(items[0]);
+  assert.deepEqual(card.openBlockers, [15]);
+  assert.equal(card.foreignBlockers, undefined);
 });
 
 test('normalizeItem publishes the routing view only — no Model, no Effort, no internal unresolved-content flag', () => {
@@ -2597,4 +2616,426 @@ test('every request of one board read shares one retry budget', () => {
     },
   );
   assert.deepEqual(pauses, []);
+});
+
+// ── an enrolled project's board, read as data ───────────────────────────────
+// A home reads an enrolled project's board from the identity its project list gives, never from the
+// configured board. Every name differs from the configured test board's, so a query that still
+// carries the configured owner, number or repository is visible in the recorded query text.
+const ENROLLED_BOARD = { owner: 'enrolled-owner', ownerType: 'user', project: 7, repository: 'enrolled-repo' };
+const ENROLLED_ITEM = { project: 7, owner: 'enrolled-owner' };
+const enrolledCard = (/** @type {string} */ id, /** @type {number} */ number) => ({
+  id,
+  content: { __typename: /** @type {const} */ ('Issue'), number, title: `enrolled card ${number}`, repository: { nameWithOwner: 'enrolled-owner/enrolled-repo' } },
+  status: 'Ready',
+  routing: 'Product',
+});
+function enrolledBoardPage(nodes) {
+  const page = leanBoardPage(nodes);
+  page.data.user.login = 'enrolled-owner';
+  page.data.user.projectV2.number = 7;
+  return page;
+}
+
+test("board: a project board read queries that project's owner, number and repository, never the configured board", () => {
+  // Card 5 is listed; card 6 is on the enrolled board but left out of the listing, so the issue walk
+  // recovers it; card 8's only membership is on the configured board, so it is no card of this board.
+  const read = boardReadExec({
+    board: [enrolledBoardPage([leanNode(enrolledCard('PVTI_enrolled5', 5))])],
+    issues: [issuesPage([
+      walkedIssue(5, [membership('PVTI_enrolled5', ENROLLED_ITEM)]),
+      walkedIssue(6, [membership('PVTI_enrolled6', ENROLLED_ITEM)]),
+      walkedIssue(8, [membership('PVTI_configured8')]),
+    ])],
+    items: [
+      hydratedItem(enrolledCard('PVTI_enrolled6', 6), ENROLLED_ITEM),
+      hydratedItem(enrolledCard('PVTI_configured8', 8)),
+    ],
+  });
+  const advisories = [];
+  let items;
+  let failure;
+  try {
+    items = fetchBoard(read.exec, { board: ENROLLED_BOARD, onOmission: (advisory) => advisories.push(advisory) });
+  } catch (error) {
+    failure = error;
+  }
+
+  const newest = commentPage(['second'], { totalCount: 2, hasPreviousPage: true, startCursor: 'cursor-a' });
+  const detailRead = boardReadExec({
+    other: (args) => (args.includes('before=cursor-a')
+      ? olderCommentPage(5, commentPage(['first'], { totalCount: 2 }))
+      : detailBatch({ i5: detailIssue(5, { comments: newest }) })),
+  });
+  const details = fetchCardDetails(detailRead.exec, [5], [], ENROLLED_BOARD);
+
+  const configured = new RegExp(`"${BOARD_OWNER}"|"${BOARD_REPOSITORY}"|projectV2\\(number:${BOARD_PROJECT_NUMBER}\\)`);
+  for (const args of [...read.calls, ...detailRead.calls]) {
+    const query = args.find((arg) => arg.startsWith('query=')) ?? '';
+    assert.doesNotMatch(query, configured);
+    const kind = boardRequestKind(args);
+    if (kind === 'board') {
+      assert.ok(query.includes('user(login:"enrolled-owner")'), query);
+      assert.ok(query.includes('projectV2(number:7)'), query);
+    } else if (kind !== 'items') {
+      assert.match(query, /repository\(owner:"enrolled-owner",? name:"enrolled-repo"\)/);
+    }
+  }
+  assert.equal(failure, undefined);
+  assert.deepEqual(read.calls.map(boardRequestKind), ['board', 'issues', 'closedIssues', 'items']);
+  assert.deepEqual(items.map((item) => [item.content.number, item.status]), [[5, 'Ready'], [6, 'Ready']]);
+  assert.equal(advisories.length, 1);
+  assert.match(advisories[0], /#6\b/);
+  assert.deepEqual(detailRead.calls.map((args) => args.find((arg) => arg.startsWith('before='))), [undefined, 'before=cursor-a']);
+  assert.deepEqual(details.get(5).comments, ['first', 'second']);
+});
+
+// The identity check names where an enrolled board's identity comes from: the home's project list, which
+// board-config.mjs never holds, so a message sending the reader there would send them to the wrong file.
+test('board: an enrolled board that fails its identity check names the home project list, not board-config.mjs', () => {
+  const otherOwner = leanBoardPage([leanNode(enrolledCard('PVTI_enrolled5', 5))]);
+  otherOwner.data.user.projectV2.number = 7;
+  const otherNumber = enrolledBoardPage([leanNode(enrolledCard('PVTI_enrolled5', 5))]);
+  otherNumber.data.user.projectV2.number = 3;
+  for (const [row, page] of [['another owner', otherOwner], ['another project number', otherNumber]]) {
+    const read = boardReadExec({ board: [page], issues: [issuesPage([])] });
+    assert.throws(() => fetchBoard(read.exec, { board: ENROLLED_BOARD }), (error) => {
+      const { message } = /** @type {Error} */ (error);
+      assert.ok(message.includes('home-projects.json'), `${row}: ${message}`);
+      assert.doesNotMatch(message, /board-config\.mjs/, row);
+      return true;
+    }, row);
+  }
+});
+
+// GitHub repository names are case-insensitive, and the home's resolver already accepts a clone whose origin differs
+// from its entry only in letter case, so the board an entry names is read whatever case its cards report.
+test('board: an enrolled board whose cards name its repository in other letter case is read', () => {
+  const mixedCase = (/** @type {string} */ id, /** @type {number} */ number) => {
+    const card = enrolledCard(id, number);
+    card.content.repository = { nameWithOwner: 'enrolled-owner/Enrolled-Repo' };
+    return card;
+  };
+  const read = boardReadExec({
+    board: [enrolledBoardPage([leanNode(mixedCase('PVTI_enrolled5', 5))])],
+    issues: [issuesPage([walkedIssue(5, [membership('PVTI_enrolled5', ENROLLED_ITEM)])])],
+  });
+  const items = fetchBoard(read.exec, { board: ENROLLED_BOARD });
+  assert.deepEqual(items.map((item) => [item.content.number, item.status]), [[5, 'Ready']]);
+});
+
+// GitHub owner logins are case-insensitive too, so an entry may spell its board's owner in another case than GitHub
+// returns it: the board page and every card's membership still answer for that board.
+test('board: an enrolled board whose owner GitHub spells in other letter case is read, and its omitted card recovered', () => {
+  // Card 5 is listed; card 6 is on the board but left out of the listing, so the issue walk recovers it.
+  const read = boardReadExec({
+    board: [enrolledBoardPage([leanNode(enrolledCard('PVTI_enrolled5', 5))])],
+    issues: [issuesPage([
+      walkedIssue(5, [membership('PVTI_enrolled5', ENROLLED_ITEM)]),
+      walkedIssue(6, [membership('PVTI_enrolled6', ENROLLED_ITEM)]),
+    ])],
+    items: [hydratedItem(enrolledCard('PVTI_enrolled6', 6), ENROLLED_ITEM)],
+  });
+  const advisories = [];
+  const items = fetchBoard(read.exec, { board: { ...ENROLLED_BOARD, owner: 'Enrolled-Owner' }, onOmission: (advisory) => advisories.push(advisory) });
+  assert.deepEqual(items.map((item) => [item.content.number, item.status]), [[5, 'Ready'], [6, 'Ready']]);
+  assert.equal(advisories.length, 1);
+  assert.match(advisories[0], /#6\b/);
+});
+
+// ── the home's board command on an enrolled project ─────────────────────────
+// A home is a toolkit copy that is its own git repository, whose `.agents/home-projects.json` enrols one real
+// clone with origin `enrolled-owner/enrolled-repo` on board `enrolled-owner` project 7. The command runs as its own
+// process from the home root against a fake `gh`, so only the recorded calls show which board it read.
+const gitVariables = () => Object.keys(process.env).filter((name) => name.startsWith('GIT_'));
+const gitEnvironment = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
+function git(args) {
+  const result = spawnSync('git', args, { encoding: 'utf8', env: gitEnvironment });
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout.trim();
+}
+// Repeated in board-move.test.mjs, whose home answers the move's calls through its own fake `gh`.
+function enrolledHome(configSource) {
+  const home = copyToolkit(configSource);
+  const projects = mkdtempSync(join(tmpdir(), 'enrolled-projects-'));
+  after(() => {
+    home.cleanup();
+    rmSync(projects, { recursive: true, force: true });
+  });
+  const source = join(projects, 'source');
+  const clone = join(projects, 'enrolled');
+  git(['init', '-q', source]);
+  git(['clone', '-q', source, clone]);
+  git(['-C', clone, 'remote', 'set-url', 'origin', 'https://github.com/enrolled-owner/enrolled-repo.git']);
+  git(['init', '-q', home.root]);
+  mkdirSync(join(home.root, '.agents'));
+  writeFileSync(join(home.root, '.agents', 'home-projects.json'), JSON.stringify({
+    projects: [{ name: 'enrolled', path: clone, repository: 'enrolled-owner/enrolled-repo', board: { tracker: 'github', owner: 'enrolled-owner', project: 7 }, coordinated: true }],
+  }));
+  return home;
+}
+const githubHome = enrolledHome(GITHUB_TEST_CONFIG);
+const markdownHome = enrolledHome(MARKDOWN_TEST_CONFIG);
+
+// Answers the owner's account type, the slurped board walk and the issue walks, and, where a test sets
+// FAKE_ENTRY_DETAILS, each card detail read: from FAKE_ENTRY_DETAILS where the query names the listed project's
+// repository, else from FAKE_HOME_DETAILS, the same-numbered cards of the home's own board. Any other call fails loud.
+const homeGh = installFakeGh('board-home-', `#!/usr/bin/env node
+const { appendFileSync } = require('node:fs');
+const args = process.argv.slice(2);
+appendFileSync(process.env.FAKE_GH_CALLS, JSON.stringify(args) + '\\n');
+import(${JSON.stringify(pathToFileURL(githubHome.script('lib/board-fixtures.mjs')).href)}).then(({ boardRequestKind }) => {
+  const kind = boardRequestKind(args);
+  if (JSON.stringify(args) === JSON.stringify(['api', 'users/enrolled-owner', '--jq', '.type'])) process.stdout.write('User\\n');
+  else if (kind === 'board' && args.includes('--paginate') && args.includes('--slurp')) process.stdout.write(process.env.FAKE_BOARD);
+  else if (kind === 'issues' || kind === 'closedIssues') process.stdout.write(process.env.FAKE_ISSUES);
+  else if (kind === 'other' && args[1] === 'graphql' && !args.includes('--paginate') && process.env.FAKE_ENTRY_DETAILS) {
+    const entry = args.some((arg) => arg.startsWith('query=') && arg.includes('repository(owner:"enrolled-owner" name:"enrolled-repo")'));
+    process.stdout.write(entry ? process.env.FAKE_ENTRY_DETAILS : process.env.FAKE_HOME_DETAILS);
+  } else {
+    process.stderr.write('unexpected gh invocation: ' + args.join(' '));
+    process.exitCode = 2;
+  }
+});
+`);
+after(() => homeGh.cleanup());
+
+function runFromHome(home, args, extraEnv = {}) {
+  const callsFile = homeGh.newCallsFile();
+  writeFileSync(callsFile, '');
+  const run = spawnSync(process.execPath, [home.script('board.mjs'), ...args], {
+    encoding: 'utf8',
+    timeout: 30_000,
+    cwd: home.root,
+    env: homeGh.env({
+      FAKE_BOARD: JSON.stringify([enrolledBoardPage([leanNode(enrolledCard('PVTI_enrolled5', 5))])]),
+      FAKE_ISSUES: JSON.stringify([issuesPage([])]),
+      FAKE_GH_CALLS: callsFile,
+      ...extraEnv,
+    }, gitVariables()),
+  });
+  return { ...run, calls: readFileSync(callsFile, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) };
+}
+
+test("board: --project lists the enrolled project's board from the home", () => {
+  const configured = new RegExp(`"${BOARD_OWNER}"|"${BOARD_REPOSITORY}"|projectV2\\(number:${BOARD_PROJECT_NUMBER}\\)`);
+  for (const [args, label] of [[[], 'Backlog/Ready'], [['--all'], 'all columns']]) {
+    const run = runFromHome(githubHome, ['--project', 'enrolled', ...args]);
+    const form = JSON.stringify(args);
+    assert.equal(run.status, 0, `${form}: ${run.stderr}`);
+    assert.match(run.stdout, new RegExp(`^Board enrolled-owner/enrolled-repo project 7 — ${label}: 1 of 1 item\\(s\\)$`, 'm'), form);
+    assert.match(run.stdout, /#5\b/, form);
+    const boardReads = run.calls.filter((call) => boardRequestKind(call) === 'board');
+    assert.equal(boardReads.length, 1, form);
+    const readQuery = boardReads[0].find((arg) => arg.startsWith('query='));
+    assert.ok(readQuery.includes('user(login:"enrolled-owner")'), readQuery);
+    assert.ok(readQuery.includes('projectV2(number:7)'), readQuery);
+    for (const call of run.calls) assert.doesNotMatch(call.find((arg) => arg.startsWith('query=')) ?? '', configured, form);
+  }
+});
+
+// Each refusal comes before anything is read: no `gh` call, and no read of the home's project list. Its cause is
+// the text before the usage line, so a usage that merely mentions both flags is no reason.
+test('board: --project is refused as a bare flag and with a home tracker other than GitHub, and --worktree goes only with --waits --project', () => {
+  /** @type {[typeof githubHome, string[], RegExp[]][]} */
+  const refused = [
+    [githubHome, ['--worktree', 'folder'], [/--worktree goes only with --waits --project/]],
+    [githubHome, ['--project'], [/--project/, /\bname\b/]],
+    [githubHome, ['--project', '--all'], [/--project/, /\bname\b/]],
+    [markdownHome, ['--project', 'enrolled'], [/--project/, /GitHub/, /markdown/]],
+    [listed.home, ['--waits', '5', '--project', 'listed'], [/--waits with --project takes one --worktree/]],
+    [listed.home, ['--project', 'listed', '--worktree', 'folder'], [/--waits with --project takes one --worktree/]],
+  ];
+  for (const [home, args, reasons] of refused) {
+    const run = runFromHome(home, args);
+    const form = JSON.stringify(args);
+    assert.equal(typeof run.status, 'number', form);
+    assert.notEqual(run.status, 0, form);
+    const cause = run.stderr.split('usage:')[0];
+    for (const reason of reasons) assert.match(cause, reason, `${form}: ${run.stderr}`);
+    assert.ok(!cause.includes('home-projects.json'), `${form}: ${run.stderr}`);
+    assert.deepEqual(run.calls, [], form);
+  }
+});
+
+// ── the home's intake and waits judgement on a listed project ───────────────
+// A home whose list names the same clone with no `coordinated` mark, so only the board tools serve it. The home's
+// fetched main sets `waitForOwner` to `always` and the clone's to `when-needed`; the clone has a job worktree on
+// `job/5` with a commit of its own, holding card 5's saved write-up for that commit, and one on `job/6`, the branch of
+// the card claimed on this machine. The
+// home registers no job worktree and holds no write-up, so a run that reads the home where it should read the clone
+// prints another answer.
+const LISTED_GIT = ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false'];
+function commitSettings(checkout, level) {
+  mkdirSync(join(checkout, '.agents'), { recursive: true });
+  writeFileSync(join(checkout, '.agents', 'factory-settings.json'), `{"version":1,"waitForOwner":"${level}"}`);
+  git(['-C', checkout, 'add', '.agents/factory-settings.json']);
+  git(['-C', checkout, ...LISTED_GIT, 'commit', '-q', '-m', 'settings']);
+  git(['-C', checkout, 'update-ref', 'refs/remotes/origin/main', 'HEAD']);
+}
+// A write-up written by hand from the pull request template's grammar that holds nothing at when-needed.
+const LISTED_CLEAR_WRITE_UP = [
+  '## Not done', '', 'Nothing', '',
+  '## Merge Danger', '', 'Undo: easy, a later commit reverts it.', 'Reach: narrow, one file.', '',
+  '## Evidence', '', 'no visual change', '', 'Passed: focused tests and lint.', 'Failed: none', 'Untested: none', '',
+  '## Review', '', 'Review: tier=code rounds=1 raised=0 fixed=0 dismissed=0 deferred=0', '',
+].join('\n');
+function listedHome() {
+  const home = enrolledHome(GITHUB_TEST_CONFIG);
+  const listPath = join(home.root, '.agents', 'home-projects.json');
+  const { projects: [{ coordinated, ...entry }] } = JSON.parse(readFileSync(listPath, 'utf8'));
+  assert.equal(coordinated, true);
+  writeFileSync(listPath, JSON.stringify({ projects: [{ ...entry, name: 'listed' }] }));
+  commitSettings(home.root, 'always');
+  commitSettings(entry.path, 'when-needed');
+  const jobs = mkdtempSync(join(tmpdir(), 'listed-jobs-'));
+  after(() => rmSync(jobs, { recursive: true, force: true }));
+  const waits = join(jobs, 'job-5');
+  const claimed = join(jobs, 'job-6');
+  git(['-C', entry.path, 'worktree', 'add', '-q', '-b', 'job/5', waits]);
+  git(['-C', entry.path, 'worktree', 'add', '-q', '-b', 'job/6', claimed]);
+  git(['-C', waits, ...LISTED_GIT, 'commit', '-q', '--allow-empty', '-m', 'job 5 work']);
+  const review = join(waits, '.claude', 'worklog', `job_5-review-${git(['-C', waits, 'rev-parse', 'HEAD'])}`);
+  mkdirSync(review, { recursive: true });
+  writeFileSync(join(review, 'body.md'), LISTED_CLEAR_WRITE_UP);
+  return { home, clone: entry.path, waits, jobs };
+}
+const listed = listedHome();
+
+// What one detail read answers for each [number, body, comment] card of repository `repository`.
+const listedDetails = (repository, ...cards) => JSON.stringify({
+  data: {
+    repository: Object.fromEntries(cards.map(([number, body, comment]) => [`i${number}`, {
+      number,
+      body,
+      parent: null,
+      comments: {
+        totalCount: 1,
+        pageInfo: { hasPreviousPage: false, startCursor: null },
+        nodes: [{ body: comment, url: `https://github.com/${repository}/issues/${number}#issuecomment-1`, author: { login: 'example-owner' } }],
+      },
+    }])),
+  },
+});
+
+test("board: --project --intake heads the intake with the listed project's board and reads each card from its repository", () => {
+  const folder = mkdtempSync(join(listed.jobs, 'intake-'));
+  const claim = `Claim: ${hostname()}, Codex, 2020-01-01T00:00Z`;
+  const claimedCard = { ...enrolledCard('PVTI_enrolled6', 6), status: 'In progress' };
+  const run = runFromHome(listed.home, ['--project', 'listed', '--intake', folder], {
+    FAKE_BOARD: JSON.stringify([enrolledBoardPage([leanNode(enrolledCard('PVTI_enrolled5', 5)), leanNode(claimedCard)])]),
+    FAKE_ENTRY_DETAILS: listedDetails('enrolled-owner/enrolled-repo', [5, 'The listed project card 5 body.', 'a comment'], [6, 'The listed project card 6 body.', claim]),
+    FAKE_HOME_DETAILS: listedDetails(`${BOARD_OWNER}/${BOARD_REPOSITORY}`, [5, 'The home card 5 body.', 'a comment'], [6, 'The home card 6 body.', 'a comment']),
+  });
+
+  assert.equal(run.status, 3, run.stderr);
+  assert.equal(run.stdout.split('\n')[0], 'Board enrolled-owner/enrolled-repo project 7 — Backlog/Ready: 1 of 2 item(s)', run.stdout);
+  for (const number of [5, 6]) {
+    const cardText = readFileSync(join(folder, intakeCardFileName(number)), 'utf8');
+    assert.ok(cardText.includes(`The listed project card ${number} body.`), cardText);
+    assert.ok(!cardText.includes('The home card'), cardText);
+  }
+  const detailReads = run.calls.filter((call) => boardRequestKind(call) === 'other' && call[1] === 'graphql');
+  assert.ok(detailReads.length > 0, JSON.stringify(run.calls));
+  for (const call of detailReads) {
+    assert.ok(call.some((arg) => arg.startsWith('query=') && arg.includes('repository(owner:"enrolled-owner" name:"enrolled-repo")')), JSON.stringify(call));
+  }
+  // The clone registers a worktree on job/6 with no worklog, which the home does not.
+  const row = run.stderr.split('\n').find((line) => line.startsWith('#6 [In progress] ') && line.includes('no closing pull request'));
+  assert.match(row ?? '', /; last step: no step recorded — /, run.stderr);
+});
+
+test("board: --project --waits judges the job worktree's write-up and settings and the project's marker", () => {
+  const run = runFromHome(listed.home, ['--project', 'listed', '--waits', '5', '--worktree', listed.waits]);
+
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout, 'merges 5\n');
+  const boardReads = run.calls.filter((call) => boardRequestKind(call) === 'board');
+  assert.equal(boardReads.length, 1, JSON.stringify(run.calls));
+  const readQuery = boardReads[0].find((arg) => arg.startsWith('query='));
+  assert.ok(readQuery.includes('user(login:"enrolled-owner")'), readQuery);
+  assert.ok(readQuery.includes('projectV2(number:7)'), readQuery);
+
+  const marked = { ...enrolledCard('PVTI_enrolled5', 5) };
+  marked.content = { ...marked.content, labels: ['show-me-first'] };
+  const held = runFromHome(listed.home, ['--project', 'listed', '--waits', '5', '--worktree', listed.waits], {
+    FAKE_BOARD: JSON.stringify([enrolledBoardPage([leanNode(marked)])]),
+  });
+  assert.equal(held.status, 0, held.stderr);
+  assert.equal(held.stdout, 'waits 5: show-me-first\n');
+});
+
+// new behaviour: Windows can give a folder an 8.3 short name beside the long one git registers (not guaranteed, hence the skip), and either names the folder.
+const shortNameOf = (path) => {
+  const read = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '[Console]::OutputEncoding = [Text.Encoding]::UTF8; (New-Object -ComObject Scripting.FileSystemObject).GetFolder($env:SHORT_NAME_OF).ShortPath'], { encoding: 'utf8', env: { ...process.env, SHORT_NAME_OF: path } });
+  assert.equal(read.status, 0, read.stderr);
+  return read.stdout.trim();
+};
+
+test('board: --project --waits accepts a registered worktree or clone named by its Windows short name', { skip: process.platform !== 'win32' && 'only Windows gives a folder an 8.3 short name' }, (t) => {
+  const short = shortNameOf(listed.waits);
+  if (short === listed.waits) {
+    t.skip('this volume makes no 8.3 short names');
+    return;
+  }
+  const byShortName = runFromHome(listed.home, ['--project', 'listed', '--waits', '5', '--worktree', short]);
+  assert.equal(byShortName.status, 0, byShortName.stderr);
+  assert.equal(byShortName.stdout, 'merges 5\n');
+
+  const listPath = join(listed.home.root, '.agents', 'home-projects.json');
+  const original = readFileSync(listPath, 'utf8');
+  try {
+    const { projects: [entry] } = JSON.parse(original);
+    writeFileSync(listPath, JSON.stringify({ projects: [{ ...entry, path: shortNameOf(listed.clone) }] }));
+    const byShortClone = runFromHome(listed.home, ['--project', 'listed', '--waits', '5', '--worktree', listed.waits]);
+    assert.equal(byShortClone.status, 0, byShortClone.stderr);
+    assert.equal(byShortClone.stdout, 'merges 5\n');
+
+    // The same clone listed twice, once by its long path and once by its short name, is one real path: refused.
+    writeFileSync(listPath, JSON.stringify({ projects: [entry, { ...entry, name: 'listed-short', path: shortNameOf(listed.clone) }] }));
+    const byTwoNames = runFromHome(listed.home, ['--project', 'listed', '--waits', '5', '--worktree', listed.waits]);
+    assert.notEqual(byTwoNames.status, 0, byTwoNames.stdout);
+    assert.match(byTwoNames.stderr, /the real path .* is listed more than once/);
+    assert.equal(byTwoNames.stdout, '');
+    assert.deepEqual(byTwoNames.calls, []);
+  } finally {
+    writeFileSync(listPath, original);
+  }
+});
+
+test("board: --waits --worktree is refused unless the path is a registered worktree of the listed project's clone", () => {
+  const notAWorktree = mkdtempSync(join(listed.jobs, 'plain-'));
+  // A worktree of the clone whose folder was deleted without a prune, so the clone still registers it, and which a
+  // separate repository has since taken.
+  const stale = join(mkdtempSync(join(listed.jobs, 'stale-')), 'job-7');
+  git(['-C', listed.clone, 'worktree', 'add', '-q', '-b', 'job/7', stale]);
+  rmSync(stale, { recursive: true, force: true });
+  git(['init', '-q', stale]);
+  // A worktree of the clone moved by hand: git still registers its old path, and the folder now sits at a new one.
+  const movedFrom = join(mkdtempSync(join(listed.jobs, 'moved-')), 'job-8');
+  git(['-C', listed.clone, 'worktree', 'add', '-q', '-b', 'job/8', movedFrom]);
+  const movedTo = join(mkdtempSync(join(listed.jobs, 'moved-to-')), 'job-8');
+  renameSync(movedFrom, movedTo);
+  // A stale registration inside the clone whose folder is now a plain folder, so it resolves to the clone's checkout.
+  const nested = join(listed.clone, '.claude', 'worktrees', 'job-9');
+  git(['-C', listed.clone, 'worktree', 'add', '-q', '-b', 'job/9', nested]);
+  rmSync(nested, { recursive: true, force: true });
+  mkdirSync(nested, { recursive: true });
+  /** @type {[string, string][]} */
+  const rows = [
+    ['a folder that is no worktree', notAWorktree],
+    ['a worktree of another repository', listed.home.root],
+    ['a stale registration whose folder another repository holds', stale],
+    ['a worktree of the listed clone moved by hand', movedTo],
+    ['a stale registration whose folder is a plain folder inside the clone', nested],
+  ];
+  for (const [row, path] of rows) {
+    const run = runFromHome(listed.home, ['--project', 'listed', '--waits', '5', '--worktree', path]);
+    assert.equal(typeof run.status, 'number', row);
+    assert.notEqual(run.status, 0, row);
+    assert.match(run.stderr, /--worktree/, `${row}: ${run.stderr}`);
+    assert.ok(run.stderr.includes(path), `${row}: ${run.stderr}`);
+    assert.doesNotMatch(run.stdout, /\b(merges|waits) 5\b/, row);
+    assert.deepEqual(run.calls, [], row);
+  }
 });

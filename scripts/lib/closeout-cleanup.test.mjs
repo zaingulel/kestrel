@@ -12,18 +12,20 @@ import { spawnSync } from 'node:child_process';
 import {
   existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { createServer } from 'node:net';
-import { delimiter, dirname, join, parse, relative } from 'node:path';
+import { delimiter, dirname, join, parse, relative, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
-import { parseWorktreeList, runCommand } from './closeout-cleanup.mjs';
+import { cleanupJob, cleanupRecord, jobSeams, parseCleanupArgs, parseWorktreeList, runCommand } from './closeout-cleanup.mjs';
 import { gitEnvironment } from './factory-sync.mjs';
 import { main } from '../closeout-cleanup.mjs';
 import { runFolderPrefix } from './run-folder.mjs';
+import * as boardConfig from './board-config.mjs';
+import { trackerOf } from './tracker.mjs';
 
-const USAGE = 'usage: node scripts/closeout-cleanup.mjs <issue> [--pr <canonical HTTPS GitHub PR URL>] [--scratch <absolute path>]... [--regenerated <worktree-relative path>]...';
+const USAGE = 'usage: node scripts/closeout-cleanup.mjs <issue> [--pr <canonical HTTPS GitHub PR URL>] [--scratch <absolute path>]... [--regenerated <worktree-relative path>]... [--outer-folder <absolute path>] [--record <absolute file>] | --retry';
 const GIT = { command: 'git', env: { GIT_TERMINAL_PROMPT: '0' } };
 const HEAD = '1'.repeat(40);
 const MERGE = '2'.repeat(40);
@@ -34,6 +36,9 @@ const PR_FIELDS = 'state,mergedAt,mergeCommit,headRefName,headRefOid,isCrossRepo
 const mergedPr = () => ({ state: 'MERGED', mergedAt: '2026-10-18T10:00:00Z', mergeCommit: { oid: MERGE },
   headRefName: 'job/23', headRefOid: HEAD, isCrossRepository: false, baseRefName: 'main', url: PR_URL });
 const reply = (status, stdout = '', stderr = '') => ({ status, stdout, stderr });
+// What `gh issue view 23 --json state` answers for the job's card.
+const CARD_CLOSED = reply(0, '{"state":"CLOSED"}\n');
+const CARD_OPEN = reply(0, '{"state":"OPEN"}\n');
 // A fixture a case configures: null stands for the command not installed, which such a case never sets.
 /** @template T @param {T | null} fixture @returns {T} */
 const present = (fixture) => {
@@ -174,9 +179,8 @@ function scenario(t, worktreeParts = ['wt']) {
     if (name === 'git') {
       if (state.pr && key === 'branch -d job/23') assert.deepEqual(options.env, { ...GIT.env, LC_ALL: 'C' });
       else assert.equal(options.env, GIT.env, `git ran without the seam's environment: ${key}`);
+      if (key === 'remote get-url origin') return state.origin ?? reply(0, 'https://github.com/example/workflow.git\n');
       if (state.pr) {
-        if (key === 'remote get-url origin') return state.origin ?? reply(0, 'https://github.com/example/workflow.git\n');
-        if (key === 'rev-parse --verify --quiet refs/remotes/origin/main') return state.main ?? reply(0, `${MAIN}\n`);
         if (key === `merge-base --is-ancestor ${MERGE} ${MAIN}`) return state.ancestor ?? reply(0);
         if (key === 'rev-parse --verify refs/heads/job/23') return state.tip?.() ?? reply(0, `${HEAD}\n`);
         if (key === 'branch -D -- job/23') {
@@ -185,7 +189,13 @@ function scenario(t, worktreeParts = ['wt']) {
           return reply(0);
         }
       }
-      if (key === 'worktree list --porcelain -z') return state.worktreeList ?? reply(0, worktreeListing(state.records));
+      if (key === 'rev-parse --verify --quiet refs/remotes/origin/main') return state.main ?? reply(0, `${MAIN}\n`);
+      // The direct route's proof, answered not merged unless a case says otherwise: HEAD is no ancestor of origin/main.
+      if (key === `merge-base --is-ancestor ${HEAD} ${MAIN}`) return state.headAncestor ?? reply(1);
+      if (key === `log -1 --format=%B ${HEAD}`) return state.message ?? reply(0, 'job changes\n');
+      if (key === 'worktree list --porcelain -z') return state.worktreeList ?? reply(0, worktreeListing(state.records, state.head?.()));
+      // The job worktree's own HEAD, which `state.head` can move partway through a run.
+      if (args[0] === '-C' && args[1] === worktree && args[2] === 'rev-parse' && args.at(-1) === 'HEAD') return reply(0, `${state.head?.() ?? HEAD}\n`);
       if (key === 'rev-parse --verify --quiet refs/heads/job/23') return state.branch ? reply(0, `${HEAD}\n`) : reply(1);
       if (key === `-C ${worktree} status --porcelain -z --untracked-files=normal --ignored=matching`) {
         state.onStatus?.();
@@ -201,7 +211,7 @@ function scenario(t, worktreeParts = ['wt']) {
         const listed = (state.tracked[args[2]] ?? []).filter((path) => path === args[6] || path.startsWith(`${args[6]}/`));
         return reply(0, listed.map((path) => `${path}\0`).join(''));
       }
-      if (key === `worktree remove ${worktree}`) {
+      if (key === `worktree remove ${worktree}` || key === `worktree remove --force ${worktree}`) {
         if (state.removeRefusal) return reply(128, '', state.removeRefusal);
         rmSync(worktree, { recursive: true });
         state.records = state.records.filter((record) => record.path !== worktree);
@@ -214,6 +224,11 @@ function scenario(t, worktreeParts = ['wt']) {
         state.branch = false;
         return reply(0, 'Deleted branch job/23 (was 1111111).\n');
       }
+    }
+    if (name === 'gh' && args[0] === 'issue') {
+      assert.deepEqual(args.slice(0, 3), ['issue', 'view', '23']);
+      assert.equal(args[args.indexOf('--json') + 1], 'state');
+      return state.issue;
     }
     if (name === 'gh' && state.pr) {
       assert.deepEqual(args, ['pr', 'view', '42', '--repo', 'github.com/example/workflow', '--json', PR_FIELDS]);
@@ -308,17 +323,20 @@ function scenario(t, worktreeParts = ['wt']) {
   const fixtureTmpdir = join(root, 'fixture-tmp');
   mkdirSync(fixtureTmpdir);
   const kill = (pid, signal) => { throw new Error(`unexpected signal ${signal} to pid ${pid}`); };
+  const dependencies = {
+    run, platform: 'linux', cwd: mainDir, home: root, codexHome: '', pid: process.pid,
+    scriptPath: join(mainDir, 'scripts', 'closeout-cleanup.mjs'), git: GIT, tmpdir: fixtureTmpdir, kill,
+  };
   const cleanup = async (args = ['23'], seams = {}) => {
     const out = [];
     const err = [];
     const output = { log: (line) => out.push(line), error: (line) => err.push(line) };
-    const exitCode = withoutDockerSelection(() => main(args, {
-      output, run, platform: 'linux', cwd: mainDir, home: root, codexHome: '', pid: process.pid,
-      scriptPath: join(mainDir, 'scripts', 'closeout-cleanup.mjs'), git: GIT, tmpdir: fixtureTmpdir, kill, ...seams,
-    }));
+    const exitCode = withoutDockerSelection(() => main(args, { output, ...dependencies, ...seams }));
     return { exitCode, out, err };
   };
-  return { root, mainDir, worktree, state, calls, executions, unexpected, run, cleanup };
+  // cleanupJob itself, for a request the command line cannot express, such as the identities a retry passes.
+  const job = (request) => withoutDockerSelection(() => cleanupJob(request, /** @type {NonNullable<ReturnType<typeof jobSeams>>} */ (jobSeams(dependencies))));
+  return { root, mainDir, worktree, state, calls, executions, unexpected, run, cleanup, job };
 }
 
 // The path of an in-use lookup, `lsof -nP -Fpcfn [-x f +D] <path>`, when `-x f +D` is given exactly for a directory.
@@ -329,9 +347,9 @@ function lsofTarget(args) {
   return (lstatSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false) === directory ? path : null;
 }
 
-function worktreeListing(records) {
+function worktreeListing(records, head = HEAD) {
   return records.map(({ path, branch, prunable }) => [
-    `worktree ${path}`, `HEAD ${HEAD}`, branch ? `branch ${branch}` : 'detached',
+    `worktree ${path}`, `HEAD ${head}`, branch ? `branch ${branch}` : 'detached',
     ...(prunable ? ['prunable gitdir file points to non-existent location'] : []), '',
   ].join('\0') + '\0').join('');
 }
@@ -350,12 +368,19 @@ function dockerAnswer(docker, args) {
     const stdout = ids.filter(find).map((id) => `${JSON.stringify(find(id))}\n`).join('');
     return reply(missing.length ? 1 : 0, stdout, missing.map((id) => `Error response from daemon: No such container: ${id}\n`).join(''));
   }
+  // The recheck of stopped containers' state before a removal: one State line per found container, in id order.
+  if (key.startsWith('inspect --type container --format {{json .State}} ')) {
+    const ids = args.slice(5);
+    const missing = ids.filter((id) => !find(id));
+    const stdout = ids.filter(find).map((id) => `${JSON.stringify(find(id)?.State)}\n`).join('');
+    return reply(missing.length ? 1 : 0, stdout, missing.map((id) => `Error response from daemon: No such container: ${id}\n`).join(''));
+  }
   if (args.length === 5 && args.slice(0, 4).join(' ') === 'volume inspect --format {{json .}}') {
     return docker.volumes?.[args[4]] ?? reply(1, '', `Error response from daemon: get ${args[4]}: no such volume\n`);
   }
   if ((args[0] === 'stop' || args[0] === 'rm') && args.length === 2 && find(args[1])) {
     if (docker.refuse?.[args[0]]) return reply(1, '', docker.refuse[args[0]]);
-    if (args[0] === 'stop') find(args[1]).State.Running = false;
+    if (args[0] === 'stop') Object.assign(find(args[1]).State, { Running: false, Status: 'exited' });
     else docker.containers = docker.containers.filter(({ Id }) => Id !== args[1]);
     return reply(0, `${args[1]}\n`);
   }
@@ -407,7 +432,12 @@ test('each invalid argument exits 2 with usage and no external call', async (t) 
     ['23', '--scratch', 'relative/path'], ['23', '--scratch', '/fixture/x/'], ['23', '--scratch', '/fixture/../x'],
     ['23', '--scratch', '/fixture/a\nb'], ['23', '--regenerated', '/abs'], ['23', '--regenerated', '.'],
     ['23', '--regenerated', '..'], ['23', '--regenerated', '../x'], ['23', '--regenerated', 'a/../b'],
-    ['23', '--regenerated', 'a\tb'],
+    ['23', '--regenerated', 'a\tb'], ['23', '--outer-folder'], ['23', '--outer-folder', 'relative/path'],
+    ['23', '--record'], ['23', '--record', 'relative/path'], ['23', '--record', '/fixture/x/'], ['23', '--record', '/fixture/../x'],
+    ['23', '--record', '/fixture/a\nb'], ['23', '--record', '/fixture/a', '--record', '/fixture/b'],
+    ['--retry', '23'], ['23', '--retry'], ['--retry', '--retry'], ['--retry=yes'], ['--retry', 'x'],
+    ['--retry', '--scratch', '/fixture/x'], ['--retry', '--regenerated', 'x'], ['--retry', '--pr', PR_URL],
+    ['--retry', '--outer-folder', '/fixture/x'], ['--retry', '--record', '/fixture/x'],
   ];
   for (const args of invalid) {
     const { exitCode, out, err } = await s.cleanup(args);
@@ -416,6 +446,16 @@ test('each invalid argument exits 2 with usage and no external call', async (t) 
     assert.equal(err.at(-1), USAGE, JSON.stringify(args));
   }
   assert.deepEqual(s.calls, []);
+});
+
+// new behaviour
+test('--outer-folder is repeatable and parses to each normalized absolute path once, in order', () => {
+  const [a, b] = [resolve('/fixture/a'), resolve('/fixture/b')];
+  assert.deepEqual(parseCleanupArgs(['23', '--outer-folder', b, '--outer-folder', a, '--outer-folder', b]),
+    { issue: '23', scratch: [], regenerated: [], outerFolders: [b, a] });
+  assert.deepEqual(parseCleanupArgs(['23', '--outer-folder', a]), { issue: '23', scratch: [], regenerated: [], outerFolders: [a] });
+  assert.deepEqual(parseCleanupArgs(['23']), { issue: '23', scratch: [], regenerated: [] });
+  assert.ok(parseCleanupArgs(['23', '--outer-folder', a, '--outer-folder', 'relative/path']).error);
 });
 
 test('a Linear issue ID is accepted as the issue and names the job/<ID> branch', async (t) => {
@@ -523,17 +563,18 @@ test('a container bound below the worktree is stopped and removed, then the work
 });
 
 test('ANTI-REGRESSION: a running container bound above the worktree retains it and the branch and is not stopped', { skip: SKIP_POSIX }, async (t) => {
-  for (const [name, record] of /** @type {Array<[string, (s: Scenario) => ContainerFixture]>} */ ([
-    ['running', (s) => containerRecord(ID_A, { running: true, mounts: [bindMount(s.root)] })],
-    ['State: {}', (s) => ({ ...containerRecord(ID_A, { mounts: [bindMount(s.root)] }), State: {} })],
+  for (const [name, record, reason] of /** @type {Array<[string, (s: Scenario) => ContainerFixture, string]>} */ ([
+    ['running', (s) => containerRecord(ID_A, { running: true, mounts: [bindMount(s.root)] }), 'binds a parent folder of it'],
+    // An unreadable state leaves it unverifiable (card #946 AC1).
+    ['State: {}', (s) => ({ ...containerRecord(ID_A, { mounts: [bindMount(s.root)] }), State: {} }), 'has a state that could not be read'],
     ['bound above and at worktree/data', (s) => containerRecord(ID_A, {
       running: true, mounts: [bindMount(s.root), bindMount(join(s.worktree, 'data'))],
-    })],
+    }), 'binds a parent folder of it'],
   ])) {
     await t.test(name, async (t) => {
       const s = scenario(t);
       present(s.state.docker).containers = [record(s)];
-      assertWorktreeRetained(s, await s.cleanup(), 'container aaaaaaaaaaaa binds a parent folder of it');
+      assertWorktreeRetained(s, await s.cleanup(), `container aaaaaaaaaaaa ${reason}`);
       assertWorktreeNotRemoved(s);
       assert.deepEqual([...dockerCalls(s, 'stop'), ...dockerCalls(s, 'rm')], []);
       assert.deepEqual(present(s.state.docker).containers.map(({ Id }) => Id), [ID_A]);
@@ -955,7 +996,208 @@ test('a named regenerated directory is removed with the worktree, a named ignore
   assertWorktreeRetained(file, await file.cleanup(['23', '--regenerated', '.env']), 'git status lists "!! .env"');
 });
 
-test('ANTI-REGRESSION: unsafe ignored-link observations retain the worktree', { skip: SKIP_POSIX }, async (t) => {
+const worktreeRemovals = (s) => s.calls.filter(([name, verb, sub]) => name === 'git' && verb === 'worktree' && sub === 'remove');
+
+// A merged job's own files: an untracked file, an ignored file and an ignored folder holding a file.
+function placeJobFiles(s) {
+  placeFile(join(s.worktree, 'new.txt'));
+  placeFile(join(s.worktree, '.env'));
+  placeFile(join(s.worktree, '.claude', 'worklog', 'job.md'));
+  s.state.status = '?? new.txt\0!! .env\0!! .claude/worklog/\0';
+}
+
+// The worktree goes by one forced removal, which never overrides a lock, and its branch goes with it.
+function assertMergedJobRemoved(s, result) {
+  assert.equal(result.exitCode, 0, JSON.stringify(result));
+  assert.equal(result.out[0], `removed worktree ${s.worktree}`);
+  assert.equal(result.out.at(-1), 'closeout-cleanup: 2 removed, 0 retained');
+  assert.deepEqual(result.err, []);
+  assert.equal(existsSync(s.worktree), false);
+  assert.equal(s.state.branch, false);
+  assert.deepEqual(worktreeRemovals(s), [['git', 'worktree', 'remove', '--force', s.worktree]]);
+  assert.deepEqual(s.unexpected, []);
+}
+
+const mergedProof = (s) => {
+  s.state.pr = reply(0, JSON.stringify(mergedPr()));
+  s.state.branchRefusal = NOT_MERGED;
+};
+
+test('with a verified merged pull request, untracked and ignored files no longer keep the worktree or branch', { skip: SKIP_POSIX }, async (t) => { // new behaviour
+  const s = scenario(t);
+  placeJobFiles(s);
+  mergedProof(s);
+  const result = await s.cleanup(['23', '--pr', PR_URL]);
+  assertMergedJobRemoved(s, result);
+  assert.match(result.out.join('\n'), /verified merged PR exception/);
+});
+
+test('with a direct push naming Closes #23 in origin/main, untracked files no longer keep the worktree', { skip: SKIP_POSIX }, async (t) => { // new behaviour
+  const s = scenario(t);
+  placeJobFiles(s);
+  s.state.headAncestor = reply(0);
+  s.state.message = reply(0, 'Deliver the job\n\nCloses #23\n');
+  s.state.issue = CARD_CLOSED;
+  assertMergedJobRemoved(s, await s.cleanup());
+});
+
+test('ANTI-REGRESSION: with merged proof an unreadable mount table still retains the worktree', { skip: SKIP_POSIX }, async (t) => { // new behaviour
+  const s = scenario(t);
+  placeJobFiles(s);
+  mergedProof(s);
+  s.state.mountinfo = reply(1, '', 'cat: /proc/self/mountinfo: No such file or directory\n');
+  assertWorktreeRetained(s, await s.cleanup(['23', '--pr', PR_URL]), 'could not read the mount table');
+  assertWorktreeNotRemoved(s);
+});
+
+test('ANTI-REGRESSION: with merged proof an unsafe ignored link still retains the worktree', { skip: SKIP_POSIX }, async (t) => { // new behaviour
+  const s = scenario(t);
+  placeJobFiles(s);
+  mergedProof(s);
+  symlinkSync(join(s.root, 'missing'), join(s.worktree, 'link'));
+  s.state.status += '!! link\0';
+  assertWorktreeRetained(s, await s.cleanup(['23', '--pr', PR_URL]), 'ignored entry link: could not resolve its target: ENOENT');
+  assertWorktreeNotRemoved(s);
+});
+
+test('with a verified merged pull request gh runs once per job run', { skip: SKIP_POSIX }, async (t) => { // new behaviour
+  const s = scenario(t);
+  placeJobFiles(s);
+  mergedProof(s);
+  assertMergedJobRemoved(s, await s.cleanup(['23', '--pr', PR_URL]));
+  assert.equal(s.calls.filter(([name]) => name === 'gh').length, 1);
+});
+
+test('ANTI-REGRESSION: without merged proof an untracked file still retains the worktree', { skip: SKIP_POSIX }, async (t) => { // existing behaviour
+  for (const [name, args, configure] of /** @type {Array<[string, string[], (s: Scenario) => void]>} */ ([
+    ['no proof', ['23'], () => {}],
+    ['pull request head is not the worktree HEAD', ['23', '--pr', PR_URL], (s) => {
+      s.state.pr = reply(0, JSON.stringify({ ...mergedPr(), headRefOid: MAIN }));
+    }],
+    ['HEAD in origin/main without the exact Closes line', ['23'], (s) => {
+      s.state.headAncestor = reply(0);
+      s.state.message = reply(0, 'Deliver the job\n\nCloses #230\nRefs #23 Closes #23\n');
+      s.state.issue = CARD_CLOSED;
+    }],
+    ['Closes line on a HEAD outside origin/main', ['23'], (s) => {
+      s.state.message = reply(0, 'Deliver the job\n\nCloses #23\n');
+      s.state.issue = CARD_CLOSED;
+    }],
+  ])) {
+    await t.test(name, async (t) => {
+      const s = scenario(t);
+      placeFile(join(s.worktree, 'new.txt'));
+      s.state.status = '?? new.txt\0';
+      configure(s);
+      assertWorktreeRetained(s, await s.cleanup(args), 'git status lists "?? new.txt"');
+      assertWorktreeNotRemoved(s);
+      assert.equal(readFileSync(join(s.worktree, 'new.txt'), 'utf8'), 'scratch\n');
+    });
+  }
+});
+
+test('ANTI-REGRESSION: with merged proof a tracked change or index flag no longer retains the worktree; a mount under it still does', { skip: SKIP_POSIX }, async (t) => { // new behaviour
+  for (const [name, configure] of /** @type {Array<[string, (s: Scenario) => void]>} */ ([
+    ['tracked change', (s) => { s.state.status = ' M kept.txt\0'; }],
+    ['index flag', (s) => { s.state.index = reply(0, 'S kept.txt\0'); }],
+  ])) {
+    await t.test(name, async (t) => {
+      const s = scenario(t);
+      placeFile(join(s.worktree, 'kept.txt'));
+      mergedProof(s);
+      configure(s);
+      assertMergedJobRemoved(s, await s.cleanup(['23', '--pr', PR_URL]));
+    });
+  }
+  for (const [name, mounted] of [['mount at the worktree', ''], ['mount below the worktree', 'data']]) {
+    await t.test(name, async (t) => {
+      const s = scenario(t);
+      const file = placeFile(join(s.worktree, 'data', 'db.bin'));
+      s.state.status = '?? data/\0';
+      s.state.mountinfo = mountinfo(ROOT_MOUNT, mountinfoLine(join(s.worktree, mounted)));
+      mergedProof(s);
+      const result = await s.cleanup(['23', '--pr', PR_URL]);
+      assert.equal(result.exitCode, 4, JSON.stringify(result));
+      assert.ok(result.out[0].startsWith(`retained worktree ${s.worktree}: `), JSON.stringify(result));
+      assert.match(result.out[0], /mount/);
+      assert.ok(result.out.includes('retained branch job/23: its worktree is retained'), JSON.stringify(result));
+      assertWorktreeNotRemoved(s);
+      assert.equal(readFileSync(file, 'utf8'), 'scratch\n');
+      assert.deepEqual(s.unexpected, []);
+    });
+  }
+});
+
+test('ANTI-REGRESSION: with merged proof another registered worktree at or below the job worktree retains it', { skip: SKIP_POSIX }, async (t) => { // new behaviour
+  const s = scenario(t);
+  placeJobFiles(s);
+  const nested = join(s.worktree, 'nested');
+  mkdirSync(nested);
+  s.state.records.push({ path: nested, branch: 'refs/heads/job/24' });
+  s.state.status += '?? nested/\0';
+  mergedProof(s);
+  const result = await s.cleanup(['23', '--pr', PR_URL]);
+  assert.equal(result.exitCode, 4, JSON.stringify(result));
+  assert.ok(result.out[0].startsWith(`retained worktree ${s.worktree}: `) && result.out[0].includes(nested), JSON.stringify(result));
+  assert.ok(result.out.includes('retained branch job/23: its worktree is retained'), JSON.stringify(result));
+  assert.deepEqual(worktreeRemovals(s), []);
+  assertWorktreeNotRemoved(s);
+  assert.ok(existsSync(nested));
+  assert.deepEqual(s.unexpected, []);
+});
+
+test('ANTI-REGRESSION: with merged proof a platform with no mount table still retains an untracked entry', { skip: SKIP_POSIX }, async (t) => { // new behaviour
+  const s = desktopScenario(t);
+  placeFile(join(s.worktree, 'new.txt'));
+  s.state.status = '?? new.txt\0';
+  mergedProof(s);
+  assertWorktreeRetained(s, await s.cleanup(['23', '--pr', PR_URL]), 'git status lists "?? new.txt"');
+  assertWorktreeNotRemoved(s);
+  assert.deepEqual(worktreeRemovals(s), []);
+});
+
+test('ANTI-REGRESSION: direct-route proof with the card still open retains an untracked entry', { skip: SKIP_POSIX }, async (t) => { // new behaviour
+  const s = scenario(t);
+  placeFile(join(s.worktree, 'new.txt'));
+  s.state.status = '?? new.txt\0';
+  s.state.headAncestor = reply(0);
+  s.state.message = reply(0, 'Deliver the job\n\nCloses #23\n');
+  s.state.issue = CARD_OPEN;
+  assertWorktreeRetained(s, await s.cleanup(), 'git status lists "?? new.txt"');
+  assertWorktreeNotRemoved(s);
+  assert.equal(readFileSync(join(s.worktree, 'new.txt'), 'utf8'), 'scratch\n');
+});
+
+test('the merged pull request lookup runs before the last in-use check', { skip: SKIP_POSIX }, async (t) => { // new behaviour
+  const ordered = scenario(t);
+  placeJobFiles(ordered);
+  mergedProof(ordered);
+  assert.equal((await ordered.cleanup(['23', '--pr', PR_URL])).exitCode, 0);
+  const lookup = ordered.calls.findIndex(([name]) => name === 'gh');
+  const lastUse = ordered.calls.findLastIndex(([name]) => name === 'lsof' || name === 'ps');
+  assert.ok(lookup >= 0 && lastUse >= 0 && lookup < lastUse, `gh at call ${lookup}, last lsof or ps at call ${lastUse}`);
+});
+
+test('a worktree HEAD that moved after the merged pull request lookup retains the worktree', { skip: SKIP_POSIX }, async (t) => { // new behaviour
+  const moved = scenario(t);
+  placeJobFiles(moved);
+  mergedProof(moved);
+  let looked = false;
+  moved.state.pr = () => {
+    looked = true;
+    return reply(0, JSON.stringify(mergedPr()));
+  };
+  moved.state.head = () => (looked ? MAIN : HEAD);
+  const result = await moved.cleanup(['23', '--pr', PR_URL]);
+  assert.equal(result.exitCode, 4, JSON.stringify(result));
+  assert.ok(result.out[0].startsWith(`retained worktree ${moved.worktree}: `), JSON.stringify(result));
+  assert.deepEqual(worktreeRemovals(moved), []);
+  assertWorktreeNotRemoved(moved);
+  assert.ok(existsSync(moved.worktree));
+  assert.deepEqual(moved.unexpected, []);
+});
+
+test('ANTI-REGRESSION: unsafe ignored-link observations retain the worktree',{ skip: SKIP_POSIX }, async (t) => {
   for (const name of ['absent', 'dangling', 'looping', 'inside target', 'symlink parent', 'unresolvable other checkout']) {
     await t.test(name, async (t) => {
       const s = scenario(t);
@@ -1600,11 +1842,11 @@ test('a scratch target holding a tracked file is retained', { skip: SKIP_POSIX }
 
 test('outside scratch is retained by a container bound at, below or above it, or naming it in a label or working directory', { skip: SKIP_POSIX }, async (t) => {
   const cases = /** @type {Array<[(target: string) => ContainerFixture, string]>} */ ([
-    [(target) => containerRecord(ID_A, { mounts: [bindMount(target)] }), 'binds it'],
-    [(target) => containerRecord(ID_A, { binds: [`${join(target, 'site')}:/site:ro`] }), 'binds it'],
-    [(target) => containerRecord(ID_A, { hostMounts: [bindMount(dirname(target))] }), 'binds it'],
-    [(target) => ({ ...containerRecord(ID_A), Config: { Labels: { 'proof.output': target }, WorkingDir: '' } }), 'names it'],
-    [(target) => ({ ...containerRecord(ID_A), Config: { Labels: {}, WorkingDir: `${target}/run` } }), 'names it'],
+    [(target) => containerRecord(ID_A, { running: true, mounts: [bindMount(target)] }), 'binds it'],
+    [(target) => containerRecord(ID_A, { running: true, binds: [`${join(target, 'site')}:/site:ro`] }), 'binds it'],
+    [(target) => containerRecord(ID_A, { running: true, hostMounts: [bindMount(dirname(target))] }), 'binds it'],
+    [(target) => ({ ...containerRecord(ID_A, { running: true }), Config: { Labels: { 'proof.output': target }, WorkingDir: '' } }), 'names it'],
+    [(target) => ({ ...containerRecord(ID_A, { running: true }), Config: { Labels: {}, WorkingDir: `${target}/run` } }), 'names it'],
   ]);
   for (const [record, reason] of cases) {
     const s = scenario(t);
@@ -1613,6 +1855,165 @@ test('outside scratch is retained by a container bound at, below or above it, or
     assertScratchRetained(s, await s.cleanup(['23', '--scratch', target]), target, `container aaaaaaaaaaaa ${reason}`);
     assert.deepEqual([...dockerCalls(s, 'stop'), ...dockerCalls(s, 'rm')], []);
   }
+});
+
+// A container of the given State bound at the scratch target's own folder; Running follows Status as docker prints it.
+const stateRecord = (target, Status) => ({
+  ...containerRecord(ID_A, { mounts: [bindMount(target)] }), State: { Status, Running: Status === 'running' },
+});
+
+test('a stopped container binding the shared folder of a scratch target holds nothing and the scratch is removed', { skip: SKIP_POSIX }, async (t) => { // new behaviour
+  for (const status of ['created', 'exited', 'dead']) {
+    const s = scenario(t);
+    const target = dirname(placeFile(join(s.root, 'scratch', 'out', 'log.txt')));
+    present(s.state.docker).containers = [stateRecord(dirname(target), status)];
+    assert.deepEqual(await s.cleanup(['23', '--scratch', target]), {
+      exitCode: 0,
+      out: [`removed scratch ${target}`, ...jobRemoved(s), 'closeout-cleanup: 3 removed, 0 retained'],
+      err: [],
+    }, status);
+    assert.equal(existsSync(target), false, status);
+    assert.deepEqual([...dockerCalls(s, 'stop'), ...dockerCalls(s, 'rm')], [], status);
+    assert.deepEqual(s.unexpected, [], status);
+  }
+});
+
+test('a stopped container whose bind source cannot be resolved holds no scratch target', { skip: SKIP_POSIX }, async (t) => { // new behaviour
+  const s = scenario(t);
+  const target = placeFile(join(s.root, 'scratch', 'out', 'log.txt'));
+  symlinkSync('loop', join(s.root, 'loop'));
+  present(s.state.docker).containers = [containerRecord(ID_A, { mounts: [bindMount(join(s.root, 'loop', 'x'))] })];
+  const result = await s.cleanup(['23', '--scratch', target]);
+  assert.ok(result.out.includes(`removed scratch ${target}`), JSON.stringify(result));
+  assert.equal(existsSync(target), false);
+  assert.deepEqual([...dockerCalls(s, 'stop'), ...dockerCalls(s, 'rm')], []);
+  assert.deepEqual(s.unexpected, []);
+});
+
+test('a running, paused or restarting container binding a scratch target retains it naming the container', { skip: SKIP_POSIX }, async (t) => { // existing behaviour
+  for (const status of ['running', 'paused', 'restarting']) {
+    const s = scenario(t);
+    const target = dirname(placeFile(join(s.root, 'scratch', 'out', 'log.txt')));
+    present(s.state.docker).containers = [stateRecord(dirname(target), status)];
+    assertScratchRetained(s, await s.cleanup(['23', '--scratch', target]), target, 'container aaaaaaaaaaaa binds it');
+    assert.deepEqual([...dockerCalls(s, 'stop'), ...dockerCalls(s, 'rm')], [], status);
+  }
+});
+
+test('an unreadable container state leaves a bound scratch target unverifiable', { skip: SKIP_POSIX }, async (t) => { // new behaviour
+  const states = /** @type {Array<ContainerFixture['State']>} */ ([{}, { Status: /** @type {string} */ (/** @type {unknown} */ (3)) }, { Status: 'removing', Running: false }, { Status: 'unknown', Running: false }]);
+  for (const state of states) {
+    const s = scenario(t);
+    const target = dirname(placeFile(join(s.root, 'scratch', 'out', 'log.txt')));
+    present(s.state.docker).containers = [{ ...stateRecord(dirname(target), 'exited'), State: state }];
+    const { exitCode, out } = await s.cleanup(['--check', target]);
+    assert.equal(exitCode, 4, JSON.stringify(state));
+    assert.match(out[0], new RegExp(`^unverifiable path ${target}: `), JSON.stringify(state));
+    assert.equal(out[1], SUMMARY(0, 0, 0, 1), JSON.stringify(state));
+    assert.ok(existsSync(target));
+    assertNothingChanged(s);
+  }
+});
+
+// new behaviour
+test('a stopped container binding a scratch target that runs again before the removal retains it naming the container', { skip: SKIP_POSIX }, async (t) => {
+  const s = scenario(t);
+  const target = dirname(placeFile(join(s.root, 'scratch', 'out', 'log.txt')));
+  const docker = present(s.state.docker);
+  docker.containers = [stateRecord(dirname(target), 'exited')];
+  // The first full inspect reads it exited; it is running by the time the removal reads its state again.
+  s.state.onDocker = (args) => {
+    if (args[0] === 'inspect' && args[4] === '{{json .}}') docker.containers[0].State = { Status: 'running', Running: true };
+  };
+  assertScratchRetained(s, await s.cleanup(['23', '--scratch', target]), target, 'container aaaaaaaaaaaa binds it');
+  assert.deepEqual([...dockerCalls(s, 'stop'), ...dockerCalls(s, 'rm')], []);
+});
+
+// existing behaviour: guards the review-round-2 repair that reads a stopped container's state again before the removal (T3)
+test('a stopped container binding a scratch target whose state cannot be read at the removal retains it as unreadable', { skip: SKIP_POSIX }, async (t) => {
+  const s = scenario(t);
+  const target = dirname(placeFile(join(s.root, 'scratch', 'out', 'log.txt')));
+  const docker = present(s.state.docker);
+  docker.containers = [stateRecord(dirname(target), 'exited')];
+  // The first full inspect reads it exited; its state has no status by the time the removal reads it again.
+  s.state.onDocker = (args) => {
+    if (args[0] === 'inspect' && args[4] === '{{json .}}') docker.containers[0].State = {};
+  };
+  assertScratchRetained(s, await s.cleanup(['23', '--scratch', target]), target, 'container aaaaaaaaaaaa has a state that could not be read');
+  assert.deepEqual([...dockerCalls(s, 'stop'), ...dockerCalls(s, 'rm')], []);
+});
+
+// existing behaviour: guards the review-round-2 repair that reads a stopped container's state again before the removal (T4)
+test('a stopped container that is gone by the removal holds nothing and the scratch target is removed', { skip: SKIP_POSIX }, async (t) => {
+  const s = scenario(t);
+  const target = dirname(placeFile(join(s.root, 'scratch', 'out', 'log.txt')));
+  const docker = present(s.state.docker);
+  docker.containers = [stateRecord(dirname(target), 'exited')];
+  // The first full inspect reads it exited; docker reports "No such container" for it when the removal reads it again.
+  s.state.onDocker = (args) => {
+    if (args[0] === 'inspect' && args[4] === '{{json .}}') docker.containers = [];
+  };
+  assert.deepEqual(await s.cleanup(['23', '--scratch', target]), {
+    exitCode: 0,
+    out: [`removed scratch ${target}`, ...jobRemoved(s), 'closeout-cleanup: 3 removed, 0 retained'],
+    err: [],
+  });
+  assert.equal(existsSync(target), false);
+  assert.deepEqual([...dockerCalls(s, 'stop'), ...dockerCalls(s, 'rm')], []);
+  assert.deepEqual(s.unexpected, []);
+});
+
+// The first full inspect reads the containers as the fixture placed them; the first is running by the time the removal
+// reads its state again.
+const runsAgainAfterSnapshot = (s) => {
+  s.state.onDocker = (args) => {
+    if (args[0] === 'inspect' && args[4] === '{{json .}}') present(s.state.docker).containers[0].State = { Status: 'running', Running: true };
+  };
+};
+
+// new behaviour
+test('a stopped container bound above the worktree that runs again before the removal retains it, ordinary and forced', { skip: SKIP_POSIX }, async (t) => {
+  for (const [name, prepare, args] of /** @type {Array<[string, (s: Scenario) => void, string[]]>} */ ([
+    ['ordinary removal', () => {}, ['23']],
+    ['forced removal of a merged job', (s) => { placeJobFiles(s); mergedProof(s); }, ['23', '--pr', PR_URL]],
+  ])) {
+    await t.test(name, async (t) => {
+      const s = scenario(t);
+      prepare(s);
+      present(s.state.docker).containers = [containerRecord(ID_A, { mounts: [bindMount(s.root)] })];
+      runsAgainAfterSnapshot(s);
+      assertWorktreeRetained(s, await s.cleanup(args), 'container aaaaaaaaaaaa binds a parent folder of it');
+      assertWorktreeNotRemoved(s);
+      assert.deepEqual([...dockerCalls(s, 'stop'), ...dockerCalls(s, 'rm')], []);
+    });
+  }
+});
+
+// new behaviour
+test('a stopped container with an unresolved bind source that runs again before the removal retains a scratch target', { skip: SKIP_POSIX }, async (t) => {
+  const s = scenario(t);
+  const target = placeFile(join(s.root, 'scratch', 'out', 'log.txt'));
+  symlinkSync('loop', join(s.root, 'loop'));
+  present(s.state.docker).containers = [containerRecord(ID_A, { mounts: [bindMount(join(s.root, 'loop', 'x'))] })];
+  runsAgainAfterSnapshot(s);
+  const result = await s.cleanup(['23', '--scratch', target]);
+  assert.equal(result.exitCode, 4, JSON.stringify(result));
+  assert.ok(result.out.includes(`retained scratch ${target}: container aaaaaaaaaaaa has a bind source that could not be resolved: ELOOP`), JSON.stringify(result));
+  assert.ok(existsSync(target));
+  assert.deepEqual([...dockerCalls(s, 'stop'), ...dockerCalls(s, 'rm')], []);
+  assert.deepEqual(s.unexpected, []);
+});
+
+// new behaviour
+test('a scratch target whose identity differs from the recorded one is retained as replaced', { skip: SKIP_POSIX }, async (t) => {
+  const s = scenario(t);
+  const target = dirname(placeFile(join(s.root, 'scratch', 'out', 'log.txt')));
+  const { dev, ino } = lstatSync(placeFile(join(s.root, 'scratch', 'sibling.txt')));
+  const result = s.job({ issue: '23', scratch: [target], regenerated: [], identities: { [target]: `${dev}:${ino}` } });
+  assert.equal(result.exitCode, 4, JSON.stringify(result));
+  assert.deepEqual(result.lines, [`retained scratch ${target}: it was replaced since it was recorded`, ...jobRemoved(s), 'closeout-cleanup: 2 removed, 1 retained']);
+  assert.ok(existsSync(join(target, 'log.txt')));
+  assert.deepEqual(s.unexpected, []);
 });
 
 test('ANTI-REGRESSION: a running container bound above the worktree retains inside scratch', { skip: SKIP_POSIX }, async (t) => {
@@ -1811,7 +2212,8 @@ test('each invalid --check argument exits 2 with the check usage and no external
   const invalid = [
     ['--check'], ['--check', 'relative/path'], ['--check', '/fixture/x/'], ['--check', '/fixture/../x'], ['--check', '/fixture/a\nb'],
     ['23', '--check', '/fixture'], ['--check', '/fixture', '23'], ['--check', '/fixture', '--scratch', '/fixture/x'],
-    ['--check', '/fixture', '--regenerated', 'x'],
+    ['--check', '/fixture', '--regenerated', 'x'], ['--check', '/fixture', '--outer-folder', '/fixture/x'],
+    ['--check', '/fixture', '--record', '/fixture/x'], ['--check', '/fixture', '--retry'], ['--retry', '--check', '/fixture'],
   ];
   for (const args of invalid) {
     const { exitCode, out, err } = await s.cleanup(args);
@@ -2235,17 +2637,18 @@ function cliFixture(t, docker, overrides = {}, worktreeParts = ['job-23']) {
       `[ "$*" = '${args.join(' ')}' ] || exit 96\nprintf '%s' '${PROOF_REPLIES[name].stdout}'\n`])]) {
     writeFileSync(join(bin, name), `#!/bin/sh\n${body}`, { mode: 0o755 });
   }
-  const cleanup = (extraEnv = {}, extraArgs = []) => spawnSync(process.execPath, [CLI, '23', '--scratch', scratch, '--regenerated', 'node_modules', ...extraArgs], {
+  const command = (args, extraEnv = {}) => spawnSync(process.execPath, [CLI, ...args], {
     cwd: repository,
     encoding: 'utf8',
     env: { ...env, PATH: `${bin}${delimiter}${env.PATH}`, GIT_DIR: join(root, 'decoy', '.git'),
       FIXTURE_DOCKER_LOG: dockerLog, DOCKER_HOST: '', DOCKER_CONTEXT: '', DOCKER_CONFIG: join(root, 'docker-config'),
       CODEX_HOME: join(root, 'codex-home'), ...overrides, ...extraEnv },
   });
+  const cleanup = (extraEnv = {}, extraArgs = []) => command(['23', '--scratch', scratch, '--regenerated', 'node_modules', ...extraArgs], extraEnv);
   const branchStatus = () => git(['-C', repository, 'rev-parse', '--verify', '--quiet', 'refs/heads/job/23']).status;
   const registered = () => git(['-C', repository, 'worktree', 'list', '--porcelain']).stdout.includes(`worktree ${worktree}\n`);
   const dockerCalls = () => readFileSync(dockerLog, 'utf8').trim().split('\n');
-  return { repository, worktree, scratch, cleanup, branchStatus, registered, dockerCalls, git, bin };
+  return { repository, worktree, scratch, command, cleanup, branchStatus, registered, dockerCalls, git, bin };
 }
 
 test('ANTI-REGRESSION: merged PR cleanup crosses the CLI boundary', { skip: process.platform !== 'linux' && 'real Git fixture uses native Linux command fakes' }, async (t) => {
@@ -2288,7 +2691,50 @@ test('ANTI-REGRESSION: merged PR cleanup crosses the CLI boundary', { skip: proc
   }
 });
 
-test('the CLI removes an outside scratch file, the worktree with its regenerated directory and the branch through real git', { skip: process.platform !== 'linux' && 'Docker-present CLI proof requires native Linux' }, (t) => {
+test("ANTI-REGRESSION: a merged job's ignored and untracked files are removed with its worktree across the CLI boundary", { skip: process.platform !== 'linux' && 'real Git fixture uses native Linux command fakes' }, (t) => { // new behaviour
+  const f = cliFixture(t, DOCKER_EMPTY);
+  const git = (...args) => {
+    const result = f.git(['-C', f.repository, ...args]);
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  git('branch', '-M', 'main');
+  writeFileSync(join(f.worktree, 'kept.txt'), 'delivered squash content\n');
+  git('-C', f.worktree, 'add', '--', 'kept.txt');
+  git('-C', f.worktree, '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'job changes');
+  const head = git('rev-parse', 'refs/heads/job/23');
+  git('merge', '--squash', 'job/23');
+  git('-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'squash delivery');
+  const merged = git('rev-parse', 'main');
+  git('remote', 'add', 'origin', 'https://github.com/example/workflow.git');
+  git('update-ref', 'refs/remotes/origin/main', merged);
+  writeFileSync(join(f.repository, '.git', 'info', 'exclude'), '.env\n.claude/*\n');
+  const jobFiles = [
+    placeFile(join(f.worktree, 'notes.txt')), placeFile(join(f.worktree, '.env')),
+    placeFile(join(f.worktree, '.claude', 'worklog', 'job.md')),
+  ];
+  const status = f.git(['-C', f.worktree, 'status', '--porcelain', '-z', '--untracked-files=normal', '--ignored=matching']);
+  assert.equal(status.status, 0, status.stderr);
+  assert.deepEqual(status.stdout.split('\0').sort(), [
+    '', '!! .claude/worklog/', '!! .env', '!! node_modules/.gitignore', '!! node_modules/left-pad/', '?? notes.txt',
+  ]);
+  const sentinel = placeFile(join(f.repository, 'sentinel'));
+  // Only GitHub metadata is fake here; the files, the branch tip and the removal come from real Git.
+  const proof = { ...mergedPr(), headRefOid: head, mergeCommit: { oid: merged } };
+  writeFileSync(join(f.bin, 'gh'), `#!/bin/sh\n[ "$*" = 'pr view 42 --repo github.com/example/workflow --json ${PR_FIELDS}' ] || exit 97\n[ "$GH_PROMPT_DISABLED" = 1 ] || exit 98\nprintf '%s' '${JSON.stringify(proof)}'\n`, { mode: 0o755 });
+  const run = f.cleanup({}, ['--pr', PR_URL]);
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  assert.equal(run.stderr, '');
+  assert.ok(run.stdout.includes(`removed worktree ${f.worktree}\n`), run.stdout);
+  assert.match(run.stdout, /verified merged PR exception/);
+  for (const file of jobFiles) assert.equal(existsSync(file), false, file);
+  assert.equal(existsSync(f.worktree), false);
+  assert.equal(f.registered(), false);
+  assert.equal(f.branchStatus(), 1);
+  assert.equal(readFileSync(sentinel, 'utf8'), 'scratch\n');
+});
+
+test('the CLI removes an outside scratch file, the worktree with its regenerated directory and the branch through real git',{ skip: process.platform !== 'linux' && 'Docker-present CLI proof requires native Linux' }, (t) => {
   const f = cliFixture(t, DOCKER_EMPTY);
   const status = f.git(['-C', f.worktree, 'status', '--porcelain', '-z', '--untracked-files=normal', '--ignored=matching']);
   assert.equal(status.status, 0, status.stderr);
@@ -2324,6 +2770,109 @@ test('the CLI retains a real worktree and branch while a process sits in it and 
   assert.equal(existsSync(f.worktree), false);
   assert.equal(f.registered(), false);
   assert.equal(f.branchStatus(), 1);
+});
+
+// A fake gh for --retry: it answers the login read, the discovery search, card 23's comments and comment 501's editor read from a state
+// file, and a PATCH of comment 501 rewrites that comment and is logged, or fails while the state sets failPatch; any other call fails.
+const RETRY_GH = (state) => `const { readFileSync, writeFileSync } = require('node:fs');
+const args = process.argv.slice(2);
+const state = JSON.parse(readFileSync(${JSON.stringify(state)}, 'utf8'));
+const save = () => writeFileSync(${JSON.stringify(state)}, JSON.stringify(state));
+state.calls.push(args);
+const repository = state.repository;
+const query = 'q=repo:' + repository + ' is:issue in:comments "Cleanup pending"';
+if (args.join(' ') === 'api user --jq .login') process.stdout.write(state.login + '\\n');
+else if (args[0] === 'api' && args.includes('search/issues') && args.includes(query)) process.stdout.write(JSON.stringify([{ total_count: 1, incomplete_results: false, items: [{ number: 23, state: 'closed' }] }]));
+else if (args.join(' ') === 'api --paginate --slurp repos/' + repository + '/issues/23/comments?per_page=100') process.stdout.write(JSON.stringify([[{ id: 501, node_id: 'IC_501', body: state.body, user: { login: state.login } }]]));
+else if (args[0] === 'api' && args[1] === 'graphql' && args.some((arg) => arg.includes('IC_501'))) process.stdout.write(JSON.stringify({ data: { node: { editor: null, lastEditedAt: null } } }));
+else if (args.length === 6 && args.slice(0, 5).join(' ') === 'api -X PATCH repos/' + repository + '/issues/comments/501 -f' && args[5].startsWith('body=')) {
+  if (state.failPatch) {
+    process.stderr.write('edit refused\\n');
+    process.exitCode = 1;
+  } else {
+    state.body = args[5].slice(5);
+    state.patches.push(state.body);
+    process.stdout.write('{}');
+  }
+} else {
+  process.stderr.write('unexpected gh call: ' + args.join(' ') + '\\n');
+  process.exitCode = 1;
+}
+save();
+`;
+
+test('the next retry clears a worktree once its holder stops, then marks the record resolved', { skip: (process.platform !== 'linux' && 'Docker-present CLI proof requires native Linux') || (trackerOf(boardConfig) !== trackerOf({}) && 'the configured tracker keeps no Cleanup pending record') }, (t) => { // new behaviour
+  const f = cliFixture(t, DOCKER_EMPTY);
+  // No --regenerated reaches the helper from a record, so the fixture's ignored folder would hold the worktree.
+  rmSync(join(f.worktree, 'node_modules'), { recursive: true });
+  const repository = `${boardConfig.BOARD_OWNER}/${boardConfig.BOARD_REPOSITORY}`;
+  assert.equal(f.git(['-C', f.repository, 'remote', 'add', 'origin', `https://github.com/${repository}.git`]).status, 0);
+  const hold = join(f.bin, 'hold');
+  writeFileSync(hold, '');
+  writeFileSync(join(f.bin, 'lsof'), `#!/bin/sh\nif [ -e '${hold}' ] && [ "$*" = '-nP -Fpcfn -x f +D ${f.worktree}' ]; then\n  printf 'p4242\\ncvim\\nfcwd\\nn${f.worktree}\\n'\n  exit 0\nfi\n${LSOF_FAKE}`, { mode: 0o755 });
+  const { dev, ino } = lstatSync(f.scratch);
+  const record = [
+    '**Cleanup pending**', '', 'cleanup record v1', `host: ${hostname()}`, `repository: ${repository}`, 'job: 23',
+    `scratch: ${dev}:${ino} ${f.scratch}`, '', `retained worktree ${f.worktree}: pid 4242 (vim) uses it`, '',
+  ].join('\n');
+  const state = join(f.bin, 'gh-state.json');
+  writeFileSync(state, JSON.stringify({ repository, login: 'fixture-owner', body: record, calls: [], patches: [] }));
+  writeFileSync(join(f.bin, 'gh'), `#!${process.execPath}\n${RETRY_GH(state)}`, { mode: 0o755 });
+  const readState = () => JSON.parse(readFileSync(state, 'utf8'));
+  const heldLine = `cleanup held #23: ${f.worktree}: pid 4242 (vim) uses it`;
+
+  const held = f.command(['--retry'], { BOARD_TOOLKIT_GH: '' });
+  assert.equal(held.status, 0, held.stdout + held.stderr);
+  assert.equal(held.stdout.split('\n').filter((line) => line === heldLine).length, 1, held.stdout);
+  assert.equal(existsSync(f.scratch), false);
+  assert.equal(f.registered(), true);
+  assert.equal(f.branchStatus(), 0);
+  const [reported] = readState().patches;
+  assert.ok(reported?.startsWith('**Cleanup pending**\n'), JSON.stringify(readState().calls));
+  assert.ok(reported.includes(`\nreported: ${f.worktree}: pid 4242 (vim) uses it\n`), reported);
+
+  rmSync(hold);
+  const released = f.command(['--retry'], { BOARD_TOOLKIT_GH: '' });
+  assert.equal(released.status, 0, released.stdout + released.stderr);
+  assert.ok(!released.stdout.includes('cleanup held '), released.stdout);
+  assert.ok(released.stdout.split('\n').includes('cleanup resolved #23'), released.stdout);
+  assert.equal(existsSync(f.worktree), false);
+  assert.equal(f.registered(), false);
+  assert.equal(f.branchStatus(), 1);
+  const { patches } = readState();
+  assert.equal(patches.length, 2, JSON.stringify(patches));
+  assert.ok(patches[1].startsWith('**Cleanup resolved**\n'), patches[1]);
+  assert.doesNotMatch(patches[1], /cleanup\s+pending/i);
+});
+
+test("--retry exits 4 when a record's edit fails", { skip: (process.platform !== 'linux' && 'Docker-present CLI proof requires native Linux') || (trackerOf(boardConfig) !== trackerOf({}) && 'the configured tracker keeps no Cleanup pending record') }, (t) => { // new behaviour
+  const f = cliFixture(t, DOCKER_EMPTY);
+  rmSync(join(f.worktree, 'node_modules'), { recursive: true });
+  const repository = `${boardConfig.BOARD_OWNER}/${boardConfig.BOARD_REPOSITORY}`;
+  assert.equal(f.git(['-C', f.repository, 'remote', 'add', 'origin', `https://github.com/${repository}.git`]).status, 0);
+  const hold = join(f.bin, 'hold');
+  writeFileSync(hold, '');
+  writeFileSync(join(f.bin, 'lsof'), `#!/bin/sh\nif [ -e '${hold}' ] && [ "$*" = '-nP -Fpcfn -x f +D ${f.worktree}' ]; then\n  printf 'p4242\\ncvim\\nfcwd\\nn${f.worktree}\\n'\n  exit 0\nfi\n${LSOF_FAKE}`, { mode: 0o755 });
+  const { dev, ino } = lstatSync(f.scratch);
+  const record = [
+    '**Cleanup pending**', '', 'cleanup record v1', `host: ${hostname()}`, `repository: ${repository}`, 'job: 23',
+    `scratch: ${dev}:${ino} ${f.scratch}`, '', `retained worktree ${f.worktree}: pid 4242 (vim) uses it`, '',
+  ].join('\n');
+  const state = join(f.bin, 'gh-state.json');
+  writeFileSync(state, JSON.stringify({ repository, login: 'fixture-owner', body: record, calls: [], patches: [] }));
+  writeFileSync(join(f.bin, 'gh'), `#!${process.execPath}\n${RETRY_GH(state)}`, { mode: 0o755 });
+  const readState = () => JSON.parse(readFileSync(state, 'utf8'));
+
+  const held = f.command(['--retry'], { BOARD_TOOLKIT_GH: '' });
+  assert.equal(held.status, 0, held.stdout + held.stderr);
+  const reportedBody = readState().body;
+
+  rmSync(hold);
+  writeFileSync(state, JSON.stringify({ ...readState(), failPatch: true }));
+  const failed = f.command(['--retry'], { BOARD_TOOLKIT_GH: '' });
+  assert.equal(failed.status, 4, failed.stdout + failed.stderr);
+  assert.ok(failed.stdout.split('\n').some((line) => line.startsWith('cleanup retry: incomplete')), failed.stdout);
+  assert.equal(readState().body, reportedBody);
 });
 
 test('ANTI-REGRESSION: ignored external links preserve targets during real Git cleanup', { skip: process.platform !== 'linux' && 'Docker-present CLI proof requires native Linux' }, (t) => {
@@ -3401,6 +3950,159 @@ test('a removed Codex worktree takes its outer folder when only the empty marker
   assert.deepEqual(s.unexpected, []);
 });
 
+// new behaviour
+test('a named Codex outer folder that is the registered worktree\'s own is handled once', { skip: SKIP_POSIX }, async (t) => {
+  const s = codexScenario(t);
+  assert.deepEqual(await s.cleanup(['23', '--outer-folder', s.outer]), {
+    exitCode: 0,
+    out: [`removed worktree ${s.worktree}`, `removed outer folder ${s.outer}`, 'removed branch job/23', 'closeout-cleanup: 3 removed, 0 retained'],
+    err: [],
+  });
+  assert.equal(existsSync(s.outer), false);
+  assert.deepEqual(s.unexpected, []);
+});
+
+test("a named outer folder spelled through a symlinked parent of the registered worktree's own is handled once", { skip: SKIP_POSIX }, async (t) => { // new behaviour
+  const s = codexScenario(t);
+  const alias = join(s.root, 'alias');
+  symlinkSync(dirname(s.outer), alias);
+  assert.deepEqual(await s.cleanup(['23', '--outer-folder', join(alias, 'job-23')]), {
+    exitCode: 0,
+    out: [`removed worktree ${s.worktree}`, `removed outer folder ${s.outer}`, 'removed branch job/23', 'closeout-cleanup: 3 removed, 0 retained'],
+    err: [],
+  });
+  assert.equal(existsSync(s.outer), false);
+  assert.deepEqual(s.unexpected, []);
+});
+
+// A scratch target a process holds and a Codex outer folder holding a note stay behind; the rest of the job is removed.
+function recordScenario(t) {
+  const s = codexScenario(t);
+  placeFile(join(s.outer, 'notes.txt'));
+  const scratch = dirname(placeFile(join(s.root, 'scratch', 'out', 'log.txt')));
+  present(s.state.lsof).open = [{ pid: 31337, command: 'tail', name: join(scratch, 'log.txt') }];
+  s.state.pr = reply(0, JSON.stringify(mergedPr()));
+  const identity = (path) => { const { dev, ino } = lstatSync(path); return `${dev}:${ino}`; };
+  return { ...s, scratch, record: join(s.root, 'record.md'), identity };
+}
+
+// The file is the block, then the run's report lines (the blank line between them is not fixed by the contract).
+function assertRecord(s, result, blockLines) {
+  const text = readFileSync(s.record, 'utf8');
+  const block = `${['**Cleanup pending**', '', ...blockLines].join('\n')}\n`;
+  assert.ok(text.startsWith(block), text);
+  assert.equal(text.slice(block.length).trim(), result.out.join('\n'));
+}
+
+// new behaviour
+test("--record writes the pending block with host, repository, job, pr and each retained target's identity", { skip: SKIP_POSIX }, async (t) => {
+  const s = recordScenario(t);
+  const identities = [`scratch: ${s.identity(s.scratch)} ${s.scratch}`, `outer folder: ${s.identity(s.outer)} ${s.outer}`];
+  const result = await s.cleanup(['23', '--pr', PR_URL, '--scratch', s.scratch, '--record', s.record]);
+  assert.equal(result.exitCode, 4, JSON.stringify(result));
+  assert.ok(result.out.some((line) => line.startsWith(`retained scratch ${s.scratch}`)), result.out.join('\n'));
+  assert.ok(result.out.some((line) => line.startsWith(`retained outer folder ${s.outer}`)), result.out.join('\n'));
+  assertRecord(s, result, ['cleanup record v1', `host: ${hostname()}`, 'repository: example/workflow', 'job: 23', `pr: ${PR_URL}`, ...identities]);
+  assert.deepEqual(s.unexpected, []);
+
+  await t.test('without --pr no pr line is written', async (t) => {
+    const n = recordScenario(t);
+    n.state.pr = undefined;
+    const noPr = await n.cleanup(['23', '--scratch', n.scratch, '--record', n.record]);
+    assert.equal(noPr.exitCode, 4, JSON.stringify(noPr));
+    assertRecord(n, noPr, ['cleanup record v1', `host: ${hostname()}`, 'repository: example/workflow', 'job: 23',
+      `scratch: ${n.identity(n.scratch)} ${n.scratch}`, `outer folder: ${n.identity(n.outer)} ${n.outer}`]);
+  });
+});
+
+// new behaviour
+test('--record writes nothing when nothing is retained and refuses an existing file', { skip: SKIP_POSIX }, async (t) => {
+  const clean = scenario(t);
+  const record = join(clean.root, 'record.md');
+  const removed = await clean.cleanup(['23', '--record', record]);
+  assert.equal(removed.exitCode, 0, JSON.stringify(removed));
+  assert.equal(existsSync(record), false);
+
+  const held = scenario(t);
+  const existing = join(held.root, 'existing.md');
+  writeFileSync(existing, 'kept\n');
+  const refused = await held.cleanup(['23', '--record', existing]);
+  assert.notEqual(refused.exitCode, 0);
+  assert.ok(refused.err.join('\n').includes(`--record file already exists: ${existing}`), JSON.stringify(refused));
+  assert.equal(readFileSync(existing, 'utf8'), 'kept\n');
+  assert.ok(existsSync(held.worktree));
+  assert.ok(!held.calls.some((call) => call.includes('remove')));
+  assert.equal(held.state.branch, true);
+});
+
+// existing behaviour
+test('--record reads origin once when --pr is also given', { skip: SKIP_POSIX }, async (t) => {
+  const s = recordScenario(t);
+  const result = await s.cleanup(['23', '--pr', PR_URL, '--scratch', s.scratch, '--record', s.record]);
+  assert.equal(result.exitCode, 4, JSON.stringify(result));
+  assert.equal(s.calls.filter(([name, ...args]) => name === 'git' && args.join(' ') === 'remote get-url origin').length, 1);
+});
+
+// existing behaviour
+test('--record with an origin that is not a GitHub repository retains with a reason and writes no record', { skip: SKIP_POSIX }, async (t) => {
+  // The second row, a failed origin read, is new behaviour.
+  for (const origin of [reply(0, 'file:///fixture/workflow\n'), reply(2, '', "error: No such remote 'origin'\n")]) {
+    const s = recordScenario(t);
+    s.state.origin = origin;
+    const result = await s.cleanup(['23', '--scratch', s.scratch, '--record', s.record]);
+    assert.equal(result.exitCode, 4, JSON.stringify(result));
+    assert.ok(result.out.includes(`retained scratch ${s.scratch}: --record needs an origin that names a GitHub repository, and it is unreadable or not one`), result.out.join('\n'));
+    assert.equal(existsSync(s.record), false);
+  }
+});
+
+// existing behaviour
+test('a record write failure prints an error line and keeps exit 4', { skip: SKIP_POSIX }, async (t) => {
+  const s = recordScenario(t);
+  const record = join(s.root, 'missing-folder', 'record.md');
+  const result = await s.cleanup(['23', '--pr', PR_URL, '--scratch', s.scratch, '--record', record]);
+  assert.equal(result.exitCode, 4, JSON.stringify(result));
+  assert.deepEqual(result.err, [`closeout-cleanup: could not write the record ${record}: ENOENT`]);
+  assert.equal(existsSync(record), false);
+});
+
+test('--record with a retained scratch target whose identity cannot be read still records the others and names it', { skip: SKIP_POSIX }, async (t) => { // new behaviour
+  const s = recordScenario(t);
+  symlinkSync('loop', join(s.root, 'loop'));
+  const unreadable = join(s.root, 'loop', 'notes.md');
+  const result = await s.cleanup(['23', '--pr', PR_URL, '--scratch', s.scratch, '--scratch', unreadable, '--record', s.record]);
+  assert.equal(result.exitCode, 4, JSON.stringify(result));
+  assert.ok(existsSync(s.record), JSON.stringify(result));
+  const lines = readFileSync(s.record, 'utf8').split('\n');
+  assert.ok(lines.includes(`scratch: ${s.identity(s.scratch)} ${s.scratch}`), lines.join('\n'));
+  assert.ok(lines.includes(`outer folder: ${s.identity(s.outer)} ${s.outer}`), lines.join('\n'));
+  assert.ok(!lines.some((line) => line.startsWith('scratch: ') && line.endsWith(unreadable)), lines.join('\n'));
+  assert.ok(result.err.some((line) => line.includes(unreadable) && line.includes('ELOOP')), JSON.stringify(result.err));
+  assert.ok(!result.err.some((line) => line.includes('could not write the record')), JSON.stringify(result.err));
+});
+
+// new behaviour
+test('cleanupRecord writes an unreadable line for each retained target whose identity cannot be read, after the identities', { skip: SKIP_POSIX }, async (t) => {
+  const s = scenario(t);
+  symlinkSync('loop', join(s.root, 'loop'));
+  const scratch = placeFile(join(s.root, 'scratch', 'notes.md'));
+  const outer = join(s.root, 'outer');
+  mkdirSync(outer);
+  const lostScratch = join(s.root, 'loop', 'notes.md');
+  const lostOuter = join(s.root, 'loop', 'job-23');
+  const identity = (path) => { const { dev, ino } = lstatSync(path); return `${dev}:${ino}`; };
+  const retentions = [{ kind: 'scratch', subject: lostScratch }, { kind: 'scratch', subject: scratch },
+    { kind: 'outer folder', subject: outer }, { kind: 'outer folder', subject: lostOuter }];
+  const { text, unreadable } = cleanupRecord({ issue: '23' }, { repository: 'example/workflow', lines: ['closeout-cleanup: 0 removed, 4 retained'], retentions });
+  const block = ['**Cleanup pending**', '', 'cleanup record v1', `host: ${hostname()}`, 'repository: example/workflow', 'job: 23',
+    `scratch: ${identity(scratch)} ${scratch}`, `outer folder: ${identity(outer)} ${outer}`,
+    `unreadable: scratch ${lostScratch}`, `unreadable: outer folder ${lostOuter}`];
+  assert.ok(text.startsWith(`${block.join('\n')}\n\n`), text);
+  assert.equal(unreadable.length, 2, JSON.stringify(unreadable));
+  assert.ok(unreadable[0].startsWith(`scratch ${lostScratch}: `), JSON.stringify(unreadable));
+  assert.ok(unreadable[1].startsWith(`outer folder ${lostOuter}: `), JSON.stringify(unreadable));
+});
+
 test('the CLI removes a real Codex worktree and its outer folder from the root CODEX_HOME names', { skip: process.platform !== 'linux' && 'Docker-present CLI proof requires native Linux' }, (t) => {
   const f = cliFixture(t, DOCKER_EMPTY, {}, ['codex-home', 'worktrees', 'job-23', 'repository']);
   const outer = dirname(f.worktree);
@@ -3544,6 +4246,161 @@ test('ANTI-REGRESSION: a kept Codex outer folder stops the merged PR branch exce
   assert.ok(!s.calls.some((call) => call.join(' ') === 'git branch -D -- job/23'));
   assert.equal(s.state.branch, true);
   assert.equal(readFileSync(notes, 'utf8'), 'scratch\n');
+  assert.deepEqual(s.unexpected, []);
+});
+
+// A job whose worktree registration is already gone: only its outer folder is left, named with --outer-folder.
+function orphanScenario(t, worktreeParts) {
+  const s = codexScenario(t, worktreeParts);
+  rmSync(s.worktree, { recursive: true });
+  s.state.records = s.state.records.slice(0, 1);
+  s.state.branch = false;
+  return s;
+}
+
+test('an empty Codex outer folder whose worktree registration is gone is removed when named', { skip: SKIP_POSIX }, async (t) => {
+  const s = orphanScenario(t);
+  assert.deepEqual(await s.cleanup(['23', '--outer-folder', s.outer]), {
+    exitCode: 0,
+    out: ['absent worktree job/23', `removed outer folder ${s.outer}`, 'absent branch job/23', 'closeout-cleanup: 1 removed, 0 retained'],
+    err: [],
+  });
+  assert.equal(existsSync(s.outer), false);
+  assert.ok(existsSync(join(s.root, '.codex', 'worktrees')));
+  assert.deepEqual(s.unexpected, []);
+});
+
+test('a named Codex outer folder holding anything else is kept and reported', { skip: SKIP_POSIX }, async (t) => {
+  for (const [name, reason, place, check] of /** @type {Array<[string, string, (s: Scenario & { outer: string, marker: string }) => void, (s: Scenario & { outer: string, marker: string }) => void]>} */ ([
+    ['a directory', 'holds "other-repo"', (s) => mkdirSync(join(s.outer, 'other-repo')),
+      (s) => assert.ok(lstatSync(join(s.outer, 'other-repo')).isDirectory())],
+    ['a marker holding text', `its ${CODEX_MARKER} is not an empty file`, (s) => writeFileSync(s.marker, 'x'),
+      (s) => assert.equal(readFileSync(s.marker, 'utf8'), 'x')],
+  ])) {
+    await t.test(name, async (t) => {
+      const s = orphanScenario(t);
+      place(s);
+      assert.deepEqual(await s.cleanup(['23', '--outer-folder', s.outer]), {
+        exitCode: 4,
+        out: ['absent worktree job/23', `retained outer folder ${s.outer}: ${reason}`, 'absent branch job/23', 'closeout-cleanup: 0 removed, 1 retained'],
+        err: [],
+      });
+      check(s);
+      assert.ok(existsSync(s.marker));
+      assert.deepEqual(s.unexpected, []);
+    });
+  }
+});
+
+test('a named Codex outer folder without its marker but holding anything else is retained', { skip: SKIP_POSIX }, async (t) => { // new behaviour
+  const s = orphanScenario(t);
+  rmSync(s.marker);
+  const note = placeFile(join(s.outer, 'notes.txt'));
+  const result = await s.cleanup(['23', '--outer-folder', s.outer]);
+  assert.equal(result.exitCode, 4, JSON.stringify(result));
+  assert.ok(result.out.some((line) => line.startsWith(`retained outer folder ${s.outer}: `)), JSON.stringify(result));
+  assert.equal(readFileSync(note, 'utf8'), 'scratch\n');
+  assert.deepEqual(s.unexpected, []);
+});
+
+test('a whole-run refusal retains a named outer folder', { skip: SKIP_POSIX }, async (t) => { // new behaviour
+  const s = orphanScenario(t);
+  const result = await s.cleanup(['23', '--outer-folder', s.outer], { platform: 'win32' });
+  assert.equal(result.exitCode, 4, JSON.stringify(result));
+  assert.ok(result.out.includes(`retained outer folder ${s.outer}: no in-use check on this platform`), JSON.stringify(result));
+  assert.ok(existsSync(s.marker));
+  assert.deepEqual(s.unexpected, []);
+});
+
+// new behaviour
+test("a named empty outer folder without its marker is retained, the worktree's own is passed over silently", { skip: SKIP_POSIX }, async (t) => {
+  const s = orphanScenario(t);
+  rmSync(s.marker);
+  assert.deepEqual(await s.cleanup(['23', '--outer-folder', s.outer]), {
+    exitCode: 4,
+    out: ['absent worktree job/23', `retained outer folder ${s.outer}: it holds no ${CODEX_MARKER}`, 'absent branch job/23', 'closeout-cleanup: 0 removed, 1 retained'],
+    err: [],
+  });
+  assert.ok(existsSync(s.outer));
+  assert.deepEqual(s.unexpected, []);
+
+  const own = codexScenario(t);
+  rmSync(own.marker);
+  assert.deepEqual(await own.cleanup(), { exitCode: 0, out: [...jobRemoved(own), 'closeout-cleanup: 2 removed, 0 retained'], err: [] });
+  assert.ok(existsSync(own.outer));
+  assert.deepEqual(own.unexpected, []);
+});
+
+// new behaviour
+test('a stopped container binding a named outer folder that runs again before the removal retains it', { skip: SKIP_POSIX }, async (t) => {
+  const s = orphanScenario(t);
+  present(s.state.docker).containers = [containerRecord(ID_A, { mounts: [bindMount(s.outer)] })];
+  runsAgainAfterSnapshot(s);
+  assert.deepEqual(await s.cleanup(['23', '--outer-folder', s.outer]), {
+    exitCode: 4,
+    out: ['absent worktree job/23', `retained outer folder ${s.outer}: container aaaaaaaaaaaa binds it`, 'absent branch job/23', 'closeout-cleanup: 0 removed, 1 retained'],
+    err: [],
+  });
+  assert.ok(existsSync(s.marker));
+  assert.deepEqual([...dockerCalls(s, 'stop'), ...dockerCalls(s, 'rm')], []);
+  assert.deepEqual(s.unexpected, []);
+});
+
+// existing behaviour: guards the review-round-2 repair that rechecks a named outer folder's recorded identity (T1)
+test('a named outer folder whose identity differs from the recorded one is retained as replaced', { skip: SKIP_POSIX }, async (t) => {
+  const s = orphanScenario(t);
+  const { dev, ino } = lstatSync(placeFile(join(s.root, 'sibling.txt')));
+  const result = s.job({ issue: '23', scratch: [], regenerated: [], outerFolders: [s.outer], identities: { [s.outer]: `${dev}:${ino}` } });
+  assert.equal(result.exitCode, 4, JSON.stringify(result));
+  assert.deepEqual(result.lines, ['absent worktree job/23', `retained outer folder ${s.outer}: it was replaced since it was recorded`, 'absent branch job/23', 'closeout-cleanup: 0 removed, 1 retained']);
+  assert.ok(existsSync(s.marker));
+  assert.deepEqual(s.unexpected, []);
+});
+
+// new behaviour
+test("a named outer folder in Codex's worktree root that does not exist is reported absent", { skip: SKIP_POSIX }, async (t) => {
+  const s = orphanScenario(t);
+  const scratch = placeFile(join(s.root, 'scratch', 'notes.md'));
+  const missing = join(dirname(s.outer), 'job-24');
+  assert.deepEqual(await s.cleanup(['23', '--scratch', scratch, '--outer-folder', missing]), {
+    exitCode: 0,
+    out: [`removed scratch ${scratch}`, 'absent worktree job/23', `absent outer folder ${missing}`, 'absent branch job/23', 'closeout-cleanup: 1 removed, 0 retained'],
+    err: [],
+  });
+  assert.deepEqual(s.unexpected, []);
+});
+
+// new behaviour
+test('two named empty marked outer folders are both removed in one run, a second name of one handled once', { skip: SKIP_POSIX }, async (t) => {
+  const s = orphanScenario(t);
+  const second = join(dirname(s.outer), 'job-23-b');
+  mkdirSync(second);
+  writeFileSync(join(second, CODEX_MARKER), '');
+  const alias = join(s.root, 'alias');
+  symlinkSync(dirname(s.outer), alias);
+  assert.deepEqual(await s.cleanup(['23', '--outer-folder', s.outer, '--outer-folder', second, '--outer-folder', join(alias, 'job-23')]), {
+    exitCode: 0,
+    out: ['absent worktree job/23', `removed outer folder ${s.outer}`, `removed outer folder ${second}`, 'absent branch job/23', 'closeout-cleanup: 2 removed, 0 retained'],
+    err: [],
+  });
+  assert.equal(existsSync(s.outer), false);
+  assert.equal(existsSync(second), false);
+  assert.ok(existsSync(join(s.root, '.codex', 'worktrees')));
+  assert.deepEqual(s.unexpected, []);
+});
+
+test("a named folder outside Codex's worktree root is retained with its reason", { skip: SKIP_POSIX }, async (t) => {
+  const s = orphanScenario(t);
+  const outer = join(s.root, 'elsewhere', 'job-23');
+  mkdirSync(outer, { recursive: true });
+  const marker = join(outer, CODEX_MARKER);
+  writeFileSync(marker, '');
+  assert.deepEqual(await s.cleanup(['23', '--outer-folder', outer]), {
+    exitCode: 4,
+    out: ['absent worktree job/23', `retained outer folder ${outer}: it is not in Codex's worktree root`, 'absent branch job/23', 'closeout-cleanup: 0 removed, 1 retained'],
+    err: [],
+  });
+  assert.ok(existsSync(marker));
   assert.deepEqual(s.unexpected, []);
 });
 
@@ -4259,7 +5116,7 @@ test('macOS Docker Desktop: a bind spelled under the VM mount prefix counts as i
   });
   await t.test('a container bound at a target outside the worktree binds it', async (t) => {
     const s = desktopScenario(t);
-    present(s.state.docker).containers = [containerRecord(ID_A, { mounts: [bindMount(`/host_mnt${s.target}`)] })];
+    present(s.state.docker).containers = [containerRecord(ID_A, { running: true, mounts: [bindMount(`/host_mnt${s.target}`)] })];
     assertScratchRetained(s, await s.cleanup(['23', '--scratch', s.target]), s.target, 'container aaaaaaaaaaaa binds it');
     assert.deepEqual([...dockerCalls(s, 'stop'), ...dockerCalls(s, 'rm')], []);
   });
@@ -4367,7 +5224,22 @@ test('macOS Docker Desktop: a named volume bind device follows the host path and
   assertScratchRetained(named, await named.cleanup(['23', '--scratch', named.target]), named.target, 'container aaaaaaaaaaaa names it');
 });
 
-test('macOS Docker Desktop: a bind source naming the worktree under an unknown prefix retains it', { skip: SKIP_POSIX }, async (t) => {
+// new behaviour
+test('macOS Docker Desktop: a stopped container whose mount field names the worktree does not retain it', { skip: SKIP_POSIX }, async (t) => {
+  const s = desktopScenario(t);
+  present(s.state.docker).containers = [containerRecord(ID_A, { mounts: [bindMount(`/run/x${s.worktree}`)] })];
+  assert.deepEqual(await s.cleanup(), {
+    exitCode: 0,
+    out: [...jobRemoved(s), 'closeout-cleanup: 2 removed, 0 retained'],
+    err: [],
+  });
+  assert.equal(existsSync(s.worktree), false);
+  assert.deepEqual([...dockerCalls(s, 'stop'), ...dockerCalls(s, 'rm')], []);
+  assert.deepEqual(present(s.state.docker).containers.map(({ Id }) => Id), [ID_A]);
+  assert.deepEqual(s.unexpected, []);
+});
+
+test('macOS Docker Desktop: a bind source naming the worktree under an unknown prefix retains it',{ skip: SKIP_POSIX }, async (t) => {
   const boundUnderUnknownPrefix = (s) => [containerRecord(ID_A, { running: true, mounts: [bindMount(`/run/x${s.worktree}`)] })];
   await t.test('on a Mac nothing is stopped or removed and a retained line says the mount field names it', async (t) => {
     const s = desktopScenario(t);
@@ -4483,7 +5355,7 @@ test('macOS: a bind spelled in another letter case matches the real path', { ski
     const s = desktopScenario(t);
     mkdirSync(join(s.worktree, 'site'));
     const target = join(s.root, 'WT', 'site');
-    present(s.state.docker).containers = [containerRecord(ID_A, { mounts: [bindMount(join(s.root, 'Wt', 'site'))] })];
+    present(s.state.docker).containers = [containerRecord(ID_A, { running: true, mounts: [bindMount(join(s.root, 'Wt', 'site'))] })];
     assert.deepEqual(await s.cleanup(['--check', target]), {
       exitCode: 4, out: [`in use path ${target}: container aaaaaaaaaaaa binds it`, SUMMARY(0, 0, 1, 0)], err: [],
     });
@@ -4501,7 +5373,7 @@ test('macOS: a target named in another letter case matches a bind at its real sp
     const s = desktopScenario(t);
     const real = join(s.root, 'Scratch');
     renameSync(dirname(s.target), real);
-    present(s.state.docker).containers = [containerRecord(ID_A, { mounts: [bindMount(real)] })];
+    present(s.state.docker).containers = [containerRecord(ID_A, { running: true, mounts: [bindMount(real)] })];
     return { s, real, target: join(s.root, 'SCRATCH') };
   };
   await t.test('check mode answers in use', async (t) => {
@@ -4531,11 +5403,11 @@ function dataSpelling(path) {
 }
 
 test('macOS: a folder spelled through the Data volume is the same folder', { skip: SKIP_NOT_MACOS }, async (t) => {
-  // The scenario's scratch folder held by a stopped container bound at its ordinary spelling.
+  // The scenario's scratch folder held by a running container bound at its ordinary spelling.
   const boundScratch = (t) => {
     const s = desktopScenario(t);
     const scratch = dirname(s.target);
-    present(s.state.docker).containers = [containerRecord(ID_A, { mounts: [bindMount(scratch)] })];
+    present(s.state.docker).containers = [containerRecord(ID_A, { running: true, mounts: [bindMount(scratch)] })];
     return { s, scratch, target: dataSpelling(scratch) };
   };
   await t.test('check mode answers in use for a target in the Data spelling', async (t) => {

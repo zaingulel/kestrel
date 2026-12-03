@@ -1,19 +1,20 @@
 // Resume's fixed opening steps as one command: the fetch, the local inventory, the check that this is the
 // main checkout on main, clean and at the fetched commit, then the board intake, the open pull request list
-// and the deferred cleanup list together, a recheck of the checkout, and one document on stdout. It gathers
-// evidence and acts on none of it. Anything else stops it with its own exit code and one stderr line naming
-// the step, and a stop prints nothing on stdout, so no partial document exists that could read as complete;
-// an incomplete cleanup list is no stop, and its own exit code says so. Apart from the fetch it only reads,
-// locally and through gh, and it writes only inside the folder it is given.
+// and the deferred cleanup list together, a recheck of the checkout, the retry of each open cleanup record, and
+// one document on stdout. Apart from that retry it gathers evidence and acts on none of it. Anything else stops
+// it with its own exit code and one stderr line naming the step, and a stop prints nothing on stdout, so no
+// partial document exists that could read as complete; an incomplete cleanup list or retry is no stop, and its
+// own exit code says so. Apart from the fetch and the retry it only reads, locally and through gh, and it writes
+// only inside the folder it is given.
 import { execFile, execFileSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as boardConfig from './board-config.mjs';
 import { INTAKE_EXIT } from './board.mjs';
+import { readDeferredCleanup, retryDeferredCleanup } from './cleanup-retry.mjs';
 import { ghStart } from './gh-exec.mjs';
 import { gitExecutable } from './posix-shell.mjs';
-import { trackerOf } from './tracker.mjs';
 
 export const RESUME_START_EXIT = Object.freeze({
   ordinary: 0,
@@ -39,13 +40,14 @@ export const RESUME_START_HELP = `${USAGE}
        node scripts/resume-start.mjs --help
 
 Runs resume's opening steps from the main checkout: the fetch, the local inventory, the board intake into
-<folder>/intake, the open pull request list and the deferred cleanup list. It saves the intake summary as
-<folder>/board-intake.txt and prints one document on stdout, with the document's line count on stderr.
+<folder>/intake, the open pull request list and the deferred cleanup list, then the retry of each open cleanup
+record. It saves the intake summary as <folder>/board-intake.txt and prints one document on stdout, with the
+document's line count on stderr.
 
-Exit 0: the main checkout is on main, clean and at the fetched commit, and the intake and cleanup list are complete.
+Exit 0: the main checkout is on main, clean and at the fetched commit, and the intake, cleanup list and retry are complete.
 Exit 3: the same, and the intake reports drift.
-Exit 4: as exit 0, except that the cleanup list is incomplete.
-Exit 5: as exit 3, except that the cleanup list is incomplete.
+Exit 4: as exit 0, except that the cleanup list or the retry is incomplete.
+Exit 5: as exit 3, except that the cleanup list or the retry is incomplete.
 Exit 1: the arguments were refused.
 Any other exit is a stop, named on stderr, with nothing printed on stdout and no summary saved:
   10 the fetch                    15 the main checkout has changes
@@ -56,7 +58,6 @@ Any other exit is a stop, named on stderr, with nothing printed on stdout and no
 
 const PULL_REQUEST_READ = ['pr', 'list', '--author', '@me', '--state', 'open', '--json', 'number,title,headRefName,isDraft,url'];
 const INTAKE_MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
-const RESOLVED_HEADING = /^(?:\*\*cleanup resolved\*\*|#{1,6} cleanup resolved)$/i;
 
 function parseArgs(args) {
   if (args.length !== 1) return { refusal: `expected one folder, got ${args.length} argument(s)` };
@@ -89,82 +90,6 @@ function runIntake(folder) {
 
 const failureText = (error) => ((typeof error.stderr === 'string' && error.stderr.trim()) || error.message).replace(/\s*\n\s*/g, ' ');
 const pathCount = (status) => status.trimEnd().split('\n').length;
-const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
-const isId = (value) => Number.isSafeInteger(value) && value > 0;
-const resolved = (comment) => RESOLVED_HEADING.test(comment.body.trimStart().split(/[\r\n]/)[0].trimEnd());
-const isRecord = (comment) => !resolved(comment) && /cleanup\s+pending/i.test(comment.body);
-
-function isSettled(comments) {
-  const answers = comments.filter(resolved);
-  return answers.length > 0 && comments.filter(isRecord).every((record) => (
-    answers.some((answer) => answer.id > record.id && new RegExp(`issuecomment-${record.id}(?!\\d)`).test(answer.body))
-  ));
-}
-
-function parseSearch(text) {
-  const pages = JSON.parse(text);
-  const valid = Array.isArray(pages) && pages.length > 0 && pages.every((page) => (
-    isObject(page) && typeof page.incomplete_results === 'boolean' && Number.isSafeInteger(page.total_count) && page.total_count >= 0
-    && Array.isArray(page.items) && page.items.every((item) => item !== null && typeof item === 'object' && isId(item.number))
-  ));
-  if (!valid) throw new Error('the search reply is not a list of search pages');
-  return {
-    incompleteResults: pages.some((page) => page.incomplete_results),
-    total: pages[0].total_count,
-    hits: [...new Set(pages.flatMap((page) => page.items.map((item) => item.number)))].sort((a, b) => a - b),
-  };
-}
-
-function parseComments(text) {
-  const pages = JSON.parse(text);
-  const valid = Array.isArray(pages) && pages.every((page) => Array.isArray(page) && page.every((comment) => (
-    comment !== null && typeof comment === 'object' && isId(comment.id) && typeof comment.body === 'string'
-  )));
-  if (!valid) throw new Error('the comments reply is not a list of comment pages');
-  return pages.flat();
-}
-
-// The deferred cleanup list from closeout's Deferred cleanup section, which owns the rule: its discovery search,
-// then every hit's comments. A hit is settled only when a comment is headed Cleanup resolved and every other
-// comment carrying the phrase is linked by a later comment so headed; every other hit stays pending. Never
-// rejects. It prints card numbers and counts only: comment text is untrusted, and a parse failure's message can
-// quote it.
-async function readDeferredCleanup(config, read) {
-  try {
-    const tracker = trackerOf(config);
-    if (tracker !== trackerOf({})) {
-      return { incomplete: false, lines: [`deferred cleanup: not applicable, the ${tracker} tracker keeps no Cleanup pending record`] };
-    }
-    const repository = `${config.BOARD_OWNER}/${config.BOARD_REPOSITORY}`;
-    const query = `repo:${repository} is:issue in:comments "Cleanup pending"`;
-    const search = parseSearch((await read(['api', '-X', 'GET', '--paginate', '--slurp', 'search/issues', '-f', `q=${query}`, '-f', 'per_page=100']))());
-    const comments = await Promise.all(search.hits.map(async (number) => {
-      try {
-        return parseComments((await read(['api', '--paginate', '--slurp', `repos/${repository}/issues/${number}/comments?per_page=100`]))());
-      } catch {
-        return null;
-      }
-    }));
-    const unread = search.hits.filter((_, index) => comments[index] === null);
-    const pending = search.hits.filter((_, index) => comments[index] !== null && !isSettled(comments[index]));
-    const reasons = [
-      search.incompleteResults && 'the search reported incomplete results',
-      search.total > search.hits.length && `the search found ${search.total} card(s) but returned ${search.hits.length}`,
-      unread.length > 0 && `${unread.length} card(s) could not be read`,
-    ].filter(Boolean);
-    const cards = (label, numbers) => (numbers.length > 0 ? [`deferred cleanup ${label}: ${numbers.map((number) => `#${number}`).join(' ')}`] : []);
-    return {
-      incomplete: reasons.length > 0,
-      lines: [
-        `deferred cleanup: ${reasons.length > 0 ? `incomplete (${reasons.join('; ')})` : 'complete'}, ${search.hits.length} card(s) found, ${pending.length} pending`,
-        ...cards('pending', pending),
-        ...cards('unread', unread),
-      ],
-    };
-  } catch {
-    return { incomplete: true, lines: ['deferred cleanup: incomplete (the search failed), no card read'] };
-  }
-}
 
 function readInventory(git) {
   const target = git(['rev-parse', 'refs/remotes/origin/main']).trim();
@@ -192,6 +117,7 @@ export async function main(args = process.argv.slice(2), dependencies = {}) {
   const git = dependencies.git ?? runGit;
   const config = dependencies.config ?? boardConfig;
   const cleanupRead = dependencies.cleanupRead ?? ghStart;
+  const cleanupRetry = dependencies.cleanupRetry ?? ((list) => retryDeferredCleanup(list, { repository: `${config.BOARD_OWNER}/${config.BOARD_REPOSITORY}` }));
   const intakeRead = dependencies.intake ?? runIntake;
   const pullRequestRead = dependencies.pullRequests ?? (() => ghStart(PULL_REQUEST_READ));
   const writeFile = dependencies.writeFile ?? writeFileSync;
@@ -253,6 +179,9 @@ export async function main(args = process.argv.slice(2), dependencies = {}) {
   } catch (error) {
     return stop(RESUME_START_EXIT.save, 'saving the intake document', failureText(error));
   }
+  // Only on confirmed evidence, and once nothing can stop the document: the retry removes targets.
+  const retry = await cleanupRetry(cleanup);
+  const cleanupIncomplete = cleanup.incomplete || retry.incomplete;
 
   const body = [
     `fetched commit: ${target}`,
@@ -269,11 +198,12 @@ export async function main(args = process.argv.slice(2), dependencies = {}) {
     'open pull requests:',
     pullRequestList.trimEnd(),
     ...cleanup.lines,
+    ...retry.lines,
     `recheck before saving: on main at HEAD ${headNow}, no change`,
   ].filter((part) => part !== '').join('\n');
   const lineCount = body.split('\n').length + 1;
   output.log(`${body}\nresume-start: end of document, ${lineCount} line(s).`);
   output.error(`resume-start: ${lineCount} line(s) on stdout.`);
-  if (intake.status === INTAKE_EXIT.drift) return cleanup.incomplete ? RESUME_START_EXIT.driftAndCleanupIncomplete : RESUME_START_EXIT.drift;
-  return cleanup.incomplete ? RESUME_START_EXIT.cleanupIncomplete : RESUME_START_EXIT.ordinary;
+  if (intake.status === INTAKE_EXIT.drift) return cleanupIncomplete ? RESUME_START_EXIT.driftAndCleanupIncomplete : RESUME_START_EXIT.drift;
+  return cleanupIncomplete ? RESUME_START_EXIT.cleanupIncomplete : RESUME_START_EXIT.ordinary;
 }

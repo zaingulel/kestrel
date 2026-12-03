@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import * as ghExecModule from './gh-exec.mjs';
 import {
   classifyGhFailure,
+  failureReport,
   ghArgvPrefix,
   ghExec,
   GhOutputTooLargeError,
@@ -286,6 +287,25 @@ try {
   assert.equal(run.stdout, 'GhOutputTooLargeError: gh output exceeded the 64 MiB read limit');
 });
 
+// new behaviour: the started read runs gh in the environment its caller gives, so a held watch's reads keep its
+// repository pin.
+test('startGh: the real start runs gh in the environment it is given', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'gh-start-env-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const standIn = join(root, 'gh.cjs');
+  writeFileSync(standIn, "process.stdout.write(process.env.GH_REPO ?? 'no GH_REPO');\n");
+
+  // The import is in the child's own script, so this file loads whether or not the export exists.
+  const run = runGhExecModule(
+    `import { startGh } from ${JSON.stringify(GH_EXEC_URL)};
+process.stdout.write(await startGh(['api', 'x'], { ...process.env, GH_REPO: 'github.com/example/one' }));`,
+    { BOARD_TOOLKIT_GH: JSON.stringify([process.execPath, standIn]) },
+  );
+
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout, 'github.com/example/one');
+});
+
 // One fake clock at 0 ms that `now()` reads and `sleepSync(ms)` advances; the allowance resets at 600 s, so the reset
 // named is 600000 ms. `rawGh` is the bare runner behind `quotaWaitingGh`, recording each call's time and arguments.
 function quotaClock(rawGh) {
@@ -354,7 +374,6 @@ test('quotaWaitingGh repeats only the refused page of a paged read after the res
 });
 
 test('a failed read is reported in plain words with its raw failure kept as details', () => {
-  const failureReport = (error) => /** @type {any} */ (ghExecModule).failureReport(error);
   const quota = classifyGhFailure(new Error('API rate limit exceeded for user ID 12345\nsecond line'), EXHAUSTED_PAYLOAD, ['api', 'graphql']);
   const unavailable = new GhUnavailableError(503, new Error('Command failed: gh api graphql\ngh: HTTP 503\n'));
 
@@ -386,8 +405,9 @@ test('a failed read is reported in plain words with its raw failure kept as deta
   assert.deepEqual(failureReport(new Error('something else\nbroke')), { headline: 'something else broke', details: null });
 });
 
+/** @typedef {(read: () => unknown, pause?: (ms: number) => void, again?: () => unknown, budget?: Omit<ReturnType<typeof import('./gh-exec.mjs').retryBudget>, 'startedAt'>) => unknown} RetryTransient */
 test('a slow outage stops retrying while the read can still finish within its retry budget', () => {
-  const retryTransient = /** @type {any} */ (ghExecModule).retryTransient;
+  const retryTransient = /** @type {RetryTransient} */ (ghExecModule.retryTransient);
   let t = 0;
   const pauses = [];
   const read = () => {
@@ -404,8 +424,7 @@ test('a slow outage stops retrying while the read can still finish within its re
 });
 
 test("only the status ending gh's message decides a retry or the sign-in advice", () => {
-  const retryTransient = /** @type {any} */ (ghExecModule).retryTransient;
-  const failureReport = /** @type {any} */ (ghExecModule).failureReport;
+  const retryTransient = /** @type {RetryTransient} */ (ghExecModule.retryTransient);
   const failure = (stderr) => Object.assign(new Error(`Command failed: gh api graphql -f query=q\n${stderr}`), { status: 1, stderr });
 
   const denied = failure('gh: Internal diagnostic (HTTP 503)\nResource access denied (HTTP 403)\n');

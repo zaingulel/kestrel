@@ -1566,7 +1566,7 @@ test('ANTI-REGRESSION: a terminal pre-approved Codex run refuses before starting
 });
 
 // Recurring cost: one read each of the resume skill and its four run references.
-test('the resume skill and run references name the retained launcher command, fixed prompts and guard probe', () => {
+test('the resume skill and run references name the retained launcher command and fixed prompts', () => {
   const resume = readFileSync(new URL('../../.agents/skills/resume/SKILL.md', import.meta.url), 'utf8');
   const runs = ['runs.md', 'card-session.md', 'pre-approved-run.md', 'pre-approved-phase.md'].map((name) => readFileSync(new URL(`../../.agents/skills/resume/references/${name}`, import.meta.url), 'utf8')).join('\n');
   for (const command of [
@@ -1576,12 +1576,7 @@ test('the resume skill and run references name the retained launcher command, fi
   ]) {
     assert.ok(runs.includes(`\`${command}\``), `the run reference does not hold the command ${command}`);
   }
-  for (const text of [
-    PRE_APPROVED_END_PREFIX,
-    'git push --dry-run ./.pre-approved-run-no-remote HEAD',
-  ]) {
-    assert.ok(runs.includes(text), `the run reference does not hold ${text}`);
-  }
+  assert.ok(runs.includes(PRE_APPROVED_END_PREFIX), `the run reference does not hold ${PRE_APPROVED_END_PREFIX}`);
   for (const text of [PRE_APPROVED_CARD_PROMPT, PRE_APPROVED_END_PREFIX]) {
     assert.ok(resume.includes(text), `the resume main file does not hold ${text}`);
   }

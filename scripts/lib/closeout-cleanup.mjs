@@ -2,7 +2,8 @@
 //
 // Every external call goes through one injected `run`, and each answers only the argument vectors this file
 // builds. Every check fails closed: an absent tool, a failed run, unrecognised output or an unresolved path
-// retains the target it was checking. Forced deletion is limited to the exact verified merged-PR job branch.
+// retains the target it was checking. Forced deletion is limited to a merged job's worktree, on Linux where the mount
+// table is read, and the exact verified merged-PR job branch.
 
 import { spawnSync } from 'node:child_process';
 import {
@@ -18,10 +19,12 @@ import {
   unlinkSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
+import { homedir, hostname, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, normalize, posix, relative, resolve, sep, win32 } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { isGithubRepository } from './factory-sync.mjs';
+import { gitEnvironment, githubRepositoryOf, isGithubRepository } from './factory-sync.mjs';
+import { gitExecutable } from './posix-shell.mjs';
 import { processesUsing, runFolderPrefix, stopProcesses } from './run-folder.mjs';
 import { LINEAR_IDENTIFIER } from './tracker.mjs';
 
@@ -88,6 +91,40 @@ export function runCommand(command, args, { env } = {}) {
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
+// The seams of a job run in this process, each one a dependency may replace; null when git is not available. The
+// default command path is the verifier checkout's scripts/closeout-cleanup.mjs, beside this file's folder.
+export function jobSeams(dependencies = {}) {
+  const git = dependencies.git ?? resolveGit();
+  if (!git) return null;
+  return {
+    run: dependencies.run ?? runCommand,
+    platform: dependencies.platform ?? process.platform,
+    cwd: dependencies.cwd ?? process.cwd(),
+    home: dependencies.home ?? homedir(),
+    codexHome: dependencies.codexHome ?? process.env.CODEX_HOME ?? '',
+    tomlParserPath:
+      dependencies.tomlParserPath ??
+      fileURLToPath(new URL('../../.agents/upstream/squirrelchat-smol-toml/dist/index.cjs', import.meta.url)),
+    pid: dependencies.pid ?? process.pid,
+    scriptPath: dependencies.scriptPath ?? fileURLToPath(new URL('../closeout-cleanup.mjs', import.meta.url)),
+    git,
+    tmpdir: dependencies.tmpdir,
+    procRoot: dependencies.procRoot,
+    kill: dependencies.kill,
+    sleep: dependencies.sleep,
+  };
+}
+
+function resolveGit() {
+  const command = gitExecutable();
+  if (!command) return null;
+  try {
+    return { command, env: gitEnvironment() };
+  } catch {
+    return null;
+  }
+}
+
 const unique = (values) => [...new Set(values)];
 // A thrown file system or process error's code, else its message.
 const errorReason = (/** @type {unknown} */ error) => {
@@ -100,8 +137,9 @@ const isCleanRelative = (path) =>
   !isAbsolute(path) && path === normalize(path) && path !== '.' && path !== '..' && !path.startsWith('../') &&
   !CONTROL.test(path);
 
-// { issue, scratch, regenerated, pr? } for a job, or { check } for a read-only check of paths, duplicates dropped in order,
+// { issue, scratch, regenerated, pr?, outerFolders?, record? } for a job, or { check } for a read-only check of paths, duplicates dropped in order,
 // or { error } for anything else.
+/** @returns {{ error?: string, check?: string[], issue?: string, scratch?: string[], regenerated?: string[], pr?: { url: string, repository: string, number: string }, outerFolders?: string[], record?: string }} */
 export function parseCleanupArgs(args) {
   let parsed;
   try {
@@ -114,6 +152,8 @@ export function parseCleanupArgs(args) {
         regenerated: { type: 'string', multiple: true },
         check: { type: 'string', multiple: true },
         pr: { type: 'string', multiple: true },
+        'outer-folder': { type: 'string', multiple: true },
+        record: { type: 'string', multiple: true },
       },
     });
   } catch (error) {
@@ -121,7 +161,7 @@ export function parseCleanupArgs(args) {
   }
   const { positionals, values } = parsed;
   if (values.check) {
-    if (positionals.length || values.scratch || values.regenerated || values.pr) return { error: '--check takes no issue number and no other flag' };
+    if (positionals.length || values.scratch || values.regenerated || values.pr || values['outer-folder'] || values.record) return { error: '--check takes no issue number and no other flag' };
     const check = unique(values.check);
     const badCheck = check.find((path) => !isCleanAbsolute(path));
     if (badCheck !== undefined) return { error: `--check needs a normalized absolute path: ${JSON.stringify(badCheck)}` };
@@ -132,6 +172,13 @@ export function parseCleanupArgs(args) {
   }
   const pr = values.pr?.length === 1 ? parsePr(values.pr[0]) : null;
   if (values.pr && !pr) return { error: '--pr needs exactly one canonical HTTPS GitHub pull request URL' };
+  const outerFolders = values['outer-folder'] && unique(values['outer-folder']);
+  const badOuterFolder = outerFolders?.find((path) => !isCleanAbsolute(path));
+  if (badOuterFolder !== undefined) return { error: `--outer-folder needs a normalized absolute path: ${JSON.stringify(badOuterFolder)}` };
+  const record = values.record;
+  if (record && (record.length !== 1 || !isCleanAbsolute(record[0]))) {
+    return { error: '--record needs exactly one normalized absolute path' };
+  }
   const scratch = unique(values.scratch ?? []);
   const regenerated = unique(values.regenerated ?? []);
   const badScratch = scratch.find((path) => !isCleanAbsolute(path));
@@ -140,7 +187,7 @@ export function parseCleanupArgs(args) {
   if (badRegenerated !== undefined) {
     return { error: `--regenerated needs a normalized path inside the worktree: ${JSON.stringify(badRegenerated)}` };
   }
-  return { issue: positionals[0], scratch, regenerated, ...(pr ? { pr } : {}) };
+  return { issue: positionals[0], scratch, regenerated, ...(pr ? { pr } : {}), ...(outerFolders ? { outerFolders } : {}), ...(record ? { record: record[0] } : {}) };
 }
 
 // The records of `git worktree list --porcelain -z`, the main worktree first, each { path, ...attributes } with an
@@ -189,6 +236,7 @@ function describe(result) {
 
 function createReport() {
   const lines = [];
+  const retentions = [];
   let removed = 0;
   let retained = 0;
   return {
@@ -198,6 +246,7 @@ function createReport() {
     },
     retained(kind, subject, reason) {
       retained += 1;
+      retentions.push({ kind, subject });
       lines.push(`retained ${kind} ${subject}: ${reason}`);
     },
     absent(kind, subject) {
@@ -211,7 +260,7 @@ function createReport() {
     },
     finish() {
       lines.push(removed || retained ? `closeout-cleanup: ${removed} removed, ${retained} retained` : 'closeout-cleanup: nothing to do');
-      return { lines, exitCode: retained ? 4 : removed ? 0 : 3 };
+      return { lines, retentions, exitCode: retained ? 4 : removed ? 0 : 3 };
     },
   };
 }
@@ -235,7 +284,9 @@ function wholeRunRefusal(mainRecord, job, worktree, seams) {
 
 /** @typedef {{ path: string, retained: string | null, canonical?: string }} JobWorktree */
 
-// Job mode: the job's containers, run folders and the processes carrying them, named scratch, worktree, Codex's empty outer folder and branch, each removed only when every check passes.
+// Job mode: the job's containers, run folders and the processes carrying them, named scratch, worktree, Codex's empty
+// outer folders and branch, each removed only when every check passes. `request.identities`, when given, maps a named
+// scratch target or outer folder, as given, to the device:inode it was recorded with; one whose entry differs is retained.
 export function cleanupJob(request, seams) {
   const job = `job/${request.issue}`;
   const git = (...args) => seams.run(seams.git.command, args, { env: seams.git.env });
@@ -261,16 +312,23 @@ export function cleanupJob(request, seams) {
     if (canonical.path) worktree.canonical = canonical.path;
   }
 
+  let origin;
+  const readOrigin = () => (origin ??= { line: observedLine(git('remote', 'get-url', 'origin')) }).line;
+  const outerFolders = request.outerFolders ?? [];
+  const repository = request.record ? githubRepositoryOf(readOrigin()) : null;
+  const finish = () => ({ ...report.finish(), repository });
   const report = createReport();
-  const refusal = wholeRunRefusal(mainRecord, job, worktree, seams);
+  const refusal = wholeRunRefusal(mainRecord, job, worktree, seams) ??
+    (request.record && !repository ? '--record needs an origin that names a GitHub repository, and it is unreadable or not one' : null);
   if (refusal) {
     for (const path of request.scratch) report.retained('scratch', path, refusal);
     if (worktree) report.retained('worktree', worktree.path, refusal);
+    for (const path of outerFolders) report.retained('outer folder', path, refusal);
     if (branchPresent) report.retained('branch', job, refusal);
-    return report.finish();
+    return finish();
   }
 
-  const docker = worktree || request.scratch.length ? dockerSnapshot(seams) : null;
+  const docker = worktree || request.scratch.length || outerFolders.length ? dockerSnapshot(seams) : null;
   if (docker?.absent) report.line('skipped containers: docker is not installed');
 
   let containers = { gone: new Set(), clean: false };
@@ -287,6 +345,8 @@ export function cleanupJob(request, seams) {
     if (docker?.records) containers = removeWorktreeContainers(docker, worktree, report, retainWorktree);
   }
 
+  let pullRequest;
+  const mergedPullRequest = () => (pullRequest ??= verifyMergedPullRequest(request.pr, job, git, seams.run, readOrigin));
   const context = { seams, git, records, worktree, docker, containers, note: report.line };
   if (worktree?.canonical) {
     // A retained run folder keeps the worktree, so a later closeout can still compute the folder's prefix from it.
@@ -294,7 +354,7 @@ export function cleanupJob(request, seams) {
     if (runFolderRetained) retainWorktree(runFolderRetained);
   }
   for (const path of request.scratch) {
-    const { absent, retained, forms } = removeScratch(path, context);
+    const { absent, retained, forms } = removeScratch(path, context, request.identities?.[path]);
     if (absent) {
       report.absent('scratch', path);
     } else if (!retained) {
@@ -307,18 +367,34 @@ export function cleanupJob(request, seams) {
     }
   }
 
+  // The merged proof is read before the last in-use check, and removeWorktree reads the HEAD again before its forced removal.
+  const head = /** @type {WorktreeRecord | undefined} */ (record)?.HEAD;
+  const merged = Boolean(worktree && !worktree.retained && seams.platform === 'linux' && typeof head === 'string' && COMMIT.test(head) &&
+    (request.pr && mergedPullRequest().proof?.headRefOid === head || directRouteMerged(head, request.issue, git, readOrigin, seams.run)));
+  /** @type {Map<string, string>} */
+  const stopped = new Map();
   if (worktree && !worktree.retained) {
-    const held = useChecks(worktree.path, [worktree.path, worktree.canonical], true, true, context);
+    const held = useChecks(worktree.path, [worktree.path, worktree.canonical], true, true, context, stopped);
     if (held) retainWorktree(held.reason);
   }
   const codexFolder = worktree && !worktree.retained ? codexOuterFolder(worktree, seams) : null;
-  // The snapshot is always taken when the job has a worktree.
-  if (worktree && !worktree.retained) removeWorktree(context, request.regenerated, retainWorktree, /** @type {NonNullable<typeof docker>} */ (docker).verify);
+  if (worktree && !worktree.retained) {
+    // The snapshot is always taken when the job has a worktree.
+    removeWorktree(context, request.regenerated, retainWorktree, /** @type {NonNullable<typeof docker>} */ (docker).verify, merged && head, stopped);
+  }
   if (!worktree) report.absent('worktree', job);
   else if (worktree.retained) report.retained('worktree', worktree.path, worktree.retained);
   else report.removed('worktree', worktree.path);
   // Judged before the branch, so a retained outer folder stops the merged PR exception below.
   if (codexFolder && !(/** @type {JobWorktree} */ (worktree)).retained) removeCodexOuterFolder(codexFolder, context, report);
+  // Each canonical folder is handled once, the worktree's own included.
+  const handled = new Set(codexFolder ? [codexFolder.path] : []);
+  for (const given of outerFolders) {
+    const canonical = canonicalPath(given);
+    if (canonical.path && handled.has(canonical.path)) continue;
+    if (canonical.path) handled.add(canonical.path);
+    removeNamedOuterFolder(given, canonical, request.identities?.[given], context, report);
+  }
 
   if (!branchPresent) {
     report.absent('branch', job);
@@ -333,7 +409,7 @@ export function cleanupJob(request, seams) {
         : git('branch', '-d', job);
       if (deletion.status === 0) report.removed('branch', job);
       else if (request.pr && !report.hasRetentions() && notFullyMerged(deletion, job)) {
-        const reason = removeMergedBranch(request.pr, job, context);
+        const reason = removeMergedBranch(job, mergedPullRequest(), context);
         if (reason) report.retained('branch', job, reason);
         else {
           report.line(`verified merged PR exception for branch ${job}`);
@@ -342,7 +418,7 @@ export function cleanupJob(request, seams) {
       } else report.retained('branch', job, describe(deletion));
     }
   }
-  return report.finish();
+  return finish();
 }
 
 function notFullyMerged(result, job) {
@@ -359,32 +435,93 @@ function notFullyMerged(result, job) {
   ].includes(result.stderr);
 }
 
-// Only this exact delivered head is disposable; squash ancestry cannot establish head identity.
-function removeMergedBranch(pr, job, { seams, git, docker }) {
-  const observedLine = (result) => completeCommand(result) && completeLine(result.stdout);
-  const origin = git('remote', 'get-url', 'origin');
-  const remote = observedLine(origin);
-  if (!remote || !isGithubRepository(remote, pr.repository)) return 'merged PR exception: origin does not verify the requested repository';
+// The text of a record file for a run that retained something: the pending block, a blank line, then the report lines.
+// Returns { text, unreadable }: a retained target whose identity cannot be read has an `unreadable:` line after the
+// identities, in retention order, and is named in unreadable with its error.
+export function cleanupRecord(request, result) {
+  const unreadable = [];
+  const unreadableLines = [];
+  /** @type {Record<string, string[]>} */
+  const identities = { scratch: [], 'outer folder': [] };
+  for (const { kind, subject } of result.retentions) {
+    if (!Object.hasOwn(identities, kind)) continue;
+    try {
+      const { dev, ino } = lstatSync(subject);
+      identities[kind].push(`${kind}: ${dev}:${ino} ${subject}`);
+    } catch (error) {
+      unreadable.push(`${kind} ${subject}: ${errorReason(error)}`);
+      unreadableLines.push(`unreadable: ${kind} ${subject}`);
+    }
+  }
+  const lines = [
+    '**Cleanup pending**', '', 'cleanup record v1', `host: ${hostname()}`, `repository: ${result.repository}`, `job: ${request.issue}`,
+    ...(request.pr ? [`pr: ${request.pr.url}`] : []),
+    ...identities.scratch, ...identities['outer folder'], ...unreadableLines,
+    '', ...result.lines,
+  ];
+  return { text: `${lines.join('\n')}\n`, unreadable };
+}
+
+const observedLine = (result) => completeCommand(result) ? completeLine(result.stdout) : null;
+const fetchedMain = (git) => {
   const main = observedLine(git('rev-parse', '--verify', '--quiet', 'refs/remotes/origin/main'));
-  if (!main || !COMMIT.test(main)) return 'merged PR exception: fetched main commit is unavailable';
-  const metadata = seams.run('gh', ['pr', 'view', pr.number, '--repo', `github.com/${pr.repository}`, '--json',
+  return main && COMMIT.test(main) ? main : null;
+};
+const isAncestor = (git, commit, main) => {
+  const ancestry = git('merge-base', '--is-ancestor', commit, main);
+  return completeCommand(ancestry) && ancestry.stdout === '';
+};
+
+// The pull request's merge into fetched main, verified for this job: { proof } holding its metadata, or { reason }.
+function verifyMergedPullRequest(pr, job, git, run, readOrigin) {
+  const reason = (text) => ({ reason: `merged PR exception: ${text}` });
+  const remote = readOrigin();
+  if (!remote || !isGithubRepository(remote, pr.repository)) return reason('origin does not verify the requested repository');
+  const main = fetchedMain(git);
+  if (!main) return reason('fetched main commit is unavailable');
+  const metadata = run('gh', ['pr', 'view', pr.number, '--repo', `github.com/${pr.repository}`, '--json',
     'state,mergedAt,mergeCommit,headRefName,headRefOid,isCrossRepository,baseRefName,url'],
   { env: { ...process.env, GH_PROMPT_DISABLED: '1' } });
-  if (!completeCommand(metadata)) return 'merged PR exception: pull request metadata is unavailable';
+  if (!completeCommand(metadata)) return reason('pull request metadata is unavailable');
   let proof;
   try {
     proof = JSON.parse(metadata.stdout);
   } catch {
-    return 'merged PR exception: pull request metadata is unreadable';
+    return reason('pull request metadata is unreadable');
   }
   if (!isObject(proof) || proof.url !== pr.url || proof.state !== 'MERGED' || proof.isCrossRepository !== false ||
     proof.headRefName !== job || proof.baseRefName !== 'main' || typeof proof.headRefOid !== 'string' ||
     !COMMIT.test(proof.headRefOid) || !isObject(proof.mergeCommit) || typeof proof.mergeCommit.oid !== 'string' ||
     !COMMIT.test(proof.mergeCommit.oid) || !validMergeTimestamp(proof.mergedAt)) {
-    return 'merged PR exception: pull request metadata does not verify this merged job';
+    return reason('pull request metadata does not verify this merged job');
   }
-  const ancestry = git('merge-base', '--is-ancestor', proof.mergeCommit.oid, main);
-  if (!completeCommand(ancestry) || ancestry.stdout !== '') return 'merged PR exception: merge commit is not verified in fetched main';
+  if (!isAncestor(git, proof.mergeCommit.oid, main)) return reason('merge commit is not verified in fetched main');
+  return { proof };
+}
+
+// The direct route's proof: the worktree's HEAD is in fetched main, its message has the line `Closes #<issue>` and the
+// card reads as closed; a card state that cannot be read is no proof.
+function directRouteMerged(head, issue, git, readOrigin, run) {
+  const main = fetchedMain(git);
+  if (!main || !isAncestor(git, head, main)) return false;
+  const message = git('log', '-1', '--format=%B', head);
+  if (!completeCommand(message) || !message.stdout.split('\n').includes(`Closes #${issue}`)) return false;
+  const repository = githubRepositoryOf(readOrigin());
+  if (!repository) return false;
+  const card = run('gh', ['issue', 'view', issue, '--repo', `github.com/${repository}`, '--json', 'state'],
+    { env: { ...process.env, GH_PROMPT_DISABLED: '1' } });
+  if (!completeCommand(card)) return false;
+  try {
+    return JSON.parse(card.stdout)?.state === 'CLOSED';
+  } catch {
+    return false;
+  }
+}
+
+// Only this exact delivered head is disposable; squash ancestry cannot establish head identity.
+function removeMergedBranch(job, verified, { git, docker }) {
+  if (verified.reason) return verified.reason;
+  const { proof } = verified;
   const tip = () => observedLine(git('rev-parse', '--verify', `refs/heads/${job}`));
   if (tip() !== proof.headRefOid) return 'merged PR exception: branch tip does not match the delivered head';
   const listing = git('worktree', 'list', '--porcelain', '-z');
@@ -845,6 +982,7 @@ function canonicalPath(path) {
 }
 
 const CODEX_MARKER = '.codex-worktree-name';
+const holds = (entries) => `holds ${JSON.stringify(entries[0])}${entries.length > 1 ? ` and ${entries.length - 1} more` : ''}`;
 
 const CODEX_ROOT_KEY = 'git-worktree-root';
 // Rust's str::trim, which Codex applies to the root: Unicode White_Space at either end, so U+0085 goes and U+FEFF stays.
@@ -923,10 +1061,14 @@ function codexWorktreeRoot({ codexHome, home, tomlParserPath }) {
 // with `unusable` when the settings of Codex name no usable root, which makes every parent a candidate so that a marked
 // one is retained; null for any other parent.
 function codexOuterFolder(worktree, seams) {
-  const path = dirname(worktree.canonical);
+  return outerFolderAt(dirname(worktree.canonical), dirname(worktree.path), seams);
+}
+
+// The outer folder at a canonical path, named as `given`: as codexOuterFolder, with `given` and the canonical path as its forms.
+function outerFolderAt(path, given, seams) {
   const { root, unusable } = codexWorktreeRoot(seams) ?? {};
   if (!unusable && (!root || dirname(path) !== root)) return null;
-  const forms = unique([dirname(worktree.path), path]);
+  const forms = unique([given, path]);
   try {
     return { path, forms, before: lstatSync(path), unusable };
   } catch (error) {
@@ -935,42 +1077,42 @@ function codexOuterFolder(worktree, seams) {
 }
 
 // What the outer folder holds, read without following a link: { marker } with the marker's lstat when it holds only
-// Codex's empty marker, { unmarked } when the marker is not there, or { reason } to retain it.
+// Codex's empty marker, { unmarked } with its sorted entries when the marker is not there, or { reason } to retain it.
 function outerContents(path) {
   let entries;
   let marker;
   try {
     entries = readdirSync(path);
-    if (!entries.includes(CODEX_MARKER)) return { unmarked: true };
+    if (!entries.includes(CODEX_MARKER)) return { unmarked: entries.sort() };
     marker = lstatSync(join(path, CODEX_MARKER));
   } catch (error) {
     return { reason: `could not be read: ${errorReason(error)}` };
   }
   const others = entries.filter((entry) => entry !== CODEX_MARKER).sort();
-  if (others.length) {
-    const more = others.length > 1 ? ` and ${others.length - 1} more` : '';
-    return { reason: `holds ${JSON.stringify(others[0])}${more}` };
-  }
+  if (others.length) return { reason: holds(others) };
   if (!marker.isFile() || marker.size !== 0) return { reason: `its ${CODEX_MARKER} is not an empty file` };
   return { marker };
 }
 
 // Removes the Codex folder around a removed worktree when it holds only Codex's empty marker, nothing uses it, the
-// Docker proof still holds and, read again after the checks, it is the folder read before the removal and still holds
-// only the same empty marker: the marker, then the folder, never recursively. A folder without the marker is left with
-// no line; every other outcome retains it with its reason; a marked folder is retained while the root setting of Codex
-// is unusable.
+// Docker proof still holds, every stopped container the checks passed over is still stopped and, read again after the
+// checks, it is the folder read before the removal and still holds only the same empty marker: the marker, then the
+// folder, never recursively. A folder without the marker is left with no line unless the caller named it, which
+// retains it; every other outcome retains it with its reason; a marked folder is retained while the root setting of
+// Codex is unusable.
 /**
  * @param {{ path: string, forms: string[], before?: import('node:fs').Stats, unreadable?: string, unusable?: string }} folder
  */
-function removeCodexOuterFolder({ path, forms, before, unreadable, unusable }, context, report) {
+function removeCodexOuterFolder({ path, forms, before, unreadable, unusable }, context, report, named = false) {
   const retain = (reason) => report.retained('outer folder', path, reason);
   if (unreadable) return retain(`could not be read: ${unreadable}`);
   const first = outerContents(path);
-  if (first.unmarked) return;
+  if (first.unmarked) return named ? retain(first.unmarked.length ? holds(first.unmarked) : `it holds no ${CODEX_MARKER}`) : undefined;
   if (unusable) return retain(`Codex's worktree root setting is unusable: ${unusable}`);
   if (first.reason) return retain(first.reason);
-  const held = useChecks(path, forms, false, true, context)?.reason ?? context.docker.verify();
+  /** @type {Map<string, string>} */
+  const stopped = new Map();
+  const held = useChecks(path, forms, false, true, context, stopped)?.reason ?? context.docker.verify();
   if (held) return retain(held);
   let after;
   try {
@@ -981,6 +1123,8 @@ function removeCodexOuterFolder({ path, forms, before, unreadable, unusable }, c
   if (!sameEntry(before, after)) return retain('it changed during the checks');
   const last = outerContents(path);
   if (!last.marker || !sameEntry(first.marker, last.marker)) return retain(last.reason ?? 'it changed during the checks');
+  const running = stoppedRetention(stopped, context.docker);
+  if (running) return retain(running);
   try {
     unlinkSync(join(path, CODEX_MARKER));
   } catch (error) {
@@ -992,6 +1136,24 @@ function removeCodexOuterFolder({ path, forms, before, unreadable, unusable }, c
     return retain(`removal failed: ${errorReason(error)}; its ${CODEX_MARKER} is already gone`);
   }
   report.removed('outer folder', path);
+}
+
+// An outer folder the caller names, with its canonical path and the device:inode it was recorded with, if any: reported
+// absent when nothing is there, retained when another entry has replaced the recorded one, else removed like the outer
+// folder of a worktree whether or not one is still registered, but only when it sits directly in Codex's worktree root.
+function removeNamedOuterFolder(given, canonical, expected, context, report) {
+  let entry;
+  try {
+    entry = lstatSync(given, { throwIfNoEntry: false });
+  } catch (error) {
+    return report.retained('outer folder', given, `could not be read: ${errorReason(error)}`);
+  }
+  if (!entry) return report.absent('outer folder', given);
+  if (expected !== undefined && identityOf(entry) !== expected) return report.retained('outer folder', given, REPLACED);
+  if (canonical.unresolved) return report.retained('outer folder', given, `could not be resolved: ${canonical.unresolved}`);
+  const folder = outerFolderAt(canonical.path, given, context.seams);
+  if (!folder) return report.retained('outer folder', given, "it is not in Codex's worktree root");
+  removeCodexOuterFolder(folder, context, report, true);
 }
 
 // How one normalized absolute path stands to another, compared by whole components.
@@ -1006,8 +1168,17 @@ export function pathRelation(path, other) {
 const atOrBelow = (path, other) => ['equal', 'below'].includes(pathRelation(path, other));
 const relates = (paths, others, relations) =>
   paths.some((path) => others.some((other) => relations.includes(pathRelation(path, other))));
-// A container whose process can still reach a parent folder of the target: only a record reading stopped has none.
-const holdsFromAbove = (record, sources, forms) => record.State?.Running !== false &&
+// Whether a container's processes can run, from Docker's State.Status: running, paused and restarting are live;
+// created, exited and dead are stopped and hold nothing; any other or missing status is unreadable.
+const LIVE_STATUSES = new Set(['running', 'paused', 'restarting']);
+const STOPPED_STATUSES = new Set(['created', 'exited', 'dead']);
+function containerLiveness(record) {
+  const status = record.State?.Status;
+  if (LIVE_STATUSES.has(status)) return 'live';
+  return STOPPED_STATUSES.has(status) ? 'stopped' : 'unreadable';
+}
+// A container whose process may still reach a parent folder of the target: every record not read as stopped.
+const holdsFromAbove = (record, sources, forms) => containerLiveness(record) !== 'stopped' &&
   relates(sources.map(({ path }) => path).filter(Boolean), forms, ['above']);
 
 // The processes of lsof's field output (-F with p, c, f and n), each { pid, command, files } with a file per f line
@@ -1090,6 +1261,7 @@ function listenerRetention(run, targets) {
   return null;
 }
 
+const unreadableState = (short) => `container ${short} has a state that could not be read`;
 const unresolvedSource = (short, { unresolved }) => `container ${short} has a bind source that could not be resolved: ${unresolved}`;
 
 // Stops and removes each container bound at or below the worktree, except a live one that is also bound above it,
@@ -1131,7 +1303,7 @@ function removeWorktreeContainers(docker, worktree, report, retainWorktree) {
     }
     const boundBelow = sources.some(({ path }) => path && atOrBelow(path, worktree.canonical));
     if (!boundBelow || holdsFromAbove(record, sources, [worktree.canonical])) {
-      if (!boundBelow && docker.readsBindNames && recordNames(
+      if (!boundBelow && docker.readsBindNames && containerLiveness(record) !== 'stopped' && recordNames(
         [record.Mounts, record.HostConfig?.Binds, record.HostConfig?.Mounts, docker.volumeDevices(record)],
         [worktree.path, worktree.canonical],
       )) {
@@ -1257,14 +1429,18 @@ function readFilelessIgnoredDirectory(relative, worktree, seams) {
   return mounts.some((mount) => atOrBelow(mount, join(worktree.canonical, relative))) ? null : before;
 }
 
-// Ordinary removal deletes ignored entries and edits hidden by index flags without refusing, so verify both.
-function removeWorktree({ git, worktree, records, seams }, regenerated, retainWorktree, verify) {
+// Ordinary removal deletes ignored entries and edits hidden by index flags without refusing, so verify both. A merged
+// job's own files keep nothing: only an unsafe ignored link, a mount or another registered worktree at or below the
+// worktree holds it, and its single forced removal still refuses a locked worktree. `merged` is the HEAD the proof was
+// read for, or falsy; the worktree must still be at it just before the removal. `stopped` holds the stopped containers
+// the in-use check passed over, each read again just before the removal.
+function removeWorktree({ git, worktree, records, seams, docker }, regenerated, retainWorktree, verify, merged, stopped) {
   const status = git('-C', worktree.path, 'status', '--porcelain', '-z', '--untracked-files=normal', '--ignored=matching');
   if (status.status !== 0) return retainWorktree(`git status failed: ${describe(status)}`);
   const entries = parseStatusEntries(status.stdout);
   if (!entries) return retainWorktree('git status printed an unreadable entry');
   const directories = [];
-  for (const directory of regenerated.filter((directory) =>
+  for (const directory of merged ? [] : regenerated.filter((directory) =>
     entries.some(({ code, path }) => code === '!!' && path.startsWith(directory + '/')))) {
     try {
       const path = join(worktree.path, directory);
@@ -1281,9 +1457,9 @@ function removeWorktree({ git, worktree, records, seams }, regenerated, retainWo
   const held = [];
   for (const { code, path } of entries) {
     const relative = path.endsWith('/') ? path.slice(0, -1) : path;
-    if (code === '!!' && !relative.endsWith('/') && isCleanRelative(relative) &&
+    if (!merged && code === '!!' && !relative.endsWith('/') && isCleanRelative(relative) &&
       directories.some((directory) => path.startsWith(directory + '/'))) continue;
-    if (code === '!!' && path.endsWith('/') && isCleanRelative(relative)) {
+    if (!merged && code === '!!' && path.endsWith('/') && isCleanRelative(relative)) {
       const before = readFilelessIgnoredDirectory(relative, worktree, seams);
       if (before === UNREADABLE_MOUNT_TABLE) return retainWorktree(before);
       if (before) {
@@ -1299,17 +1475,19 @@ function removeWorktree({ git, worktree, records, seams }, regenerated, retainWo
         continue;
       }
     }
-    held.push(`"${code} ${path}"`);
+    if (!merged) held.push(`"${code} ${path}"`);
   }
   if (held.length) {
     const more = held.length > 5 ? ` and ${held.length - 5} more` : '';
     return retainWorktree(`git status lists ${held.slice(0, 5).join(', ')}${more}`);
   }
-  const index = git('-C', worktree.path, 'ls-files', '-v', '-z');
-  if (index.status !== 0) return retainWorktree(`could not read git index flags: ${describe(index)}`);
-  if (index.stderr !== '' || index.stdout !== '' && (!index.stdout.endsWith('\0') ||
-    !index.stdout.slice(0, -1).split('\0').every((record) => record.startsWith('H ') && record.length > 2))) {
-    return retainWorktree('git index flags are hidden or unreadable; inspect git ls-files -v, resolve index flags and review local changes before retrying');
+  if (!merged) {
+    const index = git('-C', worktree.path, 'ls-files', '-v', '-z');
+    if (index.status !== 0) return retainWorktree(`could not read git index flags: ${describe(index)}`);
+    if (index.stderr !== '' || index.stdout !== '' && (!index.stdout.endsWith('\0') ||
+      !index.stdout.slice(0, -1).split('\0').every((record) => record.startsWith('H ') && record.length > 2))) {
+      return retainWorktree('git index flags are hidden or unreadable; inspect git ls-files -v, resolve index flags and review local changes before retrying');
+    }
   }
   const unverified = verify();
   if (unverified) return retainWorktree(unverified);
@@ -1326,7 +1504,27 @@ function removeWorktree({ git, worktree, records, seams }, regenerated, retainWo
     if (after === UNREADABLE_MOUNT_TABLE) return retainWorktree(after);
     if (!after || !sameEntry(before, after)) return retainWorktree(`ignored directory ${relative}: changed during the checks`);
   }
-  const removal = git('worktree', 'remove', worktree.path);
+  if (merged) {
+    const mounts = readMountPoints(seams);
+    if (!mounts) return retainWorktree(UNREADABLE_MOUNT_TABLE);
+    // A forced removal would delete what a mount at or below the worktree exposes.
+    const mount = mounts.find((point) => relates([point], [worktree.path, worktree.canonical], ['equal', 'below']));
+    if (mount !== undefined) return retainWorktree(`mount ${mount} is at or below it`);
+    for (const { path } of records.filter((other) => other.path !== worktree.path)) {
+      const resolved = pathForms(path);
+      if (resolved.unresolved) return retainWorktree(`could not be compared with the registered worktree ${path}: ${resolved.unresolved}`);
+      if (relates(resolved.forms, [worktree.path, worktree.canonical], ['equal', 'below'])) {
+        return retainWorktree(`holds the registered worktree ${path}`);
+      }
+    }
+    if (observedLine(git('-C', worktree.path, 'rev-parse', 'HEAD')) !== merged) {
+      return retainWorktree('its HEAD changed after the merged proof was read');
+    }
+  }
+  const running = stoppedRetention(stopped, docker);
+  if (running) return retainWorktree(running);
+  // A single --force removes untracked and modified files but never a locked worktree.
+  const removal = git('worktree', 'remove', ...(merged ? ['--force'] : []), worktree.path);
   if (removal.status !== 0) return retainWorktree(describe(removal));
   const listing = git('worktree', 'list', '--porcelain', '-z');
   const remaining = listing.status === 0 ? parseWorktreeList(listing.stdout) : null;
@@ -1377,14 +1575,56 @@ function removeRunFolders(canonicalRoot, context, report) {
 
 // One named scratch target, stopping at the first check that fails: { absent: true }, or { retained, forms } where
 // retained is the reason it was kept or null once it is removed, and forms are the target as given and canonical.
-function removeScratch(path, context) {
+// `expected`, when given, is the device:inode the target was recorded with. Every stopped container the checks passed
+// over only because it was stopped has its state read again just before the removal.
+function removeScratch(path, context, expected) {
   const target = readTarget(path);
   if (target.absent || target.retained) return target;
   const { before, canonical, forms } = target;
+  if (expected !== undefined && identityOf(before) !== expected) return { retained: REPLACED, forms };
   const inside = Boolean(context.worktree?.canonical) && atOrBelow(canonical, context.worktree.canonical);
-  const retained = placeRetention(forms, context) ?? useChecks(path, forms, inside, before.isDirectory(), context)?.reason ??
-    context.docker.verify() ?? removal(path, before);
+  /** @type {Map<string, string>} */
+  const stopped = new Map();
+  const retained = placeRetention(forms, context) ??
+    useChecks(path, forms, inside, before.isDirectory(), context, stopped)?.reason ??
+    stoppedRetention(stopped, context.docker) ?? context.docker.verify() ?? removal(path, before);
   return { retained, forms };
+}
+
+const REPLACED = 'it was replaced since it was recorded';
+const identityOf = ({ dev, ino }) => `${dev}:${ino}`;
+
+// The hold of the stopped containers a check passed over, each ID mapped to the reason it would hold the target when
+// live, read again with one inspect of their state, or null: a container no longer stopped retains the target with
+// that reason, or as unreadable; a container gone since holds nothing; a failed or unreadable read retains it as
+// unverifiable.
+function stoppedRetention(stopped, docker) {
+  const ids = [...stopped.keys()];
+  if (!ids.length) return null;
+  const unverified = (detail) => `the state of a stopped container could not be read again: ${detail}`;
+  const result = docker.command('inspect', '--type', 'container', '--format', '{{json .State}}', ...ids);
+  if (result.status === undefined) return unverified(describe(result));
+  let gone = [];
+  if (result.status !== 0) {
+    const errors = result.stderr.split('\n').filter(Boolean);
+    gone = errors.map((line) => VANISHED.exec(line)?.[1]);
+    if (!errors.length || gone.some((id) => !ids.includes(id))) return unverified(describe(result));
+  } else if (result.stderr !== '') return unverified(describe(result));
+  const present = ids.filter((id) => !gone.includes(id));
+  const lines = result.stdout.split('\n').filter(Boolean);
+  if (lines.length !== present.length) return unverified(`docker printed ${lines.length} states for ${present.length} containers`);
+  for (const [index, id] of present.entries()) {
+    let state;
+    try {
+      state = JSON.parse(lines[index]);
+    } catch {
+      return unverified('docker printed a state that is not JSON');
+    }
+    const liveness = containerLiveness({ State: state });
+    if (liveness === 'stopped') continue;
+    return liveness === 'live' ? stopped.get(id) : unreadableState(id.slice(0, 12));
+  }
+  return null;
 }
 
 // A target read for the first time: { absent: true }, { retained, forms } when it cannot be read or resolved, else
@@ -1409,15 +1649,16 @@ function readTarget(path) {
 
 // Whether anything uses the target, in the order a removal checks: { reason, inUse } for the first container,
 // lsof or process check that holds it (inUse when it found a use, else it could not tell), or null. A sitting shell
-// leading its terminal's foreground with no child is passed over with a note.
+// leading its terminal's foreground with no child is passed over with a note. `stopped`, when given, collects as
+// containerRetention says the stopped containers passed over.
 //
 // lsof lists only processes using the target and may escape bytes of the names it prints, so every row it returns is a
 // use whatever its names read, except a sitting shell, whose every file lsof lists is its working directory. `-x f`
 // makes +D cross into file systems mounted below the target. ps then rules a sitting shell idle: it is no process's
 // parent, leads its terminal's foreground process group and was started as a plain interactive shell. A shell with no
 // ps row has exited or is not yet listed, so it holds and is waited out to the next run.
-function useChecks(path, forms, inside, directory, { seams, docker, containers, note }) {
-  const container = containerRetention(forms, inside, { docker, containers });
+function useChecks(path, forms, inside, directory, { seams, docker, containers, note }, stopped) {
+  const container = containerRetention(forms, inside, { docker, containers }, stopped);
   if (container) return container;
   const lsof = readLsof(seams.run('lsof', directory ? ['-nP', '-Fpcfn', '-x', 'f', '+D', path] : ['-nP', '-Fpcfn', path]), forms);
   if (lsof.retain !== undefined) return unverifiable(lsof.retain);
@@ -1477,8 +1718,10 @@ function placeRetention(forms, { seams, git, records }) {
 
 // The hold a container puts on the target, or null. Inside the job worktree step 5 already removed every
 // container bound there unless it met a problem, so of the containers left only a live one bound above holds the
-// target; outside it, every container still present is read whole.
-function containerRetention(forms, inside, { docker, containers }) {
+// target; outside it, every live container still present is read whole. When `stopped` is given, each stopped container
+// passed over that would hold the target when live, or whose bind source is unresolved, is added to it with that hold's
+// reason.
+function containerRetention(forms, inside, { docker, containers }, stopped) {
   if (docker.absent) return null;
   if (docker.failure) return unverifiable(`docker failed: ${docker.failure}`);
   const unverified = docker.verify();
@@ -1488,13 +1731,22 @@ function containerRetention(forms, inside, { docker, containers }) {
     const short = record.Id.slice(0, 12);
     const sources = docker.sources(record);
     if (inside) {
-      if (holdsFromAbove(record, sources, forms)) return found(`container ${short} binds a parent folder of it`);
+      const reason = `container ${short} binds a parent folder of it`;
+      if (holdsFromAbove(record, sources, forms)) return containerLiveness(record) === 'live' ? found(reason) : unverifiable(unreadableState(short));
+      // Only a stopped container gets here bound above the target.
+      if (relates(sources.map(({ path }) => path).filter(Boolean), forms, ['above'])) stopped?.set(record.Id, reason);
       continue;
     }
     const unresolved = sources.find(({ unresolved }) => unresolved);
-    if (unresolved) return unverifiable(unresolvedSource(short, unresolved));
-    if (relates(sources.map(({ path }) => path).filter(Boolean), forms, ['equal', 'below', 'above'])) return found(`container ${short} binds it`);
-    if (recordNames([record, docker.volumeDevices(record)], forms)) return found(`container ${short} names it`);
+    if (unresolved && containerLiveness(record) !== 'stopped') return unverifiable(unresolvedSource(short, unresolved));
+    if (unresolved) stopped?.set(record.Id, unresolvedSource(short, unresolved));
+    const holder = relates(sources.map(({ path }) => path).filter(Boolean), forms, ['equal', 'below', 'above']) ? 'binds' :
+      recordNames([record, docker.volumeDevices(record)], forms) ? 'names' : null;
+    if (!holder) continue;
+    const liveness = containerLiveness(record);
+    if (liveness === 'live') return found(`container ${short} ${holder} it`);
+    if (liveness === 'unreadable') return unverifiable(unreadableState(short));
+    stopped?.set(record.Id, `container ${short} ${holder} it`);
   }
   return null;
 }

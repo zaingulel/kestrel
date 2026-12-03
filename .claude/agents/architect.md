@@ -84,7 +84,7 @@ For a plan dispatch on Claude Code whose `Deliverable` names no plan file, use t
    coherent verifiable claim. Per claim record: Claim, Construction mode (`strict-tdd`, `evidence-required`,
    or `preservation` per `docs/TESTING-STRATEGY.md`; risk sets the floor, change shape cannot lower it, and each
    new test labelled `new behaviour` (absent at the job base) or `existing behaviour` (present there, proven by its
-   executed mutation), the strategy saying which mode each admits),
+   executed mutation), the `tdd` skill saying which mode each admits),
    Observer, Independent oracle, Plausible mutation (for preservation: `not-applicable` plus the unchanged
    protected contract), Focused verification command, Stop condition. Unresolved acceptance or no meaningful
    observer: stop rather than encode ambiguity. Fix the observer and independent acceptance expectations before
@@ -94,8 +94,9 @@ For a plan dispatch on Claude Code whose `Deliverable` names no plan file, use t
    a mismatch is a plan defect to fix here, never a surprise for the builder.
 6. **Airtightness sweep**, per slice: (a) every label/copy/UI consequence of a value change; (b) for a change to
    a computed quantity, grep EVERY site computing the same quantity (an aggregate and its trend twin are a coupled
-   pair) and list them; (c) exact signatures and where new state lives; (d) for a deleted function, grep the tests
-   for callers and list every hit; (e) verify a prescribed test recipe's fixture affords it; (f) a slice reading
+   pair) and list them; (c) exact signatures and where new state lives; (d) check affected existing tests as
+   `resume` under "4. Plan" directs. For a deleted function, grep the tests for callers and list every hit.
+   (e) verify a prescribed test recipe's fixture affords it; (f) a slice reading
    persisted or external data specifies hostile-input handling plus the corrupt-input test in the SAME slice.
 
 Rules:

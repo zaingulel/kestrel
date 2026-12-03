@@ -42,7 +42,7 @@ test('ANTI-REGRESSION: a run mark is read only from a whole line of the first me
   ]) {
     assert.deepEqual(readWhole(transcriptLines(userEntry(`Continue the run.\n${mention}`))), NO_RUN_MARK, mention);
   }
-  // Two different starts join into one value, which is no run start publishCheck admits.
+  // Two different starts join into one value, read whole as one mark.
   const twoStarts = readWhole(transcriptLines(userEntry(`${MARK_LINE}\nPRE_APPROVED_RUN_SESSION=${otherStart}`)));
   assert.deepEqual(twoStarts, { preApprovedStart: `${START} ${otherStart}` });
 });

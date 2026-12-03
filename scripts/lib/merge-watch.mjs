@@ -27,7 +27,7 @@ import { isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ghArgvPrefix } from './gh-exec.mjs';
-import { parseRequiredReports, readRequiredSet, requiredCheckArgs } from './merge-evidence.mjs';
+import { awaitRequiredSet, parseRequiredReports, requiredCheckArgs } from './merge-evidence.mjs';
 import { insideWindowsProfile, isCanonicalLeadFolder, readManagedRecord } from './pre-approved-run.mjs';
 
 export const WATCH_INTERVAL_MS = 30_000;
@@ -60,15 +60,15 @@ const JOB_STATUSES = new Set(['queued', 'in_progress', 'completed', 'waiting', '
 
 // True when a newer run of the failed check's own workflow on the same head commit has not finished,
 // so the check will be reported again. `run_number` rises with each new run of one workflow.
-function supersededByNewerRun(link, ghExec) {
+async function supersededByNewerRun(link, ghExec) {
   const runId = ACTIONS_RUN_LINK.exec(link)?.[1];
   if (runId === undefined) return false;
-  const { workflow_id, run_number, head_sha } = JSON.parse(ghExec(['api', `repos/{owner}/{repo}/actions/runs/${runId}`]));
+  const { workflow_id, run_number, head_sha } = JSON.parse(await ghExec(['api', `repos/{owner}/{repo}/actions/runs/${runId}`]));
   if (!Number.isInteger(workflow_id) || !Number.isInteger(run_number) || !/^[0-9a-f]{40}$/.test(head_sha)) {
     throw new Error(`unreadable workflow run ${runId}: ${JSON.stringify({ workflow_id, run_number, head_sha })}`);
   }
   const { workflow_runs } = JSON.parse(
-    ghExec(['api', `repos/{owner}/{repo}/actions/workflows/${workflow_id}/runs?head_sha=${head_sha}`]),
+    await ghExec(['api', `repos/{owner}/{repo}/actions/workflows/${workflow_id}/runs?head_sha=${head_sha}`]),
   );
   if (
     !Array.isArray(workflow_runs)
@@ -81,18 +81,20 @@ function supersededByNewerRun(link, ghExec) {
 
 // One bucket per reported required check, plus `unreported` for each required name not listed yet. A
 // failed check superseded by a newer unfinished run of its workflow counts as `unreported` too.
-function readRequiredBuckets(pr, required, ghExec) {
+async function readRequiredBuckets(pr, required, ghExec) {
   let output;
   try {
-    output = ghExec(requiredCheckArgs(pr));
+    output = await ghExec(requiredCheckArgs(pr));
   } catch (err) {
     if (!failureText(err).includes(NOTHING_REPORTED)) throw err;
     return required.size === 0 ? [] : ['unreported'];
   }
   const { checks, unreported } = parseRequiredReports(output, required);
-  const buckets = checks.map((check) => (
-    check.bucket === 'fail' && supersededByNewerRun(check.link, ghExec) ? 'unreported' : check.bucket
-  ));
+  // One read at a time, in the checks' order.
+  const buckets = [];
+  for (const check of checks) {
+    buckets.push(check.bucket === 'fail' && await supersededByNewerRun(check.link, ghExec) ? 'unreported' : check.bucket);
+  }
   return [...unreported.map(() => 'unreported'), ...buckets];
 }
 
@@ -111,8 +113,8 @@ function flattenPages(pages, key, what) {
 }
 
 // The latest time the pull request was marked ready for review, as milliseconds, or null when it never was a draft.
-function readReadyTime(pr, ghExec) {
-  const pages = JSON.parse(ghExec(['api', '--paginate', '--slurp', `repos/{owner}/{repo}/issues/${pr}/timeline?per_page=100`]));
+async function readReadyTime(pr, ghExec) {
+  const pages = JSON.parse(await ghExec(['api', '--paginate', '--slurp', `repos/{owner}/{repo}/issues/${pr}/timeline?per_page=100`]));
   if (!Array.isArray(pages) || !pages.every(Array.isArray)) {
     throw new Error(`unreadable pull request timeline: ${JSON.stringify(pages)}`);
   }
@@ -123,8 +125,8 @@ function readReadyTime(pr, ghExec) {
   return ready.length === 0 ? null : Math.max(...ready.map((event) => timeOf(event.created_at)));
 }
 
-function readRuns(head, ghExec) {
-  const pages = JSON.parse(ghExec(['api', '--paginate', '--slurp', `repos/{owner}/{repo}/actions/runs?head_sha=${head}&per_page=100`]));
+async function readRuns(head, ghExec) {
+  const pages = JSON.parse(await ghExec(['api', '--paginate', '--slurp', `repos/{owner}/{repo}/actions/runs?head_sha=${head}&per_page=100`]));
   const runs = flattenPages(pages, 'workflow_runs', `workflow runs on ${head}`);
   for (const run of runs) {
     if (!Number.isInteger(run?.id) || !RUN_STATUSES.has(run.status) || Number.isNaN(timeOf(run.created_at))) {
@@ -134,8 +136,8 @@ function readRuns(head, ghExec) {
   return runs;
 }
 
-function readJobs(runId, ghExec) {
-  const pages = JSON.parse(ghExec(['api', '--paginate', '--slurp', `repos/{owner}/{repo}/actions/runs/${runId}/jobs?per_page=100`]));
+async function readJobs(runId, ghExec) {
+  const pages = JSON.parse(await ghExec(['api', '--paginate', '--slurp', `repos/{owner}/{repo}/actions/runs/${runId}/jobs?per_page=100`]));
   const jobs = flattenPages(pages, 'jobs', `jobs of workflow run ${runId}`);
   for (const job of jobs) {
     if (
@@ -150,7 +152,7 @@ function readJobs(runId, ghExec) {
 }
 
 // The two stall clocks of one watch. `check` runs on a pass of an open, non-draft pull request that is about to
-// wait, with that pass's required-check buckets, and returns the reason to stop, or undefined while neither limit has
+// wait, with that pass's required-check buckets, and resolves to the reason to stop, or undefined while neither limit has
 // run out. Only runs created since the pull request was last marked ready count, which the timeline gives once per
 // head commit. The no-run clock runs only while a required check is unreported and no counted run on the head commit
 // is unfinished. A new head commit starts both clocks over, and so does `clear`, which a draft pass and a settling pass call.
@@ -169,11 +171,11 @@ function createStallWatch(pr, ghExec, now) {
   start(undefined);
   return {
     clear: () => start(undefined),
-    check(currentHead, buckets) {
+    async check(currentHead, buckets) {
       const time = now();
       if (currentHead !== head) start(currentHead);
-      if (readyAt === undefined) readyAt = readReadyTime(pr, ghExec);
-      const unfinished = readRuns(head, ghExec)
+      if (readyAt === undefined) readyAt = await readReadyTime(pr, ghExec);
+      const unfinished = (await readRuns(head, ghExec))
         .filter((run) => readyAt === null || timeOf(run.created_at) >= readyAt)
         .filter((run) => UNFINISHED_RUN_STATUSES.has(run.status));
       if (buckets.includes('unreported') && unfinished.length === 0) {
@@ -184,9 +186,10 @@ function createStallWatch(pr, ghExec, now) {
       } else {
         noRunSince = undefined;
       }
-      const waiting = unfinished
-        .flatMap((run) => readJobs(run.id, ghExec))
-        .filter((job) => job.status === 'queued' && (job.runner_name === null || job.runner_name === ''));
+      // One read at a time, in the runs' order.
+      const jobs = [];
+      for (const run of unfinished) jobs.push(...await readJobs(run.id, ghExec));
+      const waiting = jobs.filter((job) => job.status === 'queued' && (job.runner_name === null || job.runner_name === ''));
       queuedSince = new Map(waiting.map((job) => [job.id, queuedSince.get(job.id) ?? time]));
       const stalled = waiting.find((job) => time - queuedSince.get(job.id) >= QUEUED_JOB_LIMIT_MS);
       if (stalled) {
@@ -224,8 +227,8 @@ const SETTLE_LATE_MS = 1_000;
 export async function watchMerge({ pr, ghExec, now, nextWake, coordinated = /** @type {CoordinatedWatch | undefined} */ (undefined) }) {
   const held = coordinated?.head;
   try {
-    const { baseRefName } = JSON.parse(ghExec(['pr', 'view', pr, '--json', 'baseRefName']));
-    const { classic, ruled } = readRequiredSet(baseRefName, ghExec);
+    const { baseRefName } = JSON.parse(await ghExec(['pr', 'view', pr, '--json', 'baseRefName']));
+    const { classic, ruled } = await awaitRequiredSet(baseRefName, ghExec);
     if (ruled.some((entry) => typeof entry !== 'string')) {
       return {
         exitCode: 1,
@@ -240,7 +243,7 @@ export async function watchMerge({ pr, ghExec, now, nextWake, coordinated = /** 
     for (;;) {
       const readAt = now();
       const { state, mergeStateStatus, headRefOid, autoMergeRequest } = JSON.parse(
-        ghExec(['pr', 'view', pr, '--json', 'state,mergeStateStatus,headRefOid,autoMergeRequest']),
+        await ghExec(['pr', 'view', pr, '--json', 'state,mergeStateStatus,headRefOid,autoMergeRequest']),
       );
       if (
         !PR_STATES.has(state) || !MERGE_STATES.has(mergeStateStatus) || !/^[0-9a-f]{40}$/.test(headRefOid)
@@ -256,7 +259,7 @@ export async function watchMerge({ pr, ghExec, now, nextWake, coordinated = /** 
       }
       if (state === 'MERGED') return { exitCode: 0, reason: 'merged' };
       if (state === 'CLOSED') return { exitCode: 1, reason: 'closed without merging' };
-      const buckets = readRequiredBuckets(pr, required, ghExec);
+      const buckets = await readRequiredBuckets(pr, required, ghExec);
       const view = `${state} ${mergeStateStatus}`;
       if (buckets.includes('fail')) return { exitCode: 1, reason: `a required check failed: ${buckets.join(' ')}` };
       if (mergeStateStatus === 'DIRTY' || mergeStateStatus === 'BEHIND') {
@@ -272,7 +275,7 @@ export async function watchMerge({ pr, ghExec, now, nextWake, coordinated = /** 
       if (mergeStateStatus === 'DRAFT' || settling) {
         stall.clear();
       } else {
-        const stalled = stall.check(headRefOid, buckets);
+        const stalled = await stall.check(headRefOid, buckets);
         if (stalled !== undefined) return { exitCode: 1, reason: stalled };
       }
       const settleOut = settling ? blockedStop : {
@@ -562,17 +565,18 @@ export function coordinatedWatchIsLive(stateDir, repo, readTable = readPosixTabl
 
 /** @typedef {{ repo: string, beforeForward: () => Promise<void>, head?: string }} CoordinatedWatch */
 
-// The watched repository, its hook helpers and its watch record in a private state directory, with `recover`, which
-// clears a retained record. Reads the repository's name unless `coordinated` names it.
-function watchRecovery({
+// Resolves to the watched repository, its hook helpers and its watch record in a private state directory, with
+// `recover`, which clears a retained record. Reads the repository's name unless `coordinated` names it. Every GitHub
+// read is awaited, one at a time.
+async function watchRecovery({
   ghExec, stateDir = defaultStateDir(), sleep = delay, platform = process.platform,
   readProcessTable: readTable = () => platformProcessTable(platform),
   endProcess: end = (target) => endMatching(target, platform, readTable, sleep),
   coordinated = /** @type {CoordinatedWatch | undefined} */ (undefined),
 }) {
-  const gh = (args) => {
+  const gh = async (args) => {
     try {
-      return ghExec(args);
+      return await ghExec(args);
     } catch (err) {
       throw new Error(/** @type {NodeJS.ErrnoException} */ (err).code === 'ENOENT' ? GH_MISSING : failureText(err));
     }
@@ -592,12 +596,12 @@ function watchRecovery({
     }
   };
 
-  const full = coordinated?.repo ?? parse(gh(['api', 'repos/{owner}/{repo}']), 'repository')?.full_name;
+  const full = coordinated?.repo ?? parse(await gh(['api', 'repos/{owner}/{repo}']), 'repository')?.full_name;
   if (typeof full !== 'string' || !FULL_NAME.test(full)) throw new Error(`unreadable repository name: ${JSON.stringify(full ?? null)}`);
   const hooksPath = `repos/${full}/hooks`;
 
-  const listHooks = () => {
-    const pages = parse(gh(['api', '--paginate', '--slurp', `${hooksPath}?per_page=100`]), `hook list for ${full}`);
+  const listHooks = async () => {
+    const pages = parse(await gh(['api', '--paginate', '--slurp', `${hooksPath}?per_page=100`]), `hook list for ${full}`);
     // The reply is never quoted: another hook's configuration is not this watch's to print.
     if (!Array.isArray(pages) || !pages.every(Array.isArray)) throw new Error(`unreadable hook list for ${full}`);
     const hooks = pages.flat();
@@ -607,22 +611,22 @@ function watchRecovery({
     }
     return hooks;
   };
-  const forwardingHooks = () => listHooks().filter((hook) => hook.name === 'cli');
+  const forwardingHooks = async () => (await listHooks()).filter((hook) => hook.name === 'cli');
   const unprovedHook = ({ id, created_at }) => `a forwarding webhook ${id} (created ${created_at}) is on ${full} and no merge watch on this machine can prove it its own; it goes when the forward holding it ends: end that forward (here, a leftover \`gh-webhook forward\` process), or if none runs anywhere delete it with \`gh api -X DELETE ${hooksPath}/${id}\`, then run the watch again`;
   // Lists, re-lists while the recorded hook stays, then deletes it, only while it is listed as a forwarding hook;
   // GitHub's 404 means it is already gone. A recorded id listed as another kind of hook is never deleted.
   const removeHook = async (id, relists, cause) => {
     let hook;
     try {
-      const listed = () => listHooks().find((entry) => entry.id === id);
-      hook = listed();
+      const listed = async () => (await listHooks()).find((entry) => entry.id === id);
+      hook = await listed();
       for (let count = 0; hook?.name === 'cli' && count < relists; count += 1) {
         await sleep(RELIST_MS);
-        hook = listed();
+        hook = await listed();
       }
       if (hook?.name === 'cli') {
         try {
-          gh(['api', '-X', 'DELETE', `${hooksPath}/${id}`]);
+          await gh(['api', '-X', 'DELETE', `${hooksPath}/${id}`]);
         } catch (err) {
           if (!messageOf(err).includes('HTTP 404')) throw err;
         }
@@ -655,7 +659,7 @@ function watchRecovery({
       if (row) await end(row);
     }
     if (record.hookId === null) {
-      const [hook] = forwardingHooks();
+      const [hook] = await forwardingHooks();
       if (hook) throw new Error(unprovedHook(hook));
     } else {
       await removeHook(record.hookId, RECOVERY_RELISTS, `a merge watch for ${full} ended without removing its forwarding webhook`);
@@ -667,7 +671,7 @@ function watchRecovery({
 
 // Clears a retained watch record as a watch's start does, opening no route: resolves to whether there was one.
 export async function clearRetainedWatch(options) {
-  const { recordPath, recover } = watchRecovery(options);
+  const { recordPath, recover } = await watchRecovery(options);
   if (!lstatSync(recordPath, { throwIfNoEntry: false })) return false;
   await recover();
   return true;
@@ -682,7 +686,7 @@ export async function openEventRoute(options) {
     spawnForwarder: startForwarder = (args, events) => spawnTree(args, events, platform),
     coordinated = /** @type {CoordinatedWatch | undefined} */ (undefined),
   } = options;
-  const { full, table, listHooks, forwardingHooks, unprovedHook, removeHook, recordPath, removeRecord, recover } = watchRecovery(options);
+  const { full, table, listHooks, forwardingHooks, unprovedHook, removeHook, recordPath, removeRecord, recover } = await watchRecovery(options);
   const ownRow = table().find((row) => row.pid === process.pid);
   if (!ownRow) throw new Error(`this merge watch (process ${process.pid}) is not in the process table`);
   const watch = identityOf(ownRow);
@@ -779,7 +783,7 @@ export async function openEventRoute(options) {
       await removeHook(hookId, CLEANUP_RELISTS, cause);
     } else if (handle) {
       try {
-        const [hook] = forwardingHooks();
+        const [hook] = await forwardingHooks();
         if (hook) {
           reason = unprovedHook(hook);
           unproved = true;
@@ -794,7 +798,7 @@ export async function openEventRoute(options) {
   };
 
   try {
-    const [existing] = forwardingHooks();
+    const [existing] = await forwardingHooks();
     if (existing) throw new Error(unprovedHook(existing));
     handle = await startForwarder(['webhook', 'forward', '--repo', full, '--events', FORWARD_EVENTS], events);
     const launcherRow = table().find((row) => row.pid === handle.pid);
@@ -814,7 +818,7 @@ export async function openEventRoute(options) {
     save();
     // No forwarding hook was listed before the spawn and only one forward runs per repository, so the one listed
     // while this forwarder runs is its own; a forwarder gone by the end of the list proves no listed hook its own.
-    const hooks = forwardingHooks();
+    const hooks = await forwardingHooks();
     if (hooks.length !== 1) throw new Error(`the GitHub event route connected, but ${full} lists ${hooks.length} forwarding webhooks instead of its own one`);
     if (!runningAs('forwarder', forwarder, table(), full)) throw new Error(unprovedHook(hooks[0]));
     hookId = hooks[0].id;
@@ -823,7 +827,7 @@ export async function openEventRoute(options) {
     for (let count = 0; !active && count < ACTIVE_RELISTS; count += 1) {
       await sleep(RELIST_MS);
       if (exited) throw new Error(`the GitHub event route stopped: ${forwarderText()}; run the watch again`);
-      active = listHooks().find((hook) => hook.id === hookId)?.active === true;
+      active = (await listHooks()).find((hook) => hook.id === hookId)?.active === true;
     }
     if (!active) throw new Error(`the forwarding webhook ${hookId} on ${full} did not become active within 5 seconds; run the watch again`);
   } catch (err) {

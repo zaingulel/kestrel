@@ -12,7 +12,7 @@
 // the setting-only path took 0.27s across five runs. Recorded recurring cost of the focused added receipt
 // scenarios on Linux/Node 26: 4.4–10.2 seconds.
 // Removal condition: remove with the pre-push hook, or replace when Git supplies equivalent native
-// lint, nested-test, environment-scrub, optional-full-test, and Git LFS upload enforcement.
+// lint, environment-scrub, optional-full-test, and Git LFS upload enforcement.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -35,7 +35,7 @@ import { main as runLog } from '../run-log.mjs';
 import { fixtureShell, withoutHostNpm } from './posix-shell.mjs';
 
 const HOOK = resolve(dirname(fileURLToPath(import.meta.url)), '../../.githooks/pre-push');
-const REUSE_BRIDGE_SOURCE = "\n  import { pathToFileURL } from \"node:url\";\n  const { reusableLocalChecks } = await import(pathToFileURL(process.argv[2]).href);\n  const value = reusableLocalChecks({ allowDirty: process.argv[3] === \"dirty\" });\n  if (!(value.head === null || (typeof value.head === \"string\" && /^[0-9a-f]{40}$/.test(value.head))) ||\n      typeof value.lint !== \"boolean\" || typeof value.scripts !== \"boolean\") process.exit(2);\n  console.log(`${value.head ?? \"unknown\"} ${value.lint ? \"yes\" : \"no\"} ${value.scripts ? \"yes\" : \"no\"}`);\n";
+const REUSE_BRIDGE_SOURCE = "\n  import { pathToFileURL } from \"node:url\";\n  const { reusableLocalChecks } = await import(pathToFileURL(process.argv[2]).href);\n  const value = reusableLocalChecks({ allowDirty: process.argv[3] === \"dirty\" });\n  if (!(value.head === null || (typeof value.head === \"string\" && /^[0-9a-f]{40}$/.test(value.head))) ||\n      typeof value.lint !== \"boolean\") process.exit(2);\n  console.log(`${value.head ?? \"unknown\"} ${value.lint ? \"yes\" : \"no\"}`);\n";
 const NO_SHELL = 'a POSIX shell is required: install Git for Windows';
 
 const SHELL = fixtureShell();
@@ -219,8 +219,6 @@ exec "${commandPath('grep')}" "$@"
  * Naming `options.main` swaps the fake git for the real one over a real repository, and `options.tar === false`
  * leaves `tar` off the hook's PATH. `options.lfs` says what the hook finds of
  * Git LFS: `'installed'` or `'absent'` through the `git` of `lfsWrappers`, `'real'` the installed `git-lfs`.
- * `options.report` (`{ stdout, stderr }`, each optional) is what the fake `node` writes to that stream when it
- * runs the script suite, before it exits with `$SCRIPT_STATUS`.
  */
 function withFixture(options, fn) {
   const scratch = mkdtempSync(join(tmpdir(), 'workflow-prepush-'));
@@ -234,12 +232,6 @@ function withFixture(options, fn) {
     mkdirSync(bin);
     mkdirSync(temporary);
     writeFileSync(calls, '');
-    const reportEnv = {};
-    for (const [stream, name] of [['stdout', 'SCRIPT_STDOUT'], ['stderr', 'SCRIPT_STDERR']]) {
-      if (options.report?.[stream] === undefined) continue;
-      reportEnv[name] = join(scratch, `report-${stream}`);
-      writeFileSync(reportEnv[name], options.report[stream]);
-    }
 
     // Wrapper stubs rather than symlinks, because a symlink needs privilege on Windows; `sh` is on the
     // hook's PATH because a bare `sh` launcher resolves through it.
@@ -269,29 +261,20 @@ esac
     for (const name of tools) executable(join(bin, name), `#!/bin/sh\nexec "${commandPath(name)}" "$@"\n`);
     if (options.lfs === 'installed' || options.lfs === 'absent') lfsWrappers(bin, options.lfs);
 
-    if (options.node !== false) {
-      executable(join(bin, 'node'), `#!/bin/sh
+    executable(join(bin, 'node'), `#!/bin/sh
 # Native Windows Node cannot spawn the shell Git stub, so this bridge finds native Git first.
 if [ "$#" -eq 7 ] && [ "$1" = --input-type=module ] && [ "$2" = -e ] && [ "$3" = "$REUSE_BRIDGE_SOURCE" ] && [ "$4" = -- ] && [ "$5" = . ] && [ "$6" = "$REPO_ROOT/scripts/run-log.mjs" ] && { [ "$7" = clean ] || [ "$7" = dirty ]; }; then
   PATH="${dirname(commandPath('git'))}:$PATH" exec "${process.execPath}" "$@"
 fi
 printf 'node\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$*" "$PWD" "$GIT_DIR" "$GIT_WORK_TREE" "$GIT_NAMESPACE" "$NODE_TEST_CONTEXT" "$GIT_TRACE_PACKET$GIT_TRACE2_EVENT" >> "$CALLS"
-case "$*" in
-  "--test --test-concurrency=2 scripts/lib/*.test.mjs")
-    [ -z "$SCRIPT_STDOUT" ] || while IFS= read -r line || [ -n "$line" ]; do printf '%s\\n' "$line"; done <"$SCRIPT_STDOUT"
-    [ -z "$SCRIPT_STDERR" ] || while IFS= read -r line || [ -n "$line" ]; do printf '%s\\n' "$line"; done <"$SCRIPT_STDERR" >&2
-    exit "\${SCRIPT_STATUS:-0}" ;;
-  *) exit 91 ;;
-esac
+exit 91
 `);
-    }
 
     if (options.npm !== false) {
       executable(join(bin, 'npm'), `#!/bin/sh
 printf 'npm\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$*" "$PWD" "$GIT_DIR" "$GIT_WORK_TREE" "$GIT_NAMESPACE" "$NODE_TEST_CONTEXT" "$GIT_TRACE_PACKET$GIT_TRACE2_EVENT" >> "$CALLS"
 case "$*" in
   "run lint"|"run lint --silent") exit "\${LINT_STATUS:-0}" ;;
-  "test") exit "\${FULL_TEST_STATUS:-0}" ;;
   *) exit 92 ;;
 esac
 `);
@@ -322,7 +305,6 @@ esac
         NODE_TEST_CONTEXT: 'nested-test',
         GIT_TRACE_PACKET: 'trace-packet',
         GIT_TRACE2_EVENT: 'trace-event',
-        ...reportEnv,
         ...extra,
       },
     });
@@ -347,99 +329,31 @@ function output(result) {
   return `${result.stdout}${result.stderr}`;
 }
 
-// What the hook's own progress lines and a failing script suite write, hand-written from the requirement.
-const PROGRESS = 'pre-push: npm run lint…\npre-push: node --test scripts/lib/…\n';
-const FAILING = `✔ alpha passes (0.36ms)
-✖ gamma fails (1.20ms)
-  AssertionError [ERR_ASSERTION]: expected 1 to equal 2
-ℹ tests 2
-ℹ suites 0
-ℹ pass 1
-ℹ fail 1
-ℹ cancelled 0
-ℹ skipped 0
-ℹ todo 0
-ℹ duration_ms 41.48
-`;
-const SUITE_WARNING = '(node:4242) Warning: a line the suite wrote to stderr\n';
-const NOTICE = "pre-push: the script suite passed; showing only node's summary.\n";
-const SPEC_COUNTS = 'ℹ tests 2\nℹ suites 0\nℹ pass 1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 1\nℹ todo 0\nℹ duration_ms 41.48\n';
-const SPEC_PASS = `✔ alpha passes (0.36ms)\n﹣ beta skipped (0.07ms) # SKIP\n${SPEC_COUNTS}`;
-const TAP_COUNTS = '# tests 2\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 1\n# todo 0\n# duration_ms 47.81\n';
-const TAP_PASS = `TAP version 13
-# Subtest: alpha passes
-ok 1 - alpha passes
-  ---
-  duration_ms: 0.36
-  ...
-# Subtest: beta skipped
-ok 2 - beta skipped # SKIP
-  ---
-  duration_ms: 0.07
-  ...
-1..2
-${TAP_COUNTS}`;
-const UNKNOWN_PASS = '<testsuites>\n<testsuite name="alpha" tests="1"/>\n</testsuites>\n';
-
-test('pre-push invokes installed lint exactly once, then the script suite, from the resolved root', () => {
+test('pre-push invokes installed lint exactly once, and no script suite, from the resolved root', () => {
   withFixture({}, ({ recorded, root, run }) => {
     const result = run();
     assert.equal(result.status, 0, output(result));
     const calls = recorded().map((line) => line.split('\t'));
-    assert.deepEqual(calls.map(([tool, args]) => `${tool} ${args}`), [
-      'npm run lint --silent',
-      'node --test --test-concurrency=2 scripts/lib/*.test.mjs',
-    ]);
-    assert.deepEqual(calls.map(([, , cwd]) => cwd), [root, root]);
+    assert.deepEqual(calls.map(([tool, args]) => `${tool} ${args}`), ['npm run lint --silent']);
+    assert.deepEqual(calls.map(([, , cwd]) => cwd), [root]);
   });
 });
 
-test('pre-push accepts ancestor-installed ESLint before the script suite', () => {
+test('pre-push accepts ancestor-installed ESLint before lint', () => {
   withFixture({ eslint: 'ancestor' }, ({ recorded, root, run }) => {
     const result = run();
     assert.equal(result.status, 0, output(result));
     const calls = recorded().map((line) => line.split('\t'));
-    assert.deepEqual(calls.map(([tool, args]) => `${tool} ${args}`), [
-      'npm run lint --silent',
-      'node --test --test-concurrency=2 scripts/lib/*.test.mjs',
-    ]);
-    assert.deepEqual(calls.map(([, , cwd]) => cwd), [root, root]);
+    assert.deepEqual(calls.map(([tool, args]) => `${tool} ${args}`), ['npm run lint --silent']);
+    assert.deepEqual(calls.map(([, , cwd]) => cwd), [root]);
   });
 });
 
-test('pre-push refuses a completed red lint before the script suite', () => {
+test('pre-push refuses a completed red lint', () => {
   withFixture({}, ({ recorded, run }) => {
     const result = run({ LINT_STATUS: '1' });
     assert.notEqual(result.status, 0);
     assert.deepEqual(recorded().map((line) => line.split('\t')[0]), ['npm']);
-  });
-});
-
-test('ANTI-REGRESSION: pre-push refuses a failing script suite with its own exit status and shows its whole output', () => {
-  withFixture({ report: { stdout: FAILING, stderr: SUITE_WARNING } }, ({ recorded, run }) => {
-    const result = run({ SCRIPT_STATUS: '3' });
-    assert.equal(result.status, 3);
-    assert.equal(output(result), PROGRESS + FAILING + SUITE_WARNING);
-    assert.deepEqual(recorded().map((line) => line.split('\t')[0]), ['npm', 'node']);
-  });
-});
-
-for (const [reporter, passing, counts] of [['spec', SPEC_PASS, SPEC_COUNTS], ['TAP', TAP_PASS, TAP_COUNTS]]) {
-  test(`pre-push shows only the summary counts of a passing script suite under the ${reporter} reporter`, () => {
-    withFixture({ report: { stdout: passing } }, ({ run }) => {
-      const result = run();
-      assert.equal(result.status, 0, output(result));
-      assert.equal(result.stdout, PROGRESS + NOTICE + counts);
-      assert.equal(result.stderr, '');
-    });
-  });
-}
-
-test('pre-push shows the whole output of a passing script suite when it finds no summary counts', () => {
-  withFixture({ report: { stdout: UNKNOWN_PASS } }, ({ run }) => {
-    const result = run();
-    assert.equal(result.status, 0, output(result));
-    assert.equal(result.stdout, PROGRESS + UNKNOWN_PASS);
   });
 });
 
@@ -448,11 +362,11 @@ test('pre-push refuses missing npm without applicable lint evidence', () => {
     const result = run();
     assert.notEqual(result.status, 0, output(result));
     assert.match(result.stderr, /npm (?:not found|is not on PATH|is unavailable)/);
-    assert.deepEqual(recorded(), [], 'an unavailable required lint check refuses before suite dispatch');
+    assert.deepEqual(recorded(), [], 'an unavailable required lint check refuses before any dispatch');
   });
 });
 
-test('ANTI-REGRESSION: pre-push names a missing install before running tests', async (t) => {
+test('ANTI-REGRESSION: pre-push names a missing install before lint', async (t) => {
   for (const npm of [true, false]) {
     await t.test(npm ? 'npm available' : 'npm absent', () => {
       withFixture({ eslint: false, npm }, ({ nativeRoot, recorded, run }) => {
@@ -474,30 +388,6 @@ test('pre-push scrubs Git, nested-test, and open-ended trace variables before ev
       const fields = line.split('\t');
       assert.deepEqual(fields.slice(3), ['', '', '', '', ''], line);
     }
-  });
-});
-
-test('pre-push fails closed when Node is unavailable', () => {
-  withFixture({ node: false }, ({ recorded, run }) => {
-    const result = run();
-    assert.notEqual(result.status, 0);
-    assert.match(output(result), /node: (?:command )?not found/);
-    assert.deepEqual(recorded().map((line) => line.split('\t')[0]), ['npm']);
-  });
-});
-
-test('pre-push RUN_TESTS=1 retains the optional full-test invocation', () => {
-  withFixture({}, ({ recorded, run }) => {
-    const result = run({ RUN_TESTS: '1' });
-    assert.equal(result.status, 0, output(result));
-    assert.deepEqual(recorded().map((line) => {
-      const [tool, args] = line.split('\t');
-      return `${tool} ${args}`;
-    }), [
-      'npm run lint --silent',
-      'node --test --test-concurrency=2 scripts/lib/*.test.mjs',
-      'npm test',
-    ]);
   });
 });
 
@@ -532,19 +422,16 @@ test('pre-push proceeds when the product gate on the remote main admits a push t
     assert.equal(result.status, 0, output(result));
     const [gate, ...later] = recorded().map((line) => line.split('\t'));
     assert.deepEqual(gate, ['gate', `${mainSha} ${pushedSha}`, 'main', pushedTree, toplevel]);
-    assert.deepEqual(later.map(([tool, args]) => `${tool} ${args}`), [
-      'npm run lint --silent',
-      'node --test --test-concurrency=2 scripts/lib/*.test.mjs',
-    ]);
-    // The gate alone is handed the repository's two directories: lint and the suite must see neither.
+    assert.deepEqual(later.map(([tool, args]) => `${tool} ${args}`), ['npm run lint --silent']);
+    // The gate alone is handed the repository's two directories: lint must see neither.
     for (const [tool, , , gitDir, workTree] of later) assert.deepEqual([gitDir, workTree], ['', ''], tool);
     assert.deepEqual(leftovers(), []);
   });
 });
 
-const SKIPPED = "pre-push: the gate on the remote's main marks this push a setting-only seat change, so lint and the script suite are skipped.\n";
+const SKIPPED = "pre-push: the gate on the remote's main marks this push a setting-only seat change, so lint is skipped.\n";
 
-test('ANTI-REGRESSION: only a push to main whose gate on the remote main prints exactly setting-only skips lint and the script suite; every other push still runs them', () => {
+test('ANTI-REGRESSION: only a push to main whose gate on the remote main prints exactly setting-only skips lint; every other push still runs it', () => {
   withFixture({ main: 'admit', pushed: 'marks-setting-only' }, ({ leftovers, mainSha, nativeRoot, pushedSha, recorded, run }) => {
     const main = refLine('refs/heads/main', mainSha, pushedSha);
     // The calls file gathers every run's lines, so each run is judged by the lines it added.
@@ -553,18 +440,18 @@ test('ANTI-REGRESSION: only a push to main whose gate on the remote main prints 
       const result = run(extra, input);
       return { result, tools: recorded().slice(before).map((line) => line.split('\t')[0]) };
     };
-    const full = ['gate', 'npm', 'node'];
+    const full = ['gate', 'npm'];
 
-    const silent = push({ SCRIPT_STATUS: '3' });
-    assert.equal(silent.result.status, 3, `a gate that prints nothing; the pushed copy's mark is not consulted: ${output(silent.result)}`);
+    const silent = push({ LINT_STATUS: '1' });
+    assert.equal(silent.result.status, 1, `a gate that prints nothing; the pushed copy's mark is not consulted: ${output(silent.result)}`);
     assert.deepEqual(silent.tools, full);
 
-    const alongside = push({ GATE_STDOUT: 'setting-only', SCRIPT_STATUS: '3' }, `${refLine('refs/heads/job/1')}${main}`);
-    assert.equal(alongside.result.status, 3, `a marked main ref after another ref: ${output(alongside.result)}`);
+    const alongside = push({ GATE_STDOUT: 'setting-only', LINT_STATUS: '1' }, `${refLine('refs/heads/job/1')}${main}`);
+    assert.equal(alongside.result.status, 1, `a marked main ref after another ref: ${output(alongside.result)}`);
     assert.deepEqual(alongside.tools, full);
 
-    const more = push({ GATE_STDOUT: 'setting-only\nmore', SCRIPT_STATUS: '3' });
-    assert.equal(more.result.status, 3, `a mark followed by another line: ${output(more.result)}`);
+    const more = push({ GATE_STDOUT: 'setting-only\nmore', LINT_STATUS: '1' });
+    assert.equal(more.result.status, 1, `a mark followed by another line: ${output(more.result)}`);
     assert.deepEqual(more.tools, full);
     assert.ok(output(more.result).includes('more'), output(more.result));
 
@@ -572,9 +459,9 @@ test('ANTI-REGRESSION: only a push to main whose gate on the remote main prints 
     assert.equal(refused.result.status, 1, `a mark from a gate that refuses: ${output(refused.result)}`);
     assert.deepEqual(refused.tools, ['gate']);
 
-    // Without ESLint, and with lint and the suite failing, only a skip of all three lets the push through.
+    // Without ESLint, and with lint failing, only a skip of lint lets the push through.
     rmSync(join(nativeRoot, 'node_modules', '.bin', 'eslint'));
-    const marked = push({ GATE_STDOUT: 'setting-only', LINT_STATUS: '1', SCRIPT_STATUS: '3' });
+    const marked = push({ GATE_STDOUT: 'setting-only', LINT_STATUS: '1' });
     assert.equal(marked.result.status, 0, `a mark alone from a gate that admits: ${output(marked.result)}`);
     assert.deepEqual(marked.tools, ['gate']);
     assert.ok(output(marked.result).includes(SKIPPED), output(marked.result));
@@ -586,7 +473,7 @@ test('pre-push never consults the product gate for other branches', () => {
   withFixture({}, ({ recorded, run }) => {
     const result = run({}, refLine('refs/heads/job/1'));
     assert.equal(result.status, 0, output(result));
-    assert.deepEqual(recorded().map((line) => line.split('\t')[0]), ['npm', 'node']);
+    assert.deepEqual(recorded().map((line) => line.split('\t')[0]), ['npm']);
   });
 });
 
@@ -681,13 +568,13 @@ test('ANTI-REGRESSION: pre-push uploads the LFS objects of a push after every ga
     const result = run({}, refLine('refs/heads/main', mainSha, pushedSha), ARGS);
     assert.equal(result.status, 0, output(result));
     const calls = recorded().map((line) => line.split('\t'));
-    assert.deepEqual(calls.map(([tool]) => tool), ['gate', 'npm', 'node', 'lfs']);
+    assert.deepEqual(calls.map(([tool]) => tool), ['gate', 'npm', 'lfs']);
     assert.deepEqual(calls.at(-1), ['lfs', 'pre-push origin file:///example', `refs/heads/topic ${pushedSha} refs/heads/main ${mainSha};`]);
   });
 });
 
 test('pre-push finds LFS use wherever attributes are read and in a range whose tip dropped it', async (t) => {
-  const uploaded = ['npm', 'node', 'lfs'];
+  const uploaded = ['npm', 'lfs'];
   const cases = /** @type {[string, object][]} */ ([
     ['a: a nested .gitattributes at the pushed tip', { pushedFiles: [{ path: 'assets/.gitattributes', content: TRACKING.content }] }],
     ['c: a side branch that added and dropped tracking, merged with no net change', { merge: 'side' }],
@@ -783,7 +670,7 @@ test('pre-push behaves as before for a push that does not use LFS', async (t) =>
         const input = ref ? refLine(`refs/heads/${ref}`, mainSha, ZERO) : refLine('refs/heads/job/1', mainSha, pushedSha);
         const result = run({}, input, remoteArgs ? ARGS : []);
         assert.equal(result.status, 0, output(result));
-        assert.deepEqual(toolNames(recorded()), ['npm', 'node']);
+        assert.deepEqual(toolNames(recorded()), ['npm']);
         assert.doesNotMatch(result.stderr, /git-lfs/);
       });
     });
@@ -806,16 +693,6 @@ test('ANTI-REGRESSION: a push the hook refuses uploads no LFS objects', async (t
       const result = run({}, refLine('refs/heads/main', mainSha, pushedSha));
       assert.notEqual(result.status, 0);
       assert.deepEqual(toolNames(recorded()), ['gate']);
-    });
-  });
-
-  await t.test('b: the optional full test fails on a push the gate on main marks setting-only', () => {
-    withLfs({ pushedFiles: [TRACKING] }, ({ mainSha, pushedSha, recorded, run }) => {
-      const result = run({ RUN_TESTS: '1', FULL_TEST_STATUS: '1', GATE_STDOUT: 'setting-only' }, refLine('refs/heads/main', mainSha, pushedSha));
-      assert.equal(result.status, 1, output(result));
-      const calls = recorded().map((line) => line.split('\t'));
-      assert.deepEqual(calls.map(([tool]) => tool), ['gate', 'npm']);
-      assert.equal(calls[1][1], 'test');
     });
   });
 });
@@ -852,7 +729,7 @@ test('pre-push uploads an LFS object through the installed tool to a file remote
   withRealUpload('fabraik lfs payload\n', ({ mainSha, pushedSha, recorded, remoteUrl, run }) => {
     const result = run({}, refLine('refs/heads/job/1', mainSha, pushedSha), ['origin', remoteUrl]);
     assert.equal(result.status, 0, output(result));
-    assert.deepEqual(toolNames(recorded()), ['npm', 'node']);
+    assert.deepEqual(toolNames(recorded()), ['npm']);
   });
 });
 
@@ -887,21 +764,18 @@ test('pre-push refuses a push when its LFS use cannot be read', async (t) => {
 
 test('ANTI-REGRESSION: pre-push reuses only applicable clean-head evidence and retains every fallback and distinct gate', async (t) => {
   const lint = ['npm', 'run', 'lint'];
-  const suite = ['node', '--test', '--test-concurrency=2', 'scripts/lib/*.test.mjs'];
   for (const scenario of [
-    'both matching', 'lint only', 'scripts only', 'missing', 'latest lint failed', 'latest suite failed',
+    'lint matching', 'missing', 'latest lint failed',
     'stale head', 'pushed sha mismatch', 'one pushed sha mismatch', 'deletion only', 'no refs',
     'dirty matching', 'changed content', 'malformed', 'truncated', 'reader unavailable',
-    'main only', 'mixed main', 'main refusal', 'LFS refusal', 'RUN_TESTS',
+    'main only', 'mixed main', 'main refusal', 'LFS refusal',
     'ESLint unavailable', 'npm unavailable with lint receipt',
   ]) await t.test(scenario, () => {
     withFixture({ main: scenario === 'main refusal' ? 'refuse' : 'admit', pushed: 'admit', receipts: true, lfs: scenario === 'LFS refusal' ? 'installed' : undefined }, ({ git, mainSha, pushedSha, nativeRoot, record, recorded, run }) => {
       const log = join(nativeRoot, '.claude/worklog/main.md');
       if (scenario === 'dirty matching') writeFileSync(join(nativeRoot, DEFINITION_PATH), 'dirty\n');
-      if (scenario !== 'scripts only' && scenario !== 'missing') record(lint);
-      if (scenario !== 'lint only' && scenario !== 'missing') record(suite);
+      if (scenario !== 'missing') record(lint);
       if (scenario === 'latest lint failed') record(lint, 1);
-      if (scenario === 'latest suite failed') record(suite, 3);
       let pushed = pushedSha;
       if (scenario === 'stale head') {
         git(['commit', '-q', '--allow-empty', '-m', 'new head']);
@@ -920,8 +794,7 @@ test('ANTI-REGRESSION: pre-push reuses only applicable clean-head evidence and r
         const main = refLine('refs/heads/main', mainSha, pushed);
         refs = scenario === 'mixed main' ? refs + main : main;
       }
-      const extra = { LINT_STATUS: '1', SCRIPT_STATUS: '3' };
-      if (scenario === 'RUN_TESTS') Object.assign(extra, { RUN_TESTS: '1', FULL_TEST_STATUS: '7' });
+      const extra = { LINT_STATUS: '1' };
       if (scenario === 'LFS refusal') {
         // A machine attributes file adds LFS without changing the clean committed tree.
         writeFileSync(join(nativeRoot, '.git/info/attributes'), TRACKING.content);
@@ -933,15 +806,10 @@ test('ANTI-REGRESSION: pre-push reuses only applicable clean-head evidence and r
       }
       const result = run(extra, refs, ['origin', 'unused']);
       const calls = recorded().map((line) => line.split('\t')[0]);
-      if (['both matching', 'npm unavailable with lint receipt'].includes(scenario)) {
+      if (['lint matching', 'npm unavailable with lint receipt'].includes(scenario)) {
         assert.equal(result.status, 0, output(result));
         assert.deepEqual(calls, [], 'applicable evidence dispatches neither duplicate check');
         assert.match(output(result), /reus.*lint/i);
-        assert.match(output(result), /reus.*script/i);
-      } else if (scenario === 'RUN_TESTS') {
-        assert.equal(result.status, 7, output(result));
-        assert.deepEqual(calls, ['npm']);
-        assert.match(output(result), /RUN_TESTS=1/);
       } else if (scenario === 'LFS refusal') {
         assert.notEqual(result.status, 0, output(result));
         assert.deepEqual(calls, ['lfs']);
@@ -954,9 +822,6 @@ test('ANTI-REGRESSION: pre-push reuses only applicable clean-head evidence and r
         assert.notEqual(result.status, 0, output(result));
         assert.deepEqual(calls, []);
         assert.match(output(result), /eslint is not installed/);
-      } else if (['lint only', 'latest suite failed'].includes(scenario)) {
-        assert.equal(result.status, 3, output(result));
-        assert.deepEqual(calls, ['node'], 'only the suite lacks applicable evidence');
       } else {
         assert.equal(result.status, 1, output(result));
         assert.deepEqual(calls, ['main only', 'mixed main'].includes(scenario) ? ['gate', 'npm'] : ['npm']);

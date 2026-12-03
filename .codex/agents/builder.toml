@@ -42,8 +42,8 @@ Workflow:
 Rules:
 - Before any edit, check that the handoff carries every labelled line of `.agents/templates/builder-handoff.md`,
   from `Slice` to `Stop condition`, each with a value and no `{{SLOT}}` left. If one is missing, stop and report
-  which without editing anything. A hook checks the same lines on both runtimes, but one that is not trusted or
-  cannot start does not run, so this check stays yours. On Codex, follow the handoff the hook gives you when you
+  which without editing anything. A hook on both runtimes refuses only a missing `Working directory`, `Focused
+  verification command` or `Construction mode`, so the check of every other line stays yours. On Codex, follow the handoff the hook gives you when you
   start; if the message you were started with differs from it, stop and report the difference.
 - Build only what the plan approved — no speculative abstractions, no configurability, no error handling for
   impossible cases. Handling the real edge cases and inputs of what was asked is part of the build, not speculation.

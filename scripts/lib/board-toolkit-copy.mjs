@@ -67,6 +67,8 @@ export const TOOLKIT_LIB = [
   'check-agents.mjs',
   'closeout-cleanup.mjs',
   'run-folder.mjs',
+  // The home's resolver for the board of a project the home lists, behind --project.
+  'home-project.mjs',
 ];
 
 // Not part of the toolkit an adopter ships: a test helper, copied only so it builds fixtures

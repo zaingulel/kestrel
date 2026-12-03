@@ -11,10 +11,11 @@
 // leftOutCause: why a tree with these settings must hold nothing at a path, or null where the tree installs it. The
 // path's runtime is not named or, failing that, it is the Greptile add-on's and the add-on is off or, failing that, it
 // is the Herdr add-on's and that add-on is off or, failing that, it is one of the documentation sweep's six files or
-// the documentation standard and the sweep is off, or it is a workflow guide and the guides are off.
+// the documentation standard and the sweep is off. For verified previous releases, it also accounts for the
+// workflow guides left out by an explicit opt-out.
 // needNotResolveCause: why a reference to a path need not resolve in a tree with these settings, or null where it
 // must. The path's runtime is not named or, failing that, it is one of the sweep's six files, the documentation
-// standard or the two manuals and the sweep is off, or it is a workflow guide and the guides are off.
+// standard or the two manuals and the sweep is off.
 // Never either add-on.
 // Both take the settings readSettingsHeader returns, which reach it only as settings-file text; a tree with no file is
 // judged as the text NO_SETTINGS_FILE, so what an absent key means is written once (treeSettings).
@@ -34,7 +35,7 @@
 // sweep's shared files are the six the sweep-scope check owns (SWEEP_PATHS) and the documentation standard
 // (SWEEP_STANDARD). A tree whose sweep is off leaves them out; a reference to one of them, or to one of the two manuals
 // the sweep runs by, need not resolve there (sweepOmits).
-// Only an explicit false `workflowGuides` leaves out the seven explanation guides and lets their links be unresolved.
+// An explicit false `workflowGuides` identifies the seven explanation guides omitted from a verified previous install.
 // The settings file's `docsSite` key is one of DOCS_SITE_LEVELS; with no key it is off. The docs site's files are
 // everything under docs-site/ and its build workflow (DOCS_SITE_WORKFLOW). A tree installs the folder only where
 // its docs site is local or online, and the workflow only where it is online.
@@ -154,10 +155,10 @@ export function leftOutCause({ runtimes, greptile, herdr, docSweep, workflowGuid
 }
 
 /** Why a reference to the path need not resolve in a tree with these settings, or null where it must. */
-export function needNotResolveCause({ runtimes, docSweep, workflowGuides = WORKFLOW_GUIDES_DEFAULT }, path) {
+export function needNotResolveCause({ runtimes, docSweep }, path) {
   if (!installs(runtimes, path)) return runtimeCause(path);
   if (sweepOmits(docSweep, path)) return SWEEP_OFF_CAUSE;
-  return workflowGuides === false && isWorkflowGuidePath(path) ? WORKFLOW_GUIDES_OFF_CAUSE : null;
+  return null;
 }
 
 const RECOVERY = 'if a newer copy of the shared workflow admits this, undo the edit, apply the release update that installs that copy, then make the edit again';
@@ -210,7 +211,7 @@ export function checkContained(root, path) {
 }
 
 // The top-level keys of the settings file, in the order its reader names them.
-export const SETTINGS_KEYS = Object.freeze(['version', 'runtimes', 'seats', 'planApproval', 'greptile', 'herdr', 'docSweep', 'workflowGuides', 'docsSite', 'crossFamilyReview', 'waitForOwner', 'coordinator', 'externalReviewUnavailable']);
+export const SETTINGS_KEYS = Object.freeze(['version', 'runtimes', 'seats', 'planApproval', 'greptile', 'herdr', 'docSweep', 'workflowGuides', 'docsSite', 'crossFamilyReview', 'waitForOwner', 'coordinator', 'externalReviewUnavailable', 'supplementalReviewer']);
 
 // The levels of `waitForOwner`, strictest first: at always every finished card waits for the owner's yes; at on-screen
 // a Ready card merges on its evidence unless a wait reason holds or its work is on screen; at when-needed it merges on
@@ -243,6 +244,24 @@ export const MODEL_NAME = /^[A-Za-z0-9][\w.-]*$/;
 // What a settings file with no `coordinator` key means: the coordinator uses Claude Opus at medium effort.
 const DEFAULT_COORDINATOR = Object.freeze({ runtime: 'claude', model: 'opus', effort: 'medium' });
 
+// The runtimes a coordinator may run on: the repository runtimes plus Antigravity, which only the coordinator uses.
+export const COORDINATOR_RUNTIMES = Object.freeze([...RUNTIMES, 'antigravity']);
+
+/** The runtimes a repository may open its coordinator on: its installed `runtimes`, plus Antigravity only where `coordinator` saves it. */
+export const coordinatorRuntimesOf = (coordinator, runtimes) => (coordinator.runtime === 'antigravity' ? [...runtimes, 'antigravity'] : runtimes);
+
+/** The model and effort a Claude session started from `coordinator` uses: the setting's, except Opus at medium where it saves Antigravity, whose model Claude cannot run. */
+export const claudeSessionOf = (coordinator) => (coordinator.runtime === 'antigravity'
+  ? { model: DEFAULT_COORDINATOR.model, effort: DEFAULT_COORDINATOR.effort }
+  : { model: coordinator.model, effort: coordinator.effort });
+
+/** The runtime a fresh job runs under a coordinator on `runtime`, where `installed` are the repository's runtimes: the coordinator's own, except under Antigravity, which runs no job: Claude Code, or Codex where Claude Code is not installed. */
+export const jobRuntimeUnder = (runtime, installed) => (runtime === 'antigravity' ? (installed.includes('claude') ? 'claude' : 'codex') : runtime);
+
+// Supported optional supplemental-reviewer runtimes and default model.
+export const SUPPLEMENTAL_REVIEWER_RUNTIMES = Object.freeze(['antigravity']);
+export const DEFAULT_ANTIGRAVITY_MODEL = 'gemini-4-neon-high';
+
 // What a settings file with no `waitForOwner` key, or no settings file, means: nothing merges on its evidence until
 // the owner writes on-screen or when-needed.
 const DEFAULT_WAIT_LEVEL = 'always';
@@ -254,7 +273,7 @@ export const WORKFLOW_GUIDES_DEFAULT = true;
 // What a tree with no settings file is judged as.
 const NO_SETTINGS_FILE = '{"version":1,"seats":{}}';
 
-/** The settings file's parsed object, the runtimes it names, whether it turns the Greptile add-on on, whether it turns the Herdr add-on on and whether it leaves the documentation sweep and workflow guides on, its docs site level and whether it records the owner's authorization of cross-family review and the runtime, model and effort of the coordinator, once its top-level shape holds: one JSON object, version 1, no key besides version, runtimes, seats, planApproval, greptile, herdr, docSweep, workflowGuides, docsSite, crossFamilyReview, waitForOwner, coordinator and externalReviewUnavailable, a valid `runtimes` value, a `planApproval`, a `greptile`, a `herdr`, a `docSweep` and a `workflowGuides` that are each true or false when present, a `docsSite` that is one of DOCS_SITE_LEVELS when present, a `waitForOwner` that is one of WAIT_LEVELS when present, a `coordinator` that is an object of only an optional `runtime` (one of RUNTIMES), `model` (a seat model name) and `effort` (one of EFFORT_LEVELS) when present, no `preApprovedRun` or `productManager`, which are retired, an `externalReviewUnavailable` that is true or a calendar date written YYYY-MM-DD when present, and a `crossFamilyReview` that is true when present and only where both runtimes are named. An undefined `text`, which is what readSettingsFile gives for a tree with no file, is judged as NO_SETTINGS_FILE. Throws a refusal naming `label`. With `admitUnknownKeys`, a top-level key it does not know passes unread while every other refusal stands. */
+/** The settings file's parsed object, the runtimes it names, add-on and routine flags, docs site level, cross-family review authorization, `waitForOwner`, `coordinator` and optional `supplementalReviewer`, once its top-level shape holds: one JSON object, version 1, only keys in `SETTINGS_KEYS`, and each key matching its field rules (retiring `preApprovedRun` and `productManager`). An undefined `text`, which is what readSettingsFile gives for a tree with no file, is judged as NO_SETTINGS_FILE. Throws a refusal naming `label`. With `admitUnknownKeys`, a top-level key it does not know passes unread while every other refusal stands. */
 export function readSettingsHeader(text, label, { admitUnknownKeys = false } = {}) {
   let settings;
   try {
@@ -267,7 +286,7 @@ export function readSettingsHeader(text, label, { admitUnknownKeys = false } = {
   for (const key of Object.keys(settings)) {
     if (key === 'preApprovedRun') throw new Error(`${label}: preApprovedRun is retired: remove it; waitForOwner sets when finished work waits for you`);
     if (key === 'productManager') throw new Error(`${label}: productManager is retired with the product manager run: remove it; a pre-approved run builds from Ready`);
-    if (!admitUnknownKeys && !SETTINGS_KEYS.includes(key)) throw refusal(label, 'file', 'holds a key besides version, runtimes, seats, planApproval, greptile, herdr, docSweep, workflowGuides, docsSite, crossFamilyReview, waitForOwner, coordinator and externalReviewUnavailable', key, true);
+    if (!admitUnknownKeys && !SETTINGS_KEYS.includes(key)) throw refusal(label, 'file', 'holds a key besides version, runtimes, seats, planApproval, greptile, herdr, docSweep, workflowGuides, docsSite, crossFamilyReview, waitForOwner, coordinator, externalReviewUnavailable and supplementalReviewer', key, true);
   }
   if (settings.planApproval !== undefined && typeof settings.planApproval !== 'boolean') throw refusal(label, 'planApproval', 'must be true or false', settings.planApproval);
   if (settings.greptile !== undefined && typeof settings.greptile !== 'boolean') throw refusal(label, 'greptile', 'must be true or false', settings.greptile);
@@ -279,9 +298,10 @@ export function readSettingsHeader(text, label, { admitUnknownKeys = false } = {
   if (settings.crossFamilyReview !== undefined && settings.crossFamilyReview !== true) throw refusal(label, 'crossFamilyReview', 'must be true, or left out to record no authorization', settings.crossFamilyReview);
   if (!isExternalReviewUnavailableValue(settings.externalReviewUnavailable)) throw refusal(label, 'externalReviewUnavailable', 'must be true or a re-check date written YYYY-MM-DD', settings.externalReviewUnavailable);
   const coordinator = readCoordinatorSetting(settings.coordinator, label);
+  const supplementalReviewer = readSupplementalReviewerSetting(settings.supplementalReviewer, label);
   const runtimes = readRuntimes(settings.runtimes, label);
   if (settings.crossFamilyReview === true && runtimes.length < RUNTIMES.length) throw refusal(label, 'crossFamilyReview', 'is refused where runtimes names one runtime', settings.crossFamilyReview);
-  return { settings, runtimes, greptile: settings.greptile === true, herdr: settings.herdr === true, docSweep: settings.docSweep ?? DOC_SWEEP_DEFAULT, workflowGuides: settings.workflowGuides ?? WORKFLOW_GUIDES_DEFAULT, docsSite: settings.docsSite ?? 'off', crossFamilyReview: settings.crossFamilyReview === true, waitForOwner: settings.waitForOwner ?? DEFAULT_WAIT_LEVEL, coordinator };
+  return { settings, runtimes, greptile: settings.greptile === true, herdr: settings.herdr === true, docSweep: settings.docSweep ?? DOC_SWEEP_DEFAULT, workflowGuides: settings.workflowGuides ?? WORKFLOW_GUIDES_DEFAULT, docsSite: settings.docsSite ?? 'off', crossFamilyReview: settings.crossFamilyReview === true, waitForOwner: settings.waitForOwner ?? DEFAULT_WAIT_LEVEL, coordinator, supplementalReviewer };
 }
 
 // Whether an `externalReviewUnavailable` value is allowed: left out, true, or a real calendar date written YYYY-MM-DD.
@@ -299,11 +319,30 @@ function readCoordinatorSetting(value, label) {
   for (const key of Object.keys(value)) {
     if (key !== 'runtime' && key !== 'model' && key !== 'effort') throw refusal(label, 'coordinator', 'holds a key besides runtime, model and effort', key);
   }
-  const { runtime = DEFAULT_COORDINATOR.runtime, model = DEFAULT_COORDINATOR.model, effort = DEFAULT_COORDINATOR.effort } = value;
-  if (!RUNTIMES.includes(runtime)) throw refusal(label, 'coordinator.runtime', `must be ${RUNTIMES.join(' or ')}`, runtime);
+  const { runtime = DEFAULT_COORDINATOR.runtime, effort = DEFAULT_COORDINATOR.effort } = value;
+  const { model = runtime === 'antigravity' ? DEFAULT_ANTIGRAVITY_MODEL : DEFAULT_COORDINATOR.model } = value;
+  if (!COORDINATOR_RUNTIMES.includes(runtime)) throw refusal(label, 'coordinator.runtime', `must be ${COORDINATOR_RUNTIMES.join(' or ')}`, runtime);
   if (typeof model !== 'string' || !MODEL_NAME.test(model)) throw refusal(label, 'coordinator.model', 'must be a model name of letters, digits, dots, underscores and hyphens, starting with a letter or digit', model);
   if (!EFFORT_LEVELS.includes(effort)) throw refusal(label, 'coordinator.effort', `must be ${EFFORT_LEVELS.join(', ')}`, effort);
   return { runtime, model, effort };
+}
+
+// Optional supplemental-reviewer override: omitted means the repository's default supplemental seat; when set, names a
+// supported third-family runtime and an optional model.
+function readSupplementalReviewerSetting(value, label) {
+  if (value === undefined) return null;
+  if (!isRecord(value)) throw refusal(label, 'supplementalReviewer', 'must be an object with runtime and optional model', value);
+  for (const key of Object.keys(value)) {
+    if (key !== 'runtime' && key !== 'model') throw refusal(label, 'supplementalReviewer', 'holds a key besides runtime and model', key);
+  }
+  const { runtime, model = DEFAULT_ANTIGRAVITY_MODEL } = value;
+  if (!SUPPLEMENTAL_REVIEWER_RUNTIMES.includes(runtime)) {
+    throw refusal(label, 'supplementalReviewer.runtime', `must be ${SUPPLEMENTAL_REVIEWER_RUNTIMES.join(' or ')}`, runtime);
+  }
+  if (typeof model !== 'string' || !MODEL_NAME.test(model)) {
+    throw refusal(label, 'supplementalReviewer.model', 'must be a model name of letters, digits, dots, underscores and hyphens, starting with a letter or digit', model);
+  }
+  return { runtime, model };
 }
 
 /** The text of the settings file of the tree at `root`, or undefined when the tree has none. Refuses one under a symlinked directory or one that is not a regular file, before any read. */

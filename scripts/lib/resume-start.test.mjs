@@ -62,11 +62,12 @@ const ORDINARY_GIT = {
 const tick = () => new Promise((resolve) => { setImmediate(resolve); });
 
 // Runs the command over doubles of every seam and records the order things happened in.
-// A cleanup reply is an Error, thrown when the reply is read, or the text gh would print.
+// A cleanup reply is an Error, thrown when the reply is read, or the text gh would print. The retry of open
+// records is always doubled, so no case reaches gh or the cleanup helper; by default it retries nothing.
 /**
- * @param {{ args?: string[], git?: Record<string, string | Error | (string | Error)[]>, intake?: { status: number | null, stdout: string, stderr: string }, pullRequests?: () => string, writeError?: Error, config?: Record<string, unknown>, cleanup?: { search: string | Error, comments: Record<string, string | Error> } }} [options]
+ * @param {{ args?: string[], git?: Record<string, string | Error | (string | Error)[]>, intake?: { status: number | null, stdout: string, stderr: string }, pullRequests?: () => string, writeError?: Error, config?: Record<string, unknown>, cleanup?: { search: string | Error, comments: Record<string, string | Error> }, cleanupRetry?: (list: unknown, events: string[]) => unknown }} [options]
  */
-async function run({ args = ['scratch'], git = {}, intake = { status: 0, stdout: DOCUMENT, stderr: INTAKE_STDERR }, pullRequests = () => PULL_REQUESTS, writeError, config = CONFIG, cleanup = { search: SEARCH_NONE, comments: {} } } = {}) {
+async function run({ args = ['scratch'], git = {}, intake = { status: 0, stdout: DOCUMENT, stderr: INTAKE_STDERR }, pullRequests = () => PULL_REQUESTS, writeError, config = CONFIG, cleanup = { search: SEARCH_NONE, comments: {} }, cleanupRetry = () => ({ incomplete: false, lines: [] }) } = {}) {
   const replies = { ...ORDINARY_GIT, ...git };
   const seen = {};
   const events = [];
@@ -110,6 +111,7 @@ async function run({ args = ['scratch'], git = {}, intake = { status: 0, stdout:
         return reply;
       };
     },
+    cleanupRetry: async (list) => cleanupRetry(list, events),
     writeFile: (path, text) => {
       events.push('write');
       if (writeError) throw writeError;
@@ -412,6 +414,65 @@ test('ANTI-REGRESSION: resume-start prints no comment text, even from a reply it
   assert.ok(unparsed.stdout.includes('deferred cleanup: incomplete (the search failed), no card read\n'), unparsed.stdout);
   assert.ok(!unparsed.stdout.includes('EVIL'), unparsed.stdout);
   assert.ok(!unparsed.stderr.includes('EVIL'), unparsed.stderr);
+});
+
+const RETRY_HOST = 'fixture-host';
+const RETRY_LOGIN = 'fixture-owner';
+const retryRecord = (job) => ['**Cleanup pending**', '', 'cleanup record v1', `host: ${RETRY_HOST}`, `repository: ${REPOSITORY}`, `job: ${job}`, '', 'closeout-cleanup: 0 removed, 1 retained', ''].join('\n');
+const HELD_WORKTREE = '/repo/.claude/worktrees/job-23';
+
+test('session start reruns the helper on each open record and reports its lines', async () => { // new behaviour
+  const cleanup = {
+    search: JSON.stringify([{ total_count: 2, incomplete_results: false, items: [{ number: 23, state: 'closed' }, { number: 24, state: 'closed' }] }]),
+    comments: {
+      23: JSON.stringify([[{ id: 501, node_id: 'IC_501', body: retryRecord(23), user: { login: RETRY_LOGIN } }]]),
+      24: JSON.stringify([[{ id: 601, node_id: 'IC_601', body: retryRecord(24), user: { login: RETRY_LOGIN } }]]),
+    },
+  };
+  // The cleanup helper still finds card 23's worktree in use, and nothing of card 24's.
+  const helper = (args) => (args[0] === '23'
+    ? { lines: [`retained worktree ${HELD_WORKTREE}: pid 7 (vim) uses it`, 'closeout-cleanup: 0 removed, 1 retained'], retentions: [{ kind: 'worktree', subject: HELD_WORKTREE }], exitCode: 4, repository: null }
+    : { lines: ['closeout-cleanup: nothing to do'], retentions: [], exitCode: 3, repository: null });
+  const retried = async (editFails) => {
+    const helperCalls = [];
+    const result = await run({
+      cleanup,
+      cleanupRetry: async (list, events) => {
+        events.push('cleanup retry');
+        const { retryDeferredCleanup } = await import('./cleanup-retry.mjs');
+        return retryDeferredCleanup(list, {
+          gh: (args) => {
+            if (args.join(' ') === 'api user --jq .login') return `${RETRY_LOGIN}\n`;
+            if (args[1] === 'graphql') return JSON.stringify({ data: { node: { editor: null } } });
+            if (args[2] === 'PATCH' && !editFails) return '{}';
+            throw new Error(`gh failed: ${args.join(' ')}`);
+          },
+          hostname: RETRY_HOST,
+          repository: REPOSITORY,
+          cleanup: (args) => {
+            helperCalls.push(args);
+            return helper(args);
+          },
+        });
+      },
+    });
+    return { ...result, helperCalls };
+  };
+
+  const result = await retried(false);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.helperCalls.map(([job]) => job).sort(), ['23', '24']);
+  // The retry runs on evidence the closing recheck has confirmed.
+  const recheck = result.events.lastIndexOf(`git ${STATUS_READ}`);
+  assert.ok(recheck > -1 && result.events.indexOf('cleanup retry') > recheck, result.events.join(', '));
+  assert.ok(result.stdout.includes(`cleanup held #23: ${HELD_WORKTREE}: pid 7 (vim) uses it\n`), result.stdout);
+  assert.ok(result.stdout.includes('cleanup resolved #24\n'), result.stdout);
+  assertDocumentKept(result);
+
+  // A retry that could not finish makes the cleanup list incomplete.
+  const failed = await retried(true);
+  assert.equal(failed.status, RESUME_START_EXIT.cleanupIncomplete, failed.stderr);
+  assertDocumentKept(failed);
 });
 
 test('resume-start makes no cleanup read where the tracker keeps no Cleanup pending record', async () => {

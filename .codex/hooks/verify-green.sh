@@ -22,10 +22,48 @@ input=$(cat)
 # Avoid the Stop-hook infinite loop: if we already forced one continuation, let it stop.
 case "$input" in *'"stop_hook_active"'*true*) exit 0 ;; esac
 
+# A home holds `.agents/home-projects.json` as a regular file under a real `.agents` folder in the
+# operating root: this hook's own checkout, or the checkout owning the pin store it sits in. There the
+# turn-end root is that operating root, except in a linked worktree of the home, which keeps its own
+# top level. A shell hook cannot import workflowRoots/containedEntry from workflow-pin.mjs, so this
+# mirrors their rule.
+home_root=$(cd "$(dirname "$0")/../.." && pwd)
+home_commit=${home_root##*/}
+home_store=${home_root%/*}
+case "$home_store" in
+  */fabraik-workflow)
+    case "$home_commit" in
+      *[!0-9a-f]*) ;;
+      *)
+        if [ "${#home_commit}" -eq 40 ] || [ "${#home_commit}" -eq 64 ]; then
+          home_root=${home_store%/*}
+          home_root=${home_root%/*}
+        fi
+        ;;
+    esac
+    ;;
+esac
+if [ -d "$home_root/.agents" ] && [ ! -L "$home_root/.agents" ] &&
+  [ -f "$home_root/.agents/home-projects.json" ] && [ ! -L "$home_root/.agents/home-projects.json" ]; then
+  in_home=yes
+else
+  in_home=no
+fi
+
 # Codex runs Stop hooks from the event process working directory, so resolve the repository that
 # directory belongs to and work from there. Relative to a subdirectory `-- src` matched nothing,
 # and the gate passed on exactly the change it exists to check.
-if ! root=$(git rev-parse --show-toplevel 2>/dev/null) || [ -z "$root" ]; then
+# Under a home the turn-end root is the home root, except for a shell in a linked worktree of the
+# home itself (same git common directory), which keeps its own top level; a project clone, a folder
+# outside git or an unreadable common directory takes the home root.
+if [ "$in_home" = yes ]; then
+  shell_common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
+  home_common=$(cd "$home_root" 2>/dev/null && git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
+  root=$(git rev-parse --show-toplevel 2>/dev/null)
+  if [ -z "$root" ] || [ -z "$shell_common" ] || [ "$shell_common" != "$home_common" ]; then
+    root=$home_root
+  fi
+elif ! root=$(git rev-parse --show-toplevel 2>/dev/null) || [ -z "$root" ]; then
   echo "Stop gate: no Git work tree resolved here." >&2
   exit 0
 fi

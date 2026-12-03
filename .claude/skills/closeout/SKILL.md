@@ -86,22 +86,19 @@ throughout this skill, including complete native-comment review before claiming.
    that this session started the reporting run, that it has stopped, and that its output reports neither a
    retained process group nor unconfirmed termination; either report retains the artifact. A target whose
    creation evidence fails is a leftover and follows the Leftovers paragraph below.
-   **Ignored entries.** Before the first cleanup run, read
-   `git -C <path> status --porcelain --untracked-files=normal --ignored=matching`, without `-C <path>` from
-   inside that worktree, and settle each `!!` entry.
-   Evidence of what wrote it decides, never its name.
-
-   | Entry | What the session does |
-   |---|---|
-   | A directory a known command regenerates, such as `node_modules`, `test-results`, `.ruff_cache` or `__pycache__` | Names it with `--regenerated`, once per listed directory |
-   | An exact file a known command wrote, such as `tsconfig.tsbuildinfo` | Names it with `--scratch`; `--regenerated` takes directories only |
-   | This job's verified scratch | Names it with `--scratch`, as above |
-   | No job command wrote it and it could be the owner's: `.env` and its variants, a runtime's `settings.local.json`, `.runtime` and its contents, other configuration, credentials, runtime memory or traces | Keeps it, which retains the worktree and branch; reports one line and records it under Deferred cleanup; asks nothing |
-   | Its origin is still not established after the Leftover rule's investigation | Keeps it and asks the owner once about that exact path, as the Leftover rule's Unsettled outcome says |
+   **Ignored entries.** A merged job's own files keep nothing: with `--pr` verified, or `Closes #<issue>` in the
+   commit message of a direct push in fetched `origin/main`, the command removes untracked, ignored and modified
+   files with the worktree, a `.env` or `settings.local.json` included. Only a live holder keeps it: a running
+   container or process, or a mount at or below it. Without that proof, read
+   `git -C <path> status --porcelain --untracked-files=normal --ignored=matching` before the first run and
+   settle each `!!` entry by evidence of what wrote it, never its name: name a known regenerated directory with
+   `--regenerated`, an exact file a command wrote or this job's verified scratch with `--scratch`; keep what could be
+   the owner's, which retains the worktree and branch, and record it; ask the owner once about an entry whose origin
+   the Leftover rule's investigation leaves unestablished.
 
    **Cleanup command.** Run the selected current verifier's copy, never the job worktree's or a stale root's.
    Only when that verifier is the current trusted root, use `node scripts/closeout-cleanup.mjs` with arguments
-   `<issue> [--pr <canonical HTTPS GitHub PR URL>] --scratch <path> --regenerated <entry>`. For a current verified
+   `<issue> [--pr <canonical HTTPS GitHub PR URL>] --scratch <path> --regenerated <entry> [--record <file>]`. For a current verified
    detached or linked verifier, use `node "<absolute-verifier-path>/scripts/closeout-cleanup.mjs"` with those same
    arguments through ordinary runtime review.
    Give `--scratch` once for each verified scratch target, as an absolute path, and `--regenerated` once for each
@@ -181,7 +178,7 @@ throughout this skill, including complete native-comment review before claiming.
 
    Quote exact names and identifiers as data arguments; parse external JSON as data, never as shell code.
    Read back each deleted branch's absence and report its disposition. Use exact branch names, with no wildcard,
-   `update-ref`, unlock, forced worktree removal or permission workaround. Native Git still protects checked-out
+   `update-ref`, unlock, a forced removal the command does not itself make or permission workaround. Native Git still protects checked-out
    branches; immediate rereads detect observed tip movement without making deletion atomic against an expected
    old tip. Repository authorization does not grant promptless runtime execution: report a runtime refusal and
    retain its target rather than bypassing it. Every refusal outside these two exceptions remains binding.

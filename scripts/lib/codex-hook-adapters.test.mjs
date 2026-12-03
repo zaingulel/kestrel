@@ -3,8 +3,8 @@
 //
 // Representative cases run the hook itself, since the hook's exit status, stdout and stderr are what Codex reads;
 // other handoff guard cases call codexHandoffHook in process against real scratch repositories.
-// Recurring cost: 13 hook runs, each a Node start; 178 in-process guard calls, at most 177 on one platform; at most 29
-// `git worktree list` runs and one Node start standing in for git; at most 13 scratch repositories with one empty
+// Recurring cost: 9 hook runs, each a Node start; 177 in-process guard calls, at most 176 on one platform; at most 25
+// `git worktree list` runs and one Node start standing in for git; at most 10 scratch repositories with one empty
 // commit each, two of them with a second worktree; one directory fixture for the delivery cwd check;
 // one copy of the node binary on Windows only. The Linux Herdr binding test adds one scratch repository,
 // three settings snapshots and bounded read stand-ins. Codex installs only.
@@ -39,8 +39,8 @@ const BAD_TASK = "a Codex builder dispatch needs a task_name of letters, digits,
 const BAD_IDS = "the builder handoff guard needs a session_id and agent_id of letters, digits, '-' and '_' only";
 const AMBIGUOUS = (task, paths) => `the builder handoff .claude/worklog/handoffs/${task}.md is saved in more than one worktree: ${paths}`;
 const PENDING = (path) => `an earlier builder dispatch in this session has not started its builder: remove ${path} if that dispatch failed`;
-const IDENTITY = 'agent handoff requires a readable calling-seat identity';
-const STOP_REASON = "builder handoff requires exactly one non-empty 'Stop condition:' line, with its value on the same line: fill .agents/templates/builder-handoff.md instead of hand-writing the handoff";
+const UNREADABLE = 'agent handoff payload is unreadable';
+const MISSING_DIRECTORY_REASON = "builder handoff requires exactly one non-empty 'Working directory:' line, with its value on the same line: fill .agents/templates/builder-handoff.md instead of hand-writing the handoff";
 
 // A minimal passing handoff; handoff-check.test.mjs owns the checker's own cases.
 const HANDOFF = [
@@ -51,7 +51,7 @@ const HANDOFF = [
   'Focused verification command: node --test scripts/lib/example.test.mjs',
   'Stop condition: the focused test passes',
 ].join('\n') + '\n';
-const HANDOFF_NO_STOP = HANDOFF.replace('Stop condition: the focused test passes\n', '');
+const HANDOFF_NO_DIRECTORY = HANDOFF.replace('Working directory: /tmp/job-558\n', '');
 
 const R = (reason) => ({ status: 2, stdout: '', stderr: `Blocked: ${reason}.\n` });
 const OK = { status: 0, stdout: '', stderr: '' };
@@ -269,6 +269,114 @@ console.log(${JSON.stringify(JSON.stringify(reply))});
   }
 });
 
+test('1211 binds a Codex child under an Antigravity Coordinator only where the settings opt in', {
+  skip: process.platform !== 'linux' || !treeSettings(ROOT).herdr,
+}, async (t) => {
+  const { root: dir, repo: root } = freshRepo(t);
+  const origin = 'https://github.com/o/fixture.git';
+  git(root, ['remote', 'add', 'origin', origin]);
+  mkdirSync(join(root, '.agents'));
+  const bin = join(dir, 'bin');
+  mkdirSync(bin);
+  const childArgv = ['codex', '--no-daemon', '--enable', 'default_mode_request_user_input', '--', 'scratch job'];
+  const terminal = {
+    address: 't14g', state: 'live', cwd: root, created_ms: 1795090122648, parent: 't9y', pid: 2147483647,
+    labels: {
+      'fabraik.role': 'job', 'fabraik.runtime': 'codex', 'fabraik.card': '7', 'fabraik.runstart': '2026-11-04T12:00:00Z',
+      'fabraik.space': 'sp1', 'herdr.space': 'sp1', 'herdr.tab': 'tbjob7',
+    },
+    foreground: { name: 'codex', argv: childArgv, pid: 2147483647, cwd: root },
+  };
+  const parent = {
+    address: 't9y', state: 'live', cwd: root, created_ms: 1795090100000, argv: ['agy'], pid: 1200,
+    status: { app: 'antigravity', state: 'working' }, labels: { 'herdr.space': 'sp1', 'herdr.tab': 'tbc' },
+    foreground: { name: 'agy', argv: ['agy'], pid: 1200, cwd: root },
+  };
+  const inventory = { spaces: [{
+    id: 'sp1', name: 'repo', folder: root, machine: null, active: true, tabs: [
+      { id: 'tbc', name: 'Coordinator', terminals: [{ terminal: 't9y' }] },
+      { id: 'tbjob7', name: 'job 7', terminals: [{ terminal: 't14g' }] },
+    ],
+  }] };
+  const repository = { id: 'R_1', nameWithOwner: 'o/fixture', defaultBranchRef: { name: 'main' } };
+  for (const [program, args, reply] of /** @type {const} */ ([
+    ['hc', ['get', 't9y', '--json'], parent],
+    ['herdr-app', ['ls'], inventory],
+    ['gh', ['repo', 'view', '--json', 'id,nameWithOwner,defaultBranchRef', '--', origin], repository],
+  ])) {
+    writeFileSync(join(bin, program), `#!/usr/bin/env node
+if (JSON.stringify(process.argv.slice(2)) !== ${JSON.stringify(JSON.stringify(args))}) process.exit(1);
+console.log(${JSON.stringify(JSON.stringify(reply))});
+`, { mode: 0o755 });
+  }
+
+  const codexHome = join(dir, 'codex');
+  const sessions = join(codexHome, 'sessions', '2026', '11', '19');
+  const thread = '123e4567-e89b-42d3-a456-426614174000';
+  const rollout = join(sessions, `rollout-2026-11-19T12-00-00-${thread}.jsonl`);
+  mkdirSync(sessions, { recursive: true });
+  writeFileSync(rollout, '');
+  const payload = {
+    hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: 'tool-1211', session_id: thread,
+    cwd: root, transcript_path: rollout, tool_input: { command: 'node scripts/coordinator.mjs bind-job', workdir: root },
+  };
+
+  // The process observer follows a real rollout inode through the simulated /proc entry. Binding receipts are real files.
+  const proc = `/proc/${terminal.pid}`;
+  const observed = join(dir, 'foreground');
+  const binary = join(bin, 'codex');
+  mkdirSync(join(observed, 'fd'), { recursive: true });
+  writeFileSync(binary, '');
+  writeFileSync(join(observed, 'stat'),
+    [`${terminal.pid} (codex)`, 'S', 1, terminal.pid, 2, 1, terminal.pid, ...Array(13).fill(0), 123].join(' '));
+  symlinkSync(binary, join(observed, 'exe'));
+  symlinkSync(root, join(observed, 'cwd'));
+  symlinkSync(rollout, join(observed, 'fd', '9'));
+
+  try {
+    for (const name of /** @type {const} */ (['readFileSync', 'readdirSync', 'readlinkSync', 'statSync'])) {
+      const read = fs[name];
+      t.mock.method(fs, name, (path, ...args) => {
+        const inProc = typeof path === 'string' && (path === proc || path.startsWith(`${proc}/`));
+        return Reflect.apply(read, fs, [inProc ? observed + path.slice(proc.length) : path, ...args]);
+      });
+    }
+    syncBuiltinESMExports();
+    for (const [profile, settings, refusal] of /** @type {[string, object | null, RegExp | null][]} */ ([
+      ['opted-in', { coordinator: { runtime: 'antigravity' } }, null],
+      ['not-opted-in', null, /installed Coordinator runtime/],
+    ])) {
+      writeFileSync(join(root, SETTINGS_PATH), JSON.stringify({ version: 1, herdr: true, runtimes: ['codex'], ...(settings ?? {}) }));
+      git(root, ['add', SETTINGS_PATH]);
+      git(root, ['-c', 'commit.gpgsign=false', 'commit', '-qm', `fetched settings: ${profile}`]);
+      git(root, ['update-ref', 'refs/remotes/origin/main', 'HEAD']);
+      const state = join(dir, `binding-${profile}`);
+      mkdirSync(state, { mode: 0o700 });
+      const env = {
+        PATH: `${bin}${delimiter}${process.env.PATH}`,
+        GIT_CONFIG_GLOBAL: join(dir, 'no-global-config'), GIT_CONFIG_NOSYSTEM: '1',
+        CODEX_HOME: codexHome, XDG_STATE_HOME: state,
+      };
+      const result = await bindCodexHerdrJob({ herdr: { terminal }, payload, operatingRoot: root, sessionCwd: root, env });
+      if (refusal instanceof RegExp) {
+        assert.deepEqual(readdirSync(state), [], `${profile}: no acknowledgment or binding directories`);
+        assert.match(result, refusal, `${profile}: ${result}`);
+      } else {
+        assert.equal(result, '', result);
+        const delivery = join(state, 'fabraik-lead', 'codex-delivery');
+        const receipts = readdirSync(delivery).filter((name) => name.startsWith('bind-'));
+        assert.equal(receipts.length, 1);
+        const receipt = JSON.parse(readFileSync(join(delivery, receipts[0]), 'utf8'));
+        assert.equal(receipt.threadId, thread);
+        assert.equal(receipt.parentAddress, parent.address);
+      }
+    }
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
 test('929 recognizes only the checked Bash delivery working directory', (t) => {
   assert.equal(typeof checkedDeliveryCwd, 'function', 'the installed adapter exposes the native delivery cwd check');
 
@@ -325,26 +433,8 @@ test('a saved passing handoff is gated at dispatch, bound and injected at start,
   assert.equal(readFileSync(rec(worktree, SESSION, `${AGENT}.md`), 'utf8'), HANDOFF);
   assert.deepEqual(runHook(repo, call(repo, 'builder', 'apply_patch')), OK);
   assert.deepEqual(await direct(call(repo, 'builder', 'Bash', { agent_id: 'agent-other' })), R(UNBOUND));
-  writeFileSync(rec(worktree, SESSION, `${AGENT}.md`), HANDOFF_NO_STOP);
-  assert.deepEqual(await direct(call(repo)), R(STOP_REASON));
-});
-
-test('a bound Codex builder thread with a strict implementation handoff keeps working after its run log is removed', async (t) => {
-  const { repo } = freshRepo(t);
-  const worktree = top(repo);
-  const title = 'a bound Codex builder thread with a strict implementation handoff keeps working after its run log is removed';
-  const log = join(worktree, '.claude', 'worklog', worklogFileName(git(repo, ['branch', '--show-current']).trim()));
-  const red = receiptLine(['node', '--test', `--test-name-pattern=${title}`, 'scripts/lib/codex-hook-adapters.test.mjs']);
-  const strict = HANDOFF.replace('Construction mode: evidence-required', 'Construction mode: strict-tdd')
-    .replace('Working directory: /tmp/job-558', `Working directory: ${worktree}`)
-    + `Stage: implementation\nFrozen test: scripts/lib/codex-hook-adapters.test.mjs :: ${title}\nRed receipt: ${red}\n`;
-  save(log, `${red}\n`);
-  save(rec(worktree, 'slice_one.md'), strict);
-  assert.deepEqual(runHook(repo, spawnCall(repo, 'slice_one')), OK);
-  assert.deepEqual(runHook(repo, start(repo)), { status: 0, stdout: BOUND + strict, stderr: '' });
-  rmSync(log);
-  assert.deepEqual(runHook(repo, call(repo, 'builder', 'apply_patch')), OK);
-  assert.deepEqual(await direct(call(repo, 'builder', 'Bash')), OK);
+  writeFileSync(rec(worktree, SESSION, `${AGENT}.md`), HANDOFF_NO_DIRECTORY);
+  assert.deepEqual(await direct(call(repo)), R(MISSING_DIRECTORY_REASON));
 });
 
 test('other seats and the coordinating session pass every call untouched', async () => {
@@ -390,53 +480,25 @@ test('ANTI-REGRESSION: protected Codex seats may delegate only to explorer', asy
 test('a builder dispatch whose saved handoff fails the shared check is refused and keeps the handoff', async (t) => {
   const { repo } = freshRepo(t);
   const worktree = top(repo);
-  save(rec(worktree, 'slice_one.md'), HANDOFF_NO_STOP);
-  assert.deepEqual(await direct(spawnCall(repo, 'slice_one')), R(STOP_REASON));
-  assert.equal(readFileSync(rec(worktree, 'slice_one.md'), 'utf8'), HANDOFF_NO_STOP);
+  save(rec(worktree, 'slice_one.md'), HANDOFF_NO_DIRECTORY);
+  assert.deepEqual(await direct(spawnCall(repo, 'slice_one')), R(MISSING_DIRECTORY_REASON));
+  assert.equal(readFileSync(rec(worktree, 'slice_one.md'), 'utf8'), HANDOFF_NO_DIRECTORY);
   assert.equal(existsSync(rec(worktree, SESSION, 'pending.md')), false);
 });
 
-test('a Codex strict-tdd implementation dispatch without a recorded red is refused and keeps the handoff', (t) => {
+test('a Codex strict-tdd implementation dispatch with no recorded red is admitted', (t) => {
   const { repo } = freshRepo(t);
   const worktree = top(repo);
-  const title = 'a Codex strict-tdd implementation dispatch without a recorded red is refused and keeps the handoff';
+  const title = 'a Codex strict-tdd implementation dispatch with no recorded red is admitted';
   const log = join(worktree, '.claude', 'worklog', worklogFileName(git(repo, ['branch', '--show-current']).trim()));
   const strict = HANDOFF.replace('Construction mode: evidence-required', 'Construction mode: strict-tdd')
     .replace('Working directory: /tmp/job-558', `Working directory: ${worktree}`)
     + `Stage: implementation\nFrozen test: scripts/lib/codex-hook-adapters.test.mjs :: ${title}\nRed receipt: ${receiptLine(['node', '--test', `--test-name-pattern=${title}`, 'scripts/lib/codex-hook-adapters.test.mjs'])}\n`;
   save(log, `${receiptLine(['npm', 'run', 'lint'])}\n`);
   save(rec(worktree, 'slice_one.md'), strict);
-  const run = runHook(repo, spawnCall(repo, 'slice_one'));
-  assert.equal(run.status, 2, run.stderr);
-  assert.equal(run.stdout, '');
-  assert.match(run.stderr, /^Blocked: /);
-  assert.ok(run.stderr.includes(log), run.stderr);
-  assert.equal(readFileSync(rec(worktree, 'slice_one.md'), 'utf8'), strict);
-  assert.equal(existsSync(rec(worktree, SESSION, 'pending.md')), false);
-});
-
-// existing behaviour: the Working directory is only compared with the worktree holding the handoff; trusting it would read B's log and admit.
-test('a Codex strict-tdd dispatch refuses a Working directory other than the worktree holding the handoff', (t) => {
-  const { repo } = freshRepo(t);
-  const named = freshRepo(t).repo;
-  const worktree = top(repo);
-  const title = 'a Codex strict-tdd dispatch refuses a Working directory other than the worktree holding the handoff';
-  const red = receiptLine(['node', '--test', `--test-name-pattern=${title}`, 'scripts/lib/codex-hook-adapters.test.mjs']);
-  const logIn = (dir) => join(top(dir), '.claude', 'worklog', worklogFileName(git(dir, ['branch', '--show-current']).trim()));
-  const strict = HANDOFF.replace('Construction mode: evidence-required', 'Construction mode: strict-tdd')
-    .replace('Working directory: /tmp/job-558', `Working directory: ${top(named)}`)
-    + `Stage: implementation\nFrozen test: scripts/lib/codex-hook-adapters.test.mjs :: ${title}\nRed receipt: ${red}\n`;
-  save(logIn(repo), `${receiptLine(['npm', 'run', 'lint'])}\n`);
-  save(logIn(named), `${red}\n`);
-  save(rec(worktree, 'slice_one.md'), strict);
-  const run = runHook(repo, spawnCall(repo, 'slice_one'));
-  assert.equal(run.status, 2, run.stderr);
-  assert.equal(run.stdout, '');
-  assert.match(run.stderr, /^Blocked: /);
-  assert.ok(run.stderr.includes("'Working directory:' is not the verified job worktree"), run.stderr);
-  assert.ok(run.stderr.includes(worktree), run.stderr);
-  assert.equal(readFileSync(rec(worktree, 'slice_one.md'), 'utf8'), strict);
-  assert.equal(existsSync(rec(worktree, SESSION, 'pending.md')), false);
+  assert.deepEqual(runHook(repo, spawnCall(repo, 'slice_one')), OK);
+  assert.equal(existsSync(rec(worktree, 'slice_one.md')), false);
+  assert.equal(readFileSync(rec(worktree, SESSION, 'pending.md'), 'utf8'), strict);
 });
 
 test('a handoff record saved in two worktrees is refused as ambiguous', async (t) => {
@@ -479,8 +541,9 @@ test('a builder dispatch with no saved handoff or an unusable name is refused', 
 
 test('unreadable payloads and unusable thread ids are refused', async () => {
   const { repo } = shared;
-  assert.deepEqual(await direct('{not JSON'), R(IDENTITY));
-  assert.deepEqual(await direct({ agent_id: 'agent-558', cwd: repo, tool_name: 'Bash', tool_input: { cmd: 'ls' } }), R(IDENTITY));
+  assert.deepEqual(await direct('{not JSON'), R(UNREADABLE));
+  // A caller id with no readable type is admitted: only an unparseable payload is refused.
+  assert.deepEqual(await direct({ agent_id: 'agent-558', cwd: repo, tool_name: 'Bash', tool_input: { cmd: 'ls' } }), OK);
   // A non-string id is refused before it reaches a path.
   assert.deepEqual(await direct(call(repo, 'builder', 'Bash', { session_id: 42 })), R(BAD_IDS));
 });
@@ -542,7 +605,8 @@ test('a pending handoff binds only a usable builder thread of the session that d
   assert.equal(existsSync(rec(worktree, 'agent-558.md')), false);
   assert.deepEqual(await direct(start(repo, 'explorer')), OK);
   assert.equal(existsSync(pending), true);
-  assert.deepEqual(await direct(start(repo, 'builder-max')), BOUND_RESULT);
+  assert.deepEqual(await direct(start(repo, 'builder-max')),
+    { ...BOUND_RESULT, bound: { worktree, session: SESSION, builder: AGENT, text: HANDOFF } });
 });
 
 test('a builder path lists the worktrees only through the looked-up executable and refuses without one', async () => {

@@ -175,7 +175,7 @@ const flat = (text) => text.replace(/\s+/g, ' ').trim();
 // The record a history line holds, or null where it holds none; a line that is not blank and holds none is counted
 // in `broken`.
 const parsed = (line, broken) => {
-  /** @type {any} */
+  /** @type {any} any because it holds one parsed transcript line of unchecked JSON. */
   let entry = null;
   try {
     entry = JSON.parse(line);
@@ -238,7 +238,7 @@ async function codexTurns(root, files, projectOf, projectAt, window, broken) {
   const turns = [];
   for (const path of files.list(join(root, 'sessions'))) {
     if (!/^rollout-.*\.jsonl$/.test(basename(path))) continue;
-    /** @type {any} */
+    /** @type {any} any because it holds the first parsed session line, unchecked JSON. */
     let project = null;
     let session = '';
     let before = '';
@@ -359,7 +359,7 @@ function interleaved(lists) {
 // What a card for `repository` may carry, read from the board settings in `folder`, or why none can be offered.
 async function targetOf(repository, folder, loadConfig) {
   try {
-    const board = /** @type {any} */ (repository.toLowerCase() === OWN.toLowerCase() ? config : await loadConfig(folder));
+    const board = /** @type {any} */ (repository.toLowerCase() === OWN.toLowerCase() ? config : await loadConfig(folder)); // any because the config is parsed JSON that trackerOf reads
     if (trackerOf(board) !== 'github') return { fault: 'that project does not keep its cards as GitHub issues' };
     const types = kindTypesOf(board);
     return { fault: null, key: types ? 'type' : 'label', names: { ...(types ?? board.KIND_LABELS) }, options: board.ROUTING_FIELD ? [...board.ROUTING_OPTIONS] : null };
@@ -456,7 +456,7 @@ function bodyOf({ week, proposals, wrong, left }) {
 // The week's write-up: the model's entries for `turns` that pass every check, numbered, with what was left out.
 async function writeUp({ turns, projects, unread, broken, week }, { run, loadConfig }) {
   const left = { noChats: turns.length === 0, unread, broken, malformed: 0, unregistered: 0, unquoted: 0, over: 0, unfit: 0 };
-  const kept = { proposals: /** @type {any[]} */ ([]), wrong: /** @type {any[]} */ ([]) };
+  const kept = { proposals: /** @type {any[]} */ ([]), wrong: /** @type {unknown[]} */ ([]) }; // any because proposals are parsed model JSON the loop checks
   if (turns.length > 0) {
     const targets = new Map();
     for (const { repository, folder } of projects) {

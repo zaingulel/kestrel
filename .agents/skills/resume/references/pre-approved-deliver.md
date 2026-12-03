@@ -22,14 +22,11 @@ rebased head as it is, and its worklog names that head, the head before the reba
 request for the job is already open and ready, returns it to draft with `gh pr ready <pr> --undo`, and where none is
 open, or it is already a draft, does nothing here; pushes nothing rebased; parks as step 7 says, with a question naming
 the clashing files or the failing check; and returns `Run result: parked <card>: <question>`. Only that job parks: every
-other job and the run carry on. It publishes only as the guard admits: `git push -u origin job/<card>`, `git push
---force-with-lease origin job/<card>` and section 8's `gh pr ready` and `gh pr merge` forms, each as a command on its
-own from its job worktree. The guard refuses its push while its pull request is ready or has a merge queued, judges the
-published pull request body as well as the saved write-up at ready and merge, and publishes a run's card only when the
-card's newest claim was made during that run by the GitHub account the session publishes as. It opens its draft only as
-`gh pr create --draft --title <title> --body-file <path>`, the title a letter or digit followed by letters, digits and
-`._:/-`, single-quoted with no `'` or newline, or double-quoted with no `"`, `$`, backtick, backslash, `!` or newline,
-also as a command on its own from its job worktree. A card whose change the direct route would carry, which
+other job and the run carry on. It publishes from its job worktree in its origin repository and pushes only its own branch, for example
+`git push -u origin job/<card>` or `git push --force-with-lease origin job/<card>`. The guard admits any push of that
+branch (`job/<n>`, `refs/heads/job/<n>`, `HEAD`, or no destination where `@{push}` is it) and refuses a push of
+anything else, a plain force or a `+` refspec, an `--admin` merge, and a ready or merge while the card carries
+`show-me-first`. A card whose change the direct route would carry, which
 `scripts/gates/pre-push-main` admits whole, takes the pull request route above, as deliver.md says for a run session.
 
 A pre-approved run's card session runs section 8 and closeout unasked; its final message is the decision card, the pull

@@ -19,8 +19,8 @@ This file is part of the `resume` skill: a section number or quoted heading in i
 - Before dispatching any review pass, rerun each convergence check whose latest worklog receipt does not hold
   for the clean committed head sent to review under the **Receipt reuse** rule in
   [references/deliver.md](deliver.md).
-- **Chronology audit.** Before dispatching the review, and again before the re-review that follows a `strict-tdd`
-  review repair, audit each `strict-tdd` claim as **Chronology audit** in
+- **Chronology audit.** Before dispatching the review, and again for each `strict-tdd` review repair before its first
+  repair pass by a reviewer seat or its settlement by the session, whichever comes first, audit each `strict-tdd` claim as **Chronology audit** in
   [references/strict-construction.md](strict-construction.md) says, read whole first.
 - Before dispatching the review, file every card the acceptance criteria require, in this repository or another, as
   the `to-tickets` skill says. A card that can only be filed after the merge, such as one that must cite the merge
@@ -57,7 +57,11 @@ This file is part of the `resume` skill: a section number or quoted heading in i
     `test -x scripts/gates/pre-push-main`, then run `scripts/gates/pre-push-main <base> <head>`. Exit 0 is this tier.
     Any other exit is not, and neither is a gate that is missing or not executable, so a repository without the gate
     has no such tier. The guard rule below wins over the gate's exit: a change that touches the gate, its classifier
-    or anything else the guard rule names is never this tier. A refusal from the gate at deliver withdraws this tier:
+    or anything else the guard rule names is never this tier. A change whose every changed path is a release's notes, as
+    the repository profile names them on the fetched `main` with `git show origin/main:.agents/REPOSITORY.md` and never
+    in the job's own copy, is never this tier either. It takes the `code` tier with one primary pass and no supplemental
+    pass, run as [references/review-routes.md](review-routes.md) says for it. The guard rule below and the `sign-off`
+    tier win over this admission, and a change with any other changed path takes the tier its parts give. A refusal from the gate at deliver withdraws this tier:
     the change returns to this section at the `code` tier before the pull request opens. Where the gate judges
     changed lines it admits a **setting-only seat change**, the one change to a shared file that stays at this tier. A
     seat change is setting-only when each changed seat file differs only in model, effort or turn-limit lines of its
@@ -113,7 +117,7 @@ This file is part of the `resume` skill: a section number or quoted heading in i
 - A guard keeps the heaviest tier in both directions. The rule covers a guard, which is a hook, a permission rule or a
   ruleset that refuses an action, a gate a guard runs, and its classifier, with every surface in the Surfaces table's
   `sign-off` row: a change to any of them is `sign-off` tier whether it loosens or tightens and whatever the two
-  answers or the gate's exit give, so a one-line change there is `sign-off` tier. The manifest is in this rule by
+  answers or the gate's exit give, so a one-line change there is `sign-off` tier, except that adding or removing a case an accident-catcher reads, where it guards none of the harms the first standing security guarantee in `AGENTS.md` keeps strict, takes the `code` tier. The manifest is in this rule by
   what an entry names: adding or removing the entry of a guard, a gate, a classifier or a hook configuration is a
   change to that guard, while a hash line re-recorded for a file the same change edits takes that file's tier;
   [shared-files](../../shared-files/SKILL.md#canonical-recording) owns recording. A guard that has no file, a ruleset or other
@@ -126,29 +130,66 @@ This file is part of the `resume` skill: a section number or quoted heading in i
   and save its reply there. The seat owns bounded location lookups.
 - Under `## Merge Danger`, the pull request body records both answers and why: a line beginning `Undo:` that reads
   `easy` or `hard` with one sentence of reason, a line beginning `Reach:` that reads `narrow` or `wide` with one
-  sentence of reason, and one sentence more where the gate's exit or the guard rule set the tier. For a mixed change
+  sentence of reason, and one sentence more where the gate's exit, the guard rule or the release-notes one-pass
+  admission set the tier. For a mixed change
   the two lines give the answers of the part that set the tier, each reason names that part, and one sentence more
   says what the other parts take; where two parts take the same heaviest tier, either is the part named. An external
   review not requested, on tier grounds or because the add-on is off, is neither `UNAVAILABLE` nor a clean review.
+- **Finding bar.** A finding names a concrete wrong action, a wrong result or a broken written rule that the change
+  causes; a candidate that names none of them is false. A summary that only explains, and links the manual that owns the
+  rule it summarizes, is no finding for leaving out an edge-case precondition that manual holds, unless it contradicts
+  the manual or makes a false safety or compatibility promise. An instruction that tells its reader what to do is no
+  such summary: an omission there is a finding when it causes a concrete wrong action or breaks a written rule.
+  A finding that asks the change to support or recover from a record shape the changed code never writes itself, such
+  as a damaged or half-written older record, is work beyond the card unless the card or the local coding standards
+  name that shape; a finding that such a record is accepted as valid is a true finding.
 - **Repair.** For paired dispatches, wait for the `cross-review` barrier before settling findings. Deduplicate and prove or refute
-  the findings. Fix each true finding by the cheapest valid fix it names. A true finding whose every fix costs more than it is worth goes to the owner as a plain-language decision, and the owner may set it aside as deferred; a finding is dismissed,
-  with a reason, only when it is false. Then one repair pass, by the same reviewer with its context intact or by the
-  session. That pass is given the last reviewed commit, the repair's head commit and the behaviours the repair can
-  affect, and judges the repair against those, never the whole job afresh. No further pass when a repair adds no
-  factual claim;
-  no third full review follows the paired initial passes. Record the review in the pull request body's review line, in the format the Review section of
-  [the pull request template](../../../../.github/pull_request_template.md) specifies.
-- **Repair stop.** When two repair-and-re-review cycles still produce true findings, new or repeated, judge them. Where most of those
-  two cycles' true findings land on code, tests or a refusal the job added that the card's acceptance criteria do
-  not name, and the smallest design without it still meets every acceptance criterion and keeps every required test and
-  constraint, stop repairing, since more rounds build what the card never asked for: bring the owner that design,
-  what it gives up and a recommendation. The job builds the owner's pick, and findings it removes are settled by
-  removal. Otherwise, and for every finding that remains, if each is bounded and verifiable, run one more round
-  that fixes all of them; bring the owner the choice, with a recommendation, only when a finding needs an unsettled
-  design, owner judgment or evidence that cannot be bounded. After that round this bullet alone settles findings:
-  fix each further true finding by the same repair and scoped re-check without asking, and bring the owner the
-  choice only for one that would change the card's outcome, product meaning or a trade-off it rests on, such as one
-  whose every fix costs more than it is worth. Findings are never ignored.
+  the findings. In a repository other than the canonical one the manifest names, a true finding whose only fix changes
+  a shared file's released bytes, never a seat value the seat settings file names or `AGENTS.md` outside its shared
+  region, is filed in the canonical repository where the session can file it, as `to-tickets` step 6 says for a card
+  for another repository, or matched to an open card there that already holds it, and what the session writes there
+  describes the released file's defect alone, with nothing of this repository's own, such as a secret, a log or a
+  private detail. The finding is an upstream finding where that card is on the canonical repository's board, a receipt
+  of `check` at the final head that names no `--target` other than `.` reads `tree=clean` and reports the drift category
+  healthy, and nothing else the pull request changes causes the finding or relies on what it breaks. It is never an
+  upstream finding where the file, merged at the final head, would harm this repository under the settings in force when
+  it merges, with no further fault, such as by exposing its secrets, bypassing its checks or refusing its valid
+  delivery; where the head moves after the review, the session judges this again at the final head before pushing it. An
+  upstream finding is settled and holds no merge: the Review findings block names its card's link, no count of the
+  review line includes it, and **Not done** does not name it; any other such finding is named under **Not done** and
+  goes to the owner as a plain-language decision, and the owner may set it aside as deferred. Fix each other true
+  finding by the cheapest valid fix it names. A wording finding is fixed by shortening the claim and linking the rule's
+  owning home, never by adding inline caveats, and a claim whose wording still fails after two fixes is simplified,
+  never patched again. A wrong fact, or text that must match another record exactly, is corrected against its source. A
+  true finding whose every fix costs more than it is worth goes to the owner as a plain-language decision, and the owner
+  may set it aside as deferred; a finding is dismissed, with a reason, only when it is false or when the first standing
+  security guarantee in `AGENTS.md` calls it a known limit of an accident-catcher. A repair pass by a reviewer seat, the
+  same reviewer with its context intact where it can be reached, runs for a repair that adds behaviour no test covers,
+  changes a guard the guard rule above names or a surface in the Surfaces table's `security review` row, or edits a
+  release decision bullet that publication makes immutable, and for no other repair; a passing test or a checked source
+  never settles such a repair without that pass. That pass is given the last reviewed commit, the repair's head commit
+  and the behaviours the repair can affect, and judges the repair against those, never the whole job afresh; no third
+  full review follows the paired initial passes. The session settles every other repair itself against its source or a
+  passing test: a wording fix that cuts and links, a factual correction it checks against the source, and a code fix a
+  test proves. It records each settlement in the pull request body's Review findings block, naming the source or test
+  and the head it checked. That record covers that head, once every repair up to it is settled and any reviewer pass one
+  needs has run, wherever a rule reads the commit a review covered, a `Reviewed commit:` line included; it is no seat
+  verdict and adds no round. Record the review in the pull request body's review line, in the format the Review section
+  of [the pull request template](../../../../.github/pull_request_template.md) specifies.
+- **Repair stop.** At most two repair passes by a reviewer seat run without the owner; the external review add-on's
+  attempts are no such pass and follow its own skill. When the second still leaves true findings, new or repeated, no
+  further automated pass runs: judge them. Where most of those two passes' true findings land on code, tests or a
+  refusal the job added that the card's acceptance criteria do not name, and the smallest design without it still meets
+  every acceptance criterion and keeps every required test and constraint, stop repairing, since more rounds build what
+  the card never asked for: bring the owner that design, what it gives up and a recommendation. The job builds the
+  owner's pick, and findings it removes are settled by removal; where the removal is a repair **Repair** sends to a
+  reviewer seat, it stays unsettled until a re-check the owner directs has run. Otherwise the session settles a
+  remaining finding itself as **Repair** says, or simplifies its claim by cutting it and linking its owning rule, only
+  where the result needs no repair pass by a reviewer seat. Every other remaining finding goes to the owner unsettled,
+  as a choice with a recommendation, and so does one that needs an unsettled design, owner judgment or evidence that
+  cannot be bounded, or that would change the card's outcome, product meaning or a trade-off it rests on. **Repair**
+  settles an upstream finding at any round. Findings are never ignored, and one the first standing security guarantee in
+  `AGENTS.md` calls a known limit of an accident-catcher is settled by its dismissal at any round, never by a repair.
 - **Release update in an adopting repository.** Read [references/release-update.md](release-update.md) whole
   before planning, choosing the tier of, or reviewing a release update in an adopting repository.
 
@@ -228,7 +269,7 @@ the two differ, `.github/pull_request_template.md` wins: it decides which sectio
 order, their labels, which of them sit in a collapsed section, when the Summary carries a picture and the writing rules
 its comments give, and the skill decides the rest of how the Summary, Evidence and Merge Danger sections are written.
 The body therefore keeps the lines the skill lacks: the review line, the receipts as `node scripts/run-log.mjs` wrote
-them, **Not done** and the `Closes #<issue>` line. It records the two answers of section 6 once, as the `Undo:` and
+them (the indented `reasons:` line under a receipt stays in the run log; never paste it), **Not done** and the `Closes #<issue>` line. It records the two answers of section 6 once, as the `Undo:` and
 `Reach:` lines under `## Merge Danger`, answered by section 6's definitions, and never again under the skill's own
 labels, Door and Blast Radius. A pull request a scheduled routine opens is written with the skill under this same rule,
 with the `## Pull request body` section of that routine's manual standing where the template stands.

@@ -14,7 +14,8 @@
 // version verifies, drift included except for the one-argument cleanup `<pull-request-number>`. That cleanup only clears a
 // retained watch record and opens no watch, drifted or not: exit 0 once it cleared one, 1 when none was found.
 // Exit 2 on a bad argument, before any external read. The reason is always the last line of output.
-// The watch uses the probe-free `runGh`, so a `gh` failure makes no further read.
+// A pull request watch reads through the probe-free `startGh`, awaiting each read so timers and other processes keep
+// running meanwhile; a `gh` failure, or a stop during a read, makes no further read.
 // Run: node scripts/merge-watch.mjs <pull-request-number>
 //      node scripts/merge-watch.mjs --draft job/<issue>
 
@@ -23,7 +24,7 @@ import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
 import { treeSettings } from './lib/runtimes.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { runGh } from './lib/gh-exec.mjs';
+import { runGh, startGh } from './lib/gh-exec.mjs';
 import { clearRetainedWatch, openEventRoute, spawnTree, watchDraft, watchMerge } from './lib/merge-watch.mjs';
 import { LINEAR_IDENTIFIER } from './lib/tracker.mjs';
 import { verifyJobPin, watchDriftAllowed } from './lib/workflow-pin.mjs';
@@ -52,7 +53,8 @@ function deliveryForm(args) {
 const isJobBranch = (head) => head.startsWith('job/') && (/^[1-9]\d*$/.test(head.slice(4)) || LINEAR_IDENTIFIER.test(head.slice(4)));
 
 // Opens the event route, watches the pull request on it and closes it on every way out, `untilSignal` included, whose
-// promise resolves with a signal name or a delivery stop message. Prints the gh call count on the error stream, then the reason.
+// promise resolves with a signal name or a delivery stop message; once stopped, the watch's next read is refused, so a
+// read in flight at the stop is its last. Prints the gh call count on the error stream, then the reason.
 async function watchPullRequest(pr, { output, ghExec, now, openRoute, untilSignal,
   stateDir = /** @type {string | undefined} */ (undefined),
   coordinated = /** @type {import('./lib/merge-watch.mjs').CoordinatedWatch | undefined} */ (undefined),
@@ -89,7 +91,8 @@ async function watchPullRequest(pr, { output, ghExec, now, openRoute, untilSigna
       return next;
     };
     try {
-      result = signal !== undefined ? await stopped : await Promise.race([stopped, watchMerge({ pr, ghExec: countedGh, now, nextWake, coordinated })]);
+      const watchRead = (ghArgs) => signal !== undefined ? Promise.reject(new Error('the merge watch has stopped')) : countedGh(ghArgs);
+      result = signal !== undefined ? await stopped : await Promise.race([stopped, watchMerge({ pr, ghExec: watchRead, now, nextWake, coordinated })]);
     } finally {
       phase = 'stop';
       try {
@@ -108,10 +111,12 @@ async function watchPullRequest(pr, { output, ghExec, now, openRoute, untilSigna
 export async function main(args = process.argv.slice(2), dependencies = {}) {
   const output = dependencies.output ?? console;
   const ghExec = dependencies.ghExec ?? runGh;
+  // The pull request watch's own read, which must not block the process while GitHub answers.
+  const ghRead = dependencies.ghRead ?? dependencies.ghExec ?? startGh;
   if (args.length === 1 && /^[1-9]\d*$/.test(args[0])) {
     return watchPullRequest(args[0], {
       output,
-      ghExec,
+      ghExec: ghRead,
       now: dependencies.now ?? Date.now,
       openRoute: dependencies.openRoute,
       untilSignal: dependencies.untilSignal ?? (() => new Promise(() => {})),
@@ -142,7 +147,7 @@ export async function main(args = process.argv.slice(2), dependencies = {}) {
         }
         throw error;
       });
-      return await coordinator.runDelivery(delivery, { ...dependencies, output, ghExec, watch: dependencies.watch ?? watchPullRequest });
+      return await coordinator.runDelivery(delivery, { ...dependencies, output, ghExec, ghRead, watch: dependencies.watch ?? watchPullRequest });
     } catch (error) {
       output.log(error instanceof Error ? error.message : String(error));
       return 1;

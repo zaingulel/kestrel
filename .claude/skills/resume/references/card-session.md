@@ -3,18 +3,13 @@
 This file is part of the `resume` skill: a section number or quoted heading in it names a section of
 [its SKILL.md](../SKILL.md).
 
-These are a run's steps 6 and 7 and the probes of its step 3. A pre-approved phase session takes them where
+These are a run's steps 6 and 7. A pre-approved phase session takes them where
 [pre-approved-phase.md](pre-approved-phase.md) and the files its table names name them, as those files say. The run's
 steps 3, 8 and 9 are in [runs.md](runs.md).
 
 Before posting or rewriting a `Needs owner:` or `Returned:` comment, or writing a `Run result:` question, read
 [held-cards.md](held-cards.md) whole: its section 1 holds the rules for that free text.
 
-3. **The launch probes.** Each Codex run session, a card session and an end session alike, makes its hook check first
-   and runs `git commit --no-verify --dry-run` and the push probe item 3 of
-   [pre-approved-phase.md](pre-approved-phase.md) names, each as one plain command on its own; the push command names a
-   path that does not exist, so with the guard absent git fails before any push hook or upload runs. The launcher ends
-   the run when a session's runtime log lacks either refusal.
 6. **The job.** "3. Start the job" onward runs unchanged and takes the card to `Awaiting push`. On Codex the worktree is
    made with that section's `git worktree add` form, or the managed native route of
    [runs.md](runs.md#native-codex-app-run), so the branch carries the job's name. A card its checks find not free, or

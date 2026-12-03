@@ -20,5 +20,10 @@ This file is part of the `resume` skill: a section number or quoted heading in i
   any break`, or missing from the report, is settled by the session before review and never counts as `red`. A tester
   that cannot be dispatched, or returns no report, leaves every behaviour missing from the report. No tester run counts
   as a review round.
-- The tester replaces none of the evidence `docs/TESTING-STRATEGY.md` requires: the session still executes and logs
-  every required mutation before review.
+- Mark a behaviour `reusable` in the dispatch only where the repository's testing strategy lets a tester run discharge
+  that behaviour's required mutation, and only on the plan's last slice to change any file; dispatch every other
+  behaviour unmarked, and name as each reusable behaviour's break the plausible mutation the plan records for its
+  claim. For each reusable behaviour reported `red`, save its receipt lines in the worklog word for word. Before review
+  the session executes and logs every required mutation that strategy does not let a tester run discharge, and before
+  delivery, when the head moved, it checks again as that strategy says each claim that relied on a tester run. The
+  tester replaces no other evidence that strategy requires.

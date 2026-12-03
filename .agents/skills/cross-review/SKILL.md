@@ -32,7 +32,8 @@ settings unchanged, except a model the owner's instruction names for the seat, a
 under "Model defaults". The supplemental seat reads
 only the primary charter body; its own metadata remains authoritative.
 
-For a single-runtime repository, a cloud build, declined authorization or primary-provider unavailability, follow
+For a single-runtime repository, a cloud build, declined authorization, primary-provider unavailability or a change of
+release notes alone that `resume` gives one primary pass, follow
 `resume`'s [review routes](../resume/references/review-routes.md) or
 [cloud route](../resume/references/cloud-build.md). Those routes run one primary and no supplemental pass. Keep the
 document tier, plan review in section 4, `security-reviewer` and external review on their existing routes.
@@ -83,6 +84,10 @@ claude -p --agent <seat> --permission-mode plan --output-format json \
   "Review frozen base <base> and head <head> for issue #<issue>. Use the frozen card/comments snapshot at <out>/card.md instead of live issue reads. Still running or already scheduled, so in hand and outside your findings: <pending>. Both reviewers hold the same list of findings earlier passes raised and how each was settled, at <out>/settled.md; it holds no finding of this pass, and you raise a settled finding again only on evidence that changed after its settlement. Inspect only this frozen code and requirements. Do not read peer output folders or peer findings, including <peer-out>. Take no output path and return the JSON review object as your final message followed by the charter completion line." > <seat-out>/result.json
 ```
 
+### Optional Antigravity supplemental pass (both routes)
+
+Where `.agents/factory-settings.json` holds `"supplementalReviewer": { "runtime": "antigravity" }`, follow [the Antigravity supplemental route](../resume/references/review-routes.md#optional-antigravity-supplemental-review) on both Claude-built and Codex-built jobs.
+
 Read-only is not instruction isolation: each reviewer reads the checkout's `AGENTS.md`, rules and skills as its
 charter directs. Its prompt explicitly forbids peer outputs and findings, and supplies no earlier pass's conclusions
 except the settled list. That list keeps a pass independent: both seats receive the same one, and it holds only
@@ -125,13 +130,11 @@ request body's collapsed Review findings block.
 
 ## 2. Settle the findings
 
-After the barrier and validation, reread the **Repair** and **Repair stop** bullets of `resume`'s
-[review reference](../resume/references/review-and-push.md) before judging or repairing any finding. Then record each
-completed seat's verdict and findings, deduplicate overlapping findings, and prove or refute each candidate. Fix each true finding by its cheapest valid fix, take a true finding whose every fix
-costs more than it is worth to the owner, who may set it aside as deferred, and dismiss a finding with a reason only
-when it is false. A finding whose remedy rewrites the writer's design is a scope question for the owner, not a fix.
-Use `resume`'s repair pass, with no third full review.
-No further pass runs when a repair adds no factual claim. The pull request template owns review counts; `resume`'s [review routes](../resume/references/review-routes.md) own declarations.
+After the barrier and validation, reread the **Finding bar**, **Repair** and **Repair stop** bullets of `resume`'s
+[review reference](../resume/references/review-and-push.md) before judging or repairing any finding; they are the one
+home of the finding bar and the repair rules. Then record each completed seat's verdict and findings, deduplicate
+overlapping findings, and settle each finding as those bullets say. A finding whose remedy rewrites the writer's design
+is a scope question for the owner, not a fix. The pull request template owns review counts; `resume`'s [review routes](../resume/references/review-routes.md) own declarations.
 
 **Focused follow-up.** After both full reviews validate on the same frozen inputs, ask at most one of those
 configured seats one question if a specific source check or bounded probe can settle a material open question.
@@ -142,8 +145,8 @@ Keep the peer's verdict and findings private to preserve review independence.
 Require successful exit, the charter's focused JSON and the literal closing line
 `focused follow-up delivered in full`. For Codex, also require the named completion receipt in the private launcher
 events and [verify the native result](../resume/references/codex.md#verify-the-native-result). An incomplete or
-unavailable follow-up leaves the question open. This attempt adds no review round. Repairs still follow the scoped
-repair pass.
+unavailable follow-up leaves the question open. This attempt adds no review round. Repairs still settle as **Repair**
+says.
 
 ## 3. Quote the price
 

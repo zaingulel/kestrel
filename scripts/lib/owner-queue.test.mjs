@@ -22,7 +22,7 @@ import { gitEnvironment } from './factory-sync.mjs';
 function copyOwnerQueueToolkit(config = GITHUB_TEST_CONFIG) {
   const copied = copyToolkit(config);
   for (const file of [
-    'pre-approved-run.mjs', 'closeout-cleanup.mjs', 'run-folder.mjs', 'coordinator.mjs',
+    'pre-approved-run.mjs', 'closeout-cleanup.mjs', 'run-folder.mjs', 'coordinator.mjs', 'home-project.mjs',
     'cap-lock.mjs', 'merge-watch.mjs', 'owner-menu.mjs', 'checkout-context.mjs',
   ]) {
     copyFileSync(new URL(`./${file}`, import.meta.url), copied.script(`lib/${file}`));
@@ -2664,6 +2664,28 @@ test('929 reads the saved coordinator choice from fetched main', (t) => {
   assert.doesNotMatch(corrupt.unread, /corrupt-contents-marker/);
 });
 
+test('1211 the saved Antigravity coordinator choice is read from fetched main with Antigravity among the runtimes it may open', (t) => {
+  const copied = copyOwnerQueueToolkit();
+  t.after(() => copied.cleanup());
+  const wire = wireRepository(t, copied);
+  const settings = '.agents/factory-settings.json';
+  mkdirSync(dirname(join(copied.root, settings)), { recursive: true });
+  const textFor = (runtime, runtimes) => JSON.stringify({ version: 1, herdr: true, coordinator: { runtime }, runtimes });
+  const readWith = (text) => {
+    writeFileSync(join(copied.root, settings), text);
+    realGit(copied.root, 'add', '--', settings);
+    realGit(copied.root, 'commit', '-qm', 'Seed main settings');
+    realGit(copied.root, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+    const read = wire.reader();
+    assert.equal(read.status, 0, read.stdout + read.stderr);
+    return JSON.parse(read.stdout).board.coordinator;
+  };
+
+  assert.deepEqual(readWith(textFor('antigravity', ['claude', 'codex'])), { runtime: 'antigravity', installed: ['claude', 'codex', 'antigravity'] });
+  assert.deepEqual(readWith(textFor('antigravity', ['codex'])), { runtime: 'antigravity', installed: ['codex', 'antigravity'] });
+  assert.deepEqual(readWith(textFor('codex', ['claude', 'codex'])), { runtime: 'codex', installed: ['claude', 'codex'] }, 'a Codex choice offers no Antigravity');
+});
+
 test('ANTI-REGRESSION: retired lead evidence grants no queue authority', { skip: OWNED_HISTORY_SKIP }, (t) => {
   const wire = wireRepository(t);
   const refreshed = wire.queue('refresh');
@@ -3244,7 +3266,7 @@ const WHEN_NEEDED_AT_PARENT = mergeGit({ parentText: levelText('when-needed'), f
 // `alter` is `[query, change]`: the reply to each gh call whose query holds `query` is parsed and its repository edited by
 // `change` before the report reads it.
 /**
- * @typedef {[string, (repository: Record<string, any>) => void]} Alter
+ * @typedef {[string, (repository: Record<string, any>) => void]} Alter any because a typed repository fails tsc where `nodes.at(-1)` is read (TS2532 'possibly undefined' at the closing-card edit, TS2345 at `lastEvent`) and `timelineItems.nodes` is both set to null and read (TS18047), without changing the assertions
  * @typedef {{ nodes: unknown[], comments?: unknown[], labels?: unknown[], events?: unknown[], fail?: string, shots?: Record<string, () => unknown>,
  *   tracker?: string, git?: (args: string[]) => string, alter?: Alter }} ReportOptions
  * @param {ReportOptions} options
@@ -3739,7 +3761,7 @@ test('a report names why it cannot read its card, or refuses a pull request anot
   const closing = (numbers) => alter((repository) => {
     repository.object.associatedPullRequests.nodes.at(-1).closingIssuesReferences.nodes = numbers.map((number) => ({ number }));
   });
-  /** @type {(change: (issue: Record<string, any>) => void) => Alter} */
+  /** @type {(change: (issue: Record<string, any>) => void) => Alter} any because `labels` must be required for `issue.labels.pageInfo` (TS18048 if optional) yet optional for `delete issue.labels` (TS2790 if required) */
   const labelsOf = (change) => ['comments(first: 100)', (repository) => change(repository.issue)];
   const nodes = associated(ON_SCREEN_BODY, ON_SCREEN_HTML);
   const cardReads = (calls) => calls.some((args) => args.some((arg) => arg.includes('comments(first: 100)')));
@@ -3829,7 +3851,7 @@ test('a label event at or before the merge counts as it stands', async () => {
 
 test('a label history since the merge that cannot all be read leaves the outcome unread, guessing no label', async () => {
   const unread = { outcome: 'unread', cause: `card ${MERGED_CARD}'s label history since the merge cannot all be read` };
-  /** @type {(change: (event: Record<string, any>) => void) => Alter} */
+  /** @type {(change: (event: Record<string, unknown>) => void) => Alter} */
   const lastEvent = (change) => timeline((repository) => change(repository.issue.timelineItems.nodes.at(-1)));
   const rows = [
     ['another repository\'s id', { alter: timeline((repository) => { repository.id = 'R_other'; }) }],
@@ -3867,7 +3889,7 @@ const heldReview = () => {
 const reviewAnswer = (head = H7, names = ['body.md', 'screenshot-1.png']) => `Owner answer: job/7 at ${head} ${ids(7, head, names)}: yes`;
 /**
  * @param {Model} model
- * @param {{ login?: string | null, tracker?: string, change?: (reply: Record<string, any>, args: string[]) => void, fail?: (args: string[]) => boolean }} [options]
+ * @param {{ login?: string | null, tracker?: string, change?: (reply: { data?: { viewer?: { login: unknown } } }, args: string[]) => void, fail?: (args: string[]) => boolean }} [options]
  */
 const readNotifications = (model, { login = 'owner', tracker = 'github', change, fail } = {}) => {
   const { exec } = actExec(model);

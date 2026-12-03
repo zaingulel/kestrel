@@ -61,7 +61,7 @@ This file is part of the `resume` skill: a section number or quoted heading in i
 
 A job a pre-approved run parked comes back in a session the owner starts, by `claude --resume <session id>` on
 Claude Code or by picking the held card; a sidebar card session, which stays open, takes the owner's answer as
-[pre-approved-sidebar.md](pre-approved-sidebar.md) gives. That session first runs the hook check under "Before intake", any other result than the guard's refusal refusing delivery, then confirms with `pwd` that it is in the job's worktree, entering it if not, and shows any screenshot then. Before anything else, it reads the card's `Needs owner:` or `Returned:` comment with the command this file's section 1 names and goes on only where
+[pre-approved-sidebar.md](pre-approved-sidebar.md) gives. That session first confirms with `pwd` that it is in the job's worktree, entering it if not, and shows any screenshot then. Before anything else, it reads the card's `Needs owner:` or `Returned:` comment with the command this file's section 1 names and goes on only where
 the comment's account is its own, its `Job:` is exactly `job/<card>` and its machine is this one; anything else is
 reported, the card stays held and nothing starts here, no claim included. A new session on the ordinary return route then finds the worktree with
 `git worktree list`, enters it rather than creating one, and posts a new claim. It rewrites the comment to begin

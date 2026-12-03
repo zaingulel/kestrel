@@ -84,14 +84,15 @@ export function startedReadFailure(err, command) {
 
 const execFileStarted = promisify(execFile);
 
-// `runGh` as a started read: the same command, timeout and read limit, without blocking the caller, so
-// several reads can be in flight at once. The child's input is left as `execFile` opens it: no gh call
-// here reads input.
-async function startGh(args) {
+// `runGh` as a started read: the same command, environment, timeout and read limit, without blocking the
+// caller, so several reads can be in flight at once and timers and other child processes keep running
+// while one is. The child's input is left as `execFile` opens it: no gh call here reads input.
+export async function startGh(args, env = process.env) {
   const [command, ...prefix] = ghArgvPrefix();
   try {
     const { stdout } = await execFileStarted(command, [...prefix, ...args], {
       encoding: 'utf8',
+      env,
       timeout: GH_TIMEOUT_MS,
       maxBuffer: GH_MAX_OUTPUT_BYTES,
     });

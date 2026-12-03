@@ -6,7 +6,8 @@
 // root checkout, matched nothing under `-- src`, and exited 0 IN SILENCE — passing on exactly the
 // change it exists to check. Root now comes from `git rev-parse --show-toplevel`, with
 // CLAUDE_PROJECT_DIR kept only as the fallback for a run with no work tree under it.
-// These tests run both REAL hooks (read fresh off disk) in scratch git repositories. They preserve
+// These tests run both REAL hooks, copied fresh off disk into a scratch checkout apart from this one (a
+// home's marker beside them would redirect the root), in scratch git repositories. They preserve
 // the runtime-specific root adapters, then distinguish inapplicable, unavailable, clean, and
 // completed-with-findings lint outcomes at the shell boundary. The product gate at
 // scripts/gates/stop is synthetic here and remains independently observable with or without
@@ -18,10 +19,10 @@
 //
 // Run: node --test scripts/lib/   (or `npm run test:scripts`)
 
-import { test } from 'node:test';
+import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve, delimiter } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -36,9 +37,18 @@ const SHELL = posixShell();
 const NO_SHELL = 'a POSIX shell is required: install Git for Windows';
 // Each hook with the program that launches it: Codex on native Windows runs hook commands in
 // PowerShell, so its Stop hook is the Node launcher, which must reproduce the `.sh` outcome exactly.
-const CLAUDE_HOOK = { launcher: SHELL, script: resolve(ROOT, '.claude/hooks/verify-green.sh') };
-const CODEX_HOOK = { launcher: SHELL, script: resolve(ROOT, '.codex/hooks/verify-green.sh') };
-const CODEX_LAUNCHER = { launcher: process.execPath, script: resolve(ROOT, '.codex/hooks/verify-green.mjs') };
+// The hooks run from a scratch hook checkout holding no home marker, so a home's marker never redirects them.
+const HOOK_CHECKOUT = mkdtempSync(join(realpathSync(tmpdir()), 'verify-green-hooks-'));
+after(() => rmSync(HOOK_CHECKOUT, { recursive: true, force: true }));
+const hookIn = (launcher, path) => ({ launcher, path, script: join(HOOK_CHECKOUT, path) });
+const CLAUDE_HOOK = hookIn(SHELL, '.claude/hooks/verify-green.sh');
+const CODEX_HOOK = hookIn(SHELL, '.codex/hooks/verify-green.sh');
+const CODEX_LAUNCHER = hookIn(process.execPath, '.codex/hooks/verify-green.mjs');
+for (const file of [CLAUDE_HOOK.path, CODEX_HOOK.path, CODEX_LAUNCHER.path, 'scripts/run-log.mjs', 'scripts/lib/run-folder.mjs', 'scripts/lib/posix-shell.mjs']) {
+  if (!existsSync(join(ROOT, file))) continue;
+  mkdirSync(dirname(join(HOOK_CHECKOUT, file)), { recursive: true });
+  copyFileSync(join(ROOT, file), join(HOOK_CHECKOUT, file));
+}
 const HOOKS = [
   ...(PRESENT.includes('claude') ? [CLAUDE_HOOK] : []),
   ...(PRESENT.includes('codex') ? [CODEX_HOOK, CODEX_LAUNCHER] : []),
@@ -452,4 +462,137 @@ test('ANTI-REGRESSION: Stop reuses matching lint evidence and retains every fall
       }));
     }
   }
+});
+
+// A hook checkout that sits apart from the shell's repository: the hook files are copied under it and the
+// shell stands in another repository whose gate prints its own word. The word printed shows which root ran.
+const SH_HOOKS = HOOKS.filter((hook) => hook.script.endsWith('.sh'));
+const WORD_GATE = (word) => `#!/bin/sh\necho "${word}" >&2\n`;
+
+function makeHookCheckout(scratch, hook) {
+  const checkout = join(scratch, 'hook-checkout');
+  const script = join(checkout, hook.path);
+  mkdirSync(dirname(script), { recursive: true });
+  copyFileSync(hook.script, script);
+  mkdirSync(join(checkout, 'scripts', 'lib'), { recursive: true });
+  for (const file of ['scripts/run-log.mjs', 'scripts/lib/run-folder.mjs', 'scripts/lib/posix-shell.mjs']) {
+    copyFileSync(join(ROOT, file), join(checkout, file));
+  }
+  writeStopGate(checkout, WORD_GATE('hook-checkout-gate-word'));
+  return { checkout, hook: { launcher: hook.launcher, script } };
+}
+
+test("Stop gate: with no home marker, a shell in another repository keeps today's root", () => {
+  withScratchRoot((scratch) => {
+    const other = initRootRepo(scratch);
+    writeStopGate(other, WORD_GATE('other-repository-gate-word'));
+    for (const source of SH_HOOKS) {
+      const { checkout, hook } = makeHookCheckout(scratch, source);
+      const r = runHook(hook, other, checkout);
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stderr, /other-repository-gate-word/);
+      assert.doesNotMatch(r.stderr, /hook-checkout-gate-word/);
+      rmSync(checkout, { recursive: true, force: true });
+    }
+  });
+});
+
+test('Stop gate: a marker under a linked .agents folder is not a home', { skip: process.platform === 'win32' && 'symbolic links need a privilege on Windows' }, () => {
+  withScratchRoot((scratch) => {
+    const other = initRootRepo(scratch);
+    writeStopGate(other, WORD_GATE('other-repository-gate-word'));
+    for (const source of SH_HOOKS) {
+      const { checkout, hook } = makeHookCheckout(scratch, source);
+      const target = join(scratch, 'linked-agents');
+      mkdirSync(target, { recursive: true });
+      writeFileSync(join(target, 'home-projects.json'), '{}');
+      symlinkSync(target, join(checkout, '.agents'), 'dir');
+      const r = runHook(hook, other, checkout);
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stderr, /other-repository-gate-word/);
+      assert.doesNotMatch(r.stderr, /hook-checkout-gate-word/);
+      rmSync(checkout, { recursive: true, force: true });
+      rmSync(target, { recursive: true, force: true });
+    }
+  });
+});
+
+// A home: the hook's own checkout also holds `.agents/home-projects.json` as a regular file, so under
+// it the turn-end root is that operating root, except in a linked worktree of the home, which keeps its own top level.
+function makeHome(scratch, source) {
+  const made = makeHookCheckout(scratch, source);
+  mkdirSync(join(made.checkout, '.agents'), { recursive: true });
+  writeFileSync(join(made.checkout, '.agents', 'home-projects.json'), JSON.stringify({ projects: [] }));
+  return made;
+}
+
+test("Stop gate: in a home, a shell standing in a project's clone runs only the home's gate", () => {
+  withScratchRoot((scratch) => {
+    const project = initRootRepo(scratch);
+    writeStopGate(project, WORD_GATE('project-gate-word'));
+    for (const source of SH_HOOKS) {
+      const { checkout, hook } = makeHome(scratch, source);
+      const r = runHook(hook, project, checkout);
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stderr, /hook-checkout-gate-word/);
+      assert.doesNotMatch(r.stderr, /project-gate-word/);
+      rmSync(checkout, { recursive: true, force: true });
+    }
+  });
+});
+
+test("Stop gate: in a home, a shell in a linked worktree of the home runs that worktree's gate", () => {
+  withScratchRoot((scratch) => {
+    for (const source of SH_HOOKS) {
+      const { checkout, hook } = makeHome(scratch, source);
+      git(checkout, ['init', '-q', '-b', 'main']);
+      git(checkout, ['add', '-A']);
+      git(checkout, ['-c', 'user.email=test@test.dev', '-c', 'user.name=Test', 'commit', '-q', '-m', 'base']);
+      const worktree = join(scratch, 'home-worktree');
+      git(checkout, ['worktree', 'add', '-q', worktree, '-b', 'job']);
+      writeStopGate(worktree, WORD_GATE('worktree-gate-word'));
+      const r = runHook(hook, worktree, checkout);
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stderr, /worktree-gate-word/);
+      assert.doesNotMatch(r.stderr, /hook-checkout-gate-word/);
+      rmSync(worktree, { recursive: true, force: true });
+      rmSync(checkout, { recursive: true, force: true });
+    }
+  });
+});
+
+test("Stop gate: in a home, a shell outside any repository runs the home's gate", { skip: without('codex') }, () => {
+  withScratchRoot((scratch) => {
+    const outside = join(scratch, 'outside');
+    mkdirSync(outside);
+    const { hook } = makeHome(scratch, CODEX_HOOK);
+    const r = runHook(hook, outside, outside);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stderr, /hook-checkout-gate-word/);
+  });
+});
+
+test('Stop gate: a hook pinned at a sixty-four-character commit anchors the home at the checkout owning the store', { skip: without('claude') }, () => {
+  withScratchRoot((scratch) => {
+    const stop = JSON.parse(readFileSync(resolve(ROOT, '.claude/settings.json'), 'utf8')).hooks.Stop[0].hooks[0].command;
+    const project = initRootRepo(scratch);
+    writeStopGate(project, WORD_GATE('project-gate-word'));
+    const { checkout } = makeHome(scratch, CLAUDE_HOOK);
+    git(checkout, ['init', '-q', '-b', 'main']);
+    const pin = join(checkout, '.git', 'fabraik-workflow', 'a'.repeat(64));
+    mkdirSync(join(pin, '.claude', 'hooks'), { recursive: true });
+    mkdirSync(join(pin, 'scripts', 'lib'), { recursive: true });
+    copyFileSync(CLAUDE_HOOK.script, join(pin, '.claude', 'hooks', 'verify-green.sh'));
+    for (const file of ['scripts/run-log.mjs', 'scripts/lib/run-folder.mjs']) copyFileSync(join(ROOT, file), join(pin, file));
+    assert.ok(SHELL, NO_SHELL);
+    const result = spawnSync(SHELL, ['-c', stop], {
+      cwd: project,
+      encoding: 'utf8',
+      input: '{}',
+      env: { ...process.env, CLAUDE_PROJECT_DIR: project, FABRAIK_WORKFLOW_ROOT: pin },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stderr, /hook-checkout-gate-word/);
+    assert.doesNotMatch(result.stderr, /project-gate-word/);
+  });
 });

@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { ContainedReadError, containedEntry, readAppRunConnection, readContainedEntry } from './checkout-context.mjs';
 import { ghExecutable, gitExecutable } from './posix-shell.mjs';
-import { LOCAL_HERDR_TERMINAL } from './runtimes.mjs';
+import { coordinatorRuntimesOf, LOCAL_HERDR_TERMINAL } from './runtimes.mjs';
 import { CODEX_HERDR_UNAVAILABLE } from './unsafe-git.mjs';
 
 /** @type {(options: { sessionCwd, payload, env?, operatingRoot }) => ReturnType<typeof readAppRunConnection>} */
@@ -334,7 +334,7 @@ async function checkedNativeJob(terminal, payload, root, env, validCwd, cwdProbl
 
 /** @typedef {import('./board-claim.mjs').HerdrCommand} HerdrCommand */
 /**
- * @param {{ input: any, env: NodeJS.ProcessEnv, operatingRoot: string, hc: HerdrCommand, herdrApp: HerdrCommand, platform?: string }} options
+ * @param {{ input: any, env: NodeJS.ProcessEnv, operatingRoot: string, hc: HerdrCommand, herdrApp: HerdrCommand, platform?: string }} options any because input is the hook's parsed JSON, read field by field
  * @returns {Promise<import('./owner-menu.mjs').CodexQuestionIdentity | undefined>}
  */
 export async function readCodexQuestionIdentity({ input, env, operatingRoot: root, hc, herdrApp, platform = process.platform }) {
@@ -468,7 +468,7 @@ export async function bindCodexHerdrJob({ herdr, payload, operatingRoot: root, s
     verifyForeground();
 
     check = 'the native project space, job tab and Coordinator parent could not be verified';
-    const { coordinatorTerminals, codexBindingPath, readCodexBinding } = await import('./coordinator.mjs');
+    const { coordinatorTerminals, codexBindingPath, readCodexBinding, COORDINATOR_PROGRAMS } = await import('./coordinator.mjs');
     const herdrRead = (program) => async (args) => {
       const result = hostRead(program, args, root, env);
       return { code: result.status ?? 1, stdout: result.stdout ?? '', stderr: '' };
@@ -476,10 +476,10 @@ export async function bindCodexHerdrJob({ herdr, payload, operatingRoot: root, s
     const { space, terminals } = await coordinatorTerminals({ root, herdrApp: herdrRead('herdr-app'), hc: herdrRead('hc') });
     const running = terminals.filter(({ running }) => running);
     const [parent] = running;
-    const runtime = parent?.foregroundName;
+    const runtime = COORDINATOR_PROGRAMS.get(parent?.foregroundName);
     const tabs = space?.tabs.filter(({ name }) => name === `job ${job.card}`);
     if (space?.id !== job.space || running.length !== 1 || parent.address !== job.parent
-        || (runtime !== 'codex' && runtime !== 'claude') || tabs?.length !== 1 || tabs[0].id !== job.tab
+        || !runtime || tabs?.length !== 1 || tabs[0].id !== job.tab
         || !Array.isArray(tabs[0].terminals) || tabs[0].terminals.filter(({ terminal }) => terminal === job.address).length !== 1) {
       throw new Error('unverified project or Coordinator identity');
     }
@@ -488,8 +488,8 @@ export async function bindCodexHerdrJob({ herdr, payload, operatingRoot: root, s
     const { readCoordinator } = await import('./merge-evidence.mjs');
     const { git, exec } = hostRepositoryReads(root, env);
     integrationGitDir(root, git);
-    const { installed } = readCoordinator({ git, herdr: true, includeInstalled: true });
-    if (!installed.includes(runtime)) {
+    const { installed, ...coordinator } = readCoordinator({ git, herdr: true, includeInstalled: true });
+    if (!coordinatorRuntimesOf(coordinator, installed).includes(runtime)) {
       throw new Error('unverified integration root or Coordinator runtime');
     }
     if (!installed.includes('codex')) return `${CODEX_HERDR_UNAVAILABLE}: Codex is not installed on fetched main`;
@@ -542,7 +542,7 @@ const NO_SOURCE = (task) => `a Codex builder dispatch needs its filled handoff s
 const AMBIGUOUS = (task, paths) => `the builder handoff .claude/worklog/handoffs/${task}.md is saved in more than one worktree: ${paths}`;
 const PENDING = (path) => `an earlier builder dispatch in this session has not started its builder: remove ${path} if that dispatch failed`;
 
-const HANDOFF_DIRS = ['.claude', 'worklog', 'handoffs'];
+export const HANDOFF_DIRS = ['.claude', 'worklog', 'handoffs'];
 const RECORD_ID = /^[A-Za-z0-9_-]+$/;
 const SPAWN_TOOLS = new Set(['collaborationspawn_agent', 'spawn_agent']);
 const ALLOW = Object.freeze({ status: 0, stdout: '', stderr: '' });
@@ -565,18 +565,16 @@ function parsePayload(raw) {
   }
 }
 
-// The Codex delegation and builder handoff guard: what PreToolUse and SubagentStart print and their status.
+// The Codex delegation and builder handoff guard: what PreToolUse and SubagentStart print and their status. A builder
+// start that bound a handoff also returns it as `bound`, for the hook to record.
 // The worktree listing runs with `env` and the `git` executable, both injectable so tests can double them.
+/** @returns {Promise<{ status: number, stdout: string, stderr: string, bound?: { worktree: string, session: string, builder: string, text: string } }>} */
 export async function codexHandoffHook(raw, { env = process.env, git = gitExecutable({ env }) } = {}) {
   // Loaded here, not at the top, so the unsafe-git guard that imports this module never loads the handoff checker.
-  const { BUILDER_SEATS, callerIdentityProblem, checkHandoff, helperSeatProblem, recordedRedProblem } = await import('./handoff-check.mjs');
+  const { BUILDER_SEATS, checkHandoff, helperSeatProblem } = await import('./handoff-check.mjs');
   const p = parsePayload(raw);
   const readable = p !== null && typeof p === 'object' && !Array.isArray(p);
-  // An unreadable payload cannot name its caller, so it is refused as an unreadable identity.
-  const identityProblem = callerIdentityProblem(readable
-    ? { callerType: p.agent_type, hasCallerId: Object.hasOwn(p, 'agent_id') }
-    : { hasCallerId: true });
-  if (identityProblem) return refusal(identityProblem);
+  if (!readable) return refusal('agent handoff payload is unreadable');
   const builderThread = BUILDER_SEATS.includes(p.agent_type);
   const listing = { env, git };
   if (p.hook_event_name === 'SubagentStart') return builderThread ? bindBuilderThread(p, listing) : ALLOW;
@@ -587,7 +585,7 @@ export async function codexHandoffHook(raw, { env = process.env, git = gitExecut
     if (helperProblem) return refusal(helperProblem);
   }
   if (builderThread) return enforceBuilderThread(p, listing, checkHandoff);
-  if (spawnTool && BUILDER_SEATS.includes(childType)) return gateBuilderDispatch(p, listing, checkHandoff, recordedRedProblem);
+  if (spawnTool && BUILDER_SEATS.includes(childType)) return gateBuilderDispatch(p, listing, checkHandoff);
   return ALLOW;
 }
 
@@ -654,22 +652,21 @@ async function bindBuilderThread(p, listing) {
   try {
     const pending = findRecords(await listWorktrees(p.cwd, listing), [p.session_id, 'pending.md']);
     if (pending.length !== 1) return NOTE;
-    const [{ path, text }] = pending;
+    const [{ path, text, worktree }] = pending;
     try {
       renameSync(path, join(dirname(path), `${p.agent_id}.md`));
     } catch {
       return NOTE;
     }
-    return { status: 0, stdout: BOUND + text, stderr: '' };
+    return { status: 0, stdout: BOUND + text, stderr: '', bound: { worktree: worktree.path, session: p.session_id, builder: p.agent_id, text } };
   } catch (error) {
     if (error instanceof HandoffRecordError) return NOTE;
     throw error;
   }
 }
 
-// A builder dispatch passes only with one saved handoff that passes the shared check and whose strict red is recorded
-// in the run log of the worktree holding it, and that handoff becomes pending.
-async function gateBuilderDispatch(p, listing, checkHandoff, recordedRedProblem) {
+// A builder dispatch passes only with one saved handoff that passes the shared check, and that handoff becomes pending.
+async function gateBuilderDispatch(p, listing, checkHandoff) {
   const task = p.tool_input.task_name;
   if (!isRecordId(task)) return refusal(BAD_TASK);
   if (!isRecordId(p.session_id)) return refusal(BAD_IDS);
@@ -684,10 +681,6 @@ async function gateBuilderDispatch(p, listing, checkHandoff, recordedRedProblem)
     const [source] = sources;
     const result = checkHandoff({ subagent_type: p.tool_input.agent_type, prompt: source.text });
     if (!result.ok) return refusal(result.reason);
-    // A listed worktree's branch is a full ref; a detached one lists none.
-    const branch = source.worktree.branch?.replace(/^refs\/heads\//, '');
-    const problem = recordedRedProblem(source.text, { worktree: source.worktree.path, branch });
-    if (problem) return refusal(problem);
     const pending = join(dirname(source.path), p.session_id, 'pending.md');
     if (!createRecord(pending, source.text)) return refusal(PENDING(pending));
     try {

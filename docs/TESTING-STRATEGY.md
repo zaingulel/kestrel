@@ -1,9 +1,8 @@
 # Kestrel testing strategy
 
 This document owns two questions: which evidence a claim needs, and the executed bar that evidence must
-clear. The `resume` skill owns the mechanics (when each check runs and how its result is recorded),
-[CODING-STANDARDS.md](CODING-STANDARDS.md) owns how the code itself is written, and
-[AI-WORKFLOW.md](AI-WORKFLOW.md) owns the teaching narrative. On a conflict, the mechanics authorities win
+clear. The `resume` skill owns the mechanics (when each check runs and how its result is recorded), and
+[CODING-STANDARDS.md](CODING-STANDARDS.md) owns how the code itself is written. On a conflict, the mechanics authorities win
 on mechanics and this document wins on evidence selection and the executed bar. This document is the one
 authority for the executed test bar and the fail-loud invocation rule.
 
@@ -254,7 +253,7 @@ done
 
 The recipe refuses any existing `.runtime` path, including a dangling symlink, and stops with a nonzero result if an asset link fails. Do not link the whole runtime, `hermes-traces`, `hermes-memory`, logs, samples or temporary Hermes homes. Native memory fixtures use isolated private note stores, never the owner's production notes. Tracing requires `.runtime` to be a real directory owned by the current user without group or world write access; `.runtime/hermes-traces` must also be a real directory owned by that user with mode `0700`. The worker creates its private trace root when absent and refuses unsafe existing paths without repairing or replacing them.
 
-Under [closeout's existing cleanup rules](../.agents/skills/closeout/SKILL.md#closeout), remove only verified inactive job-created asset links. Never follow the links, delete their shared targets or rebuild those assets for tests. Remove the real `.runtime` directory only with `rmdir` when empty; it is not regenerated disposable storage. Retain a worktree containing `hermes-traces`, `hermes-memory` or other owner data. Trace and note deletion remain the owner's decision under [README's privacy rules](../README.md#privacy-and-runtime-boundary).
+Under [closeout's existing cleanup rules](../.agents/skills/closeout/SKILL.md#disposable-job-cleanup), remove only verified inactive job-created asset links. Never follow the links, delete their shared targets or rebuild those assets for tests. Remove the real `.runtime` directory only with `rmdir` when empty; it is not regenerated disposable storage. Retain a worktree containing `hermes-traces`, `hermes-memory` or other owner data. Trace and note deletion remain the owner's decision under [README's privacy rules](../README.md#privacy-and-runtime-boundary).
 
 Ruff requires `uvx` (provided by uv). From the repository root, run:
 

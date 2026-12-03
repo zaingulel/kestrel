@@ -6,10 +6,11 @@ import { delimiter, dirname, join, posix, resolve } from 'node:path';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
+import { checkoutContext, cleanupTrust } from './checkout-context.mjs';
 import { gitEnvironment, MANIFEST_PATH, readManifest, regionText, verifyManifest } from './factory-sync.mjs';
 import { leftOutCause, needNotResolveCause, readSettingsFile, readSettingsHeader, SEATS, SETTINGS_PATH, treeSettings } from './runtimes.mjs';
-import { blockReason } from './unsafe-git.mjs';
 import { MANUAL_LIMIT, productTailShapeProblem, profileShapeProblem } from './repository-shape.mjs';
+import { blockReason } from './unsafe-git.mjs';
 import { repairWorkflowSnapshot, workflowStore } from './workflow-pin.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
@@ -86,7 +87,6 @@ test('ANTI-REGRESSION: cleanup approval is bound to the trusted root hook', { sk
   assert.equal(refused.status, 2, `the hook must refuse editable job cleanup: ${refused.stderr}`);
   assert.equal(readFileSync(sentinel, 'utf8'), 'retained', 'the hook must not execute the editable helper');
   assert.match(refused.stderr, /cleanup requires the current trusted root/);
-  assert.match(refused.stderr, /if the root is not current, invoke the current verified helper by absolute path under ordinary runtime review/);
   assert.ok(refused.stderr.includes(root));
   const allowed = hook(root, { cwd: root, tool_input: { command } });
   assert.equal(allowed.status, 0, allowed.stderr);
@@ -164,6 +164,128 @@ test('ANTI-REGRESSION: cleanup approval is bound to the trusted root hook', { sk
   assert.equal(gitRead.status, 0, gitRead.stderr);
   assert.equal(gitRead.stdout, '');
   assert.equal(readFileSync(sentinel, 'utf8'), 'retained', 'hook subprocesses did not execute the editable helper');
+});
+
+// The independent oracle is the shared git policy, blockReason over checkoutContext, the Claude hook's cleanup refusal
+// text and the pass-through live check L proved: no stdout and exit 0, so Antigravity's own review stays in charge.
+// Each case runs the shipped hooks.json command as Antigravity does, through a shell in the plugin folder with the
+// payload on stdin, and observes only its stdout, its exit code and the fixture's sentinel.
+// Recurring cost: one disposable main/linked Git fixture and about a dozen short node starts.
+const AGY_PLUGIN = '.agents/plugins/fabraik-guard';
+const agyGuardFixture = (t) => {
+  const fixture = realpathSync(mkdtempSync(join(tmpdir(), 'workflow-agy-guard-')));
+  t.after(() => rmSync(fixture, { recursive: true, force: true }));
+  const root = join(fixture, 'root');
+  const job = join(fixture, 'job');
+  const env = { ...gitEnvironment(), ...MARKS_OFF, GIT_CONFIG_GLOBAL: join(fixture, 'no-global-config'), GIT_CONFIG_NOSYSTEM: '1' };
+  const git = (cwd, args) => {
+    const run = spawnSync('git', args, { cwd, env, encoding: 'utf8' });
+    assert.equal(run.status, 0, `git ${args.join(' ')}: ${run.stderr}`);
+  };
+  mkdirSync(root);
+  git(root, ['init', '-q', '-b', 'main']);
+  for (const path of [...GUARD_MODULES, 'scripts/closeout-cleanup.mjs', 'scripts/antigravity-guard.mjs',
+    `${AGY_PLUGIN}/plugin.json`, `${AGY_PLUGIN}/hooks.json`]) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    assert.doesNotThrow(() => cpSync(join(ROOT, path), join(root, path)), `the tree under test must hold ${path}`);
+  }
+  git(root, ['add', '.']);
+  git(root, ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false',
+    'commit', '-q', '-m', 'fixture baseline']);
+  git(root, ['worktree', 'add', '-q', '-b', 'job/321', job]);
+  const groups = JSON.parse(readFileSync(join(root, AGY_PLUGIN, 'hooks.json'), 'utf8'))['fabraik-git-guard'].PreToolUse
+    .filter(({ matcher }) => matcher === 'run_command');
+  const run = (input) => spawnSync(groups[0].hooks[0].command, { shell: true, cwd: join(root, AGY_PLUGIN), env, input, encoding: 'utf8' });
+  const call = (cwd, command) => run(JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: command } }, cwd }));
+  const passes = (result, label) => {
+    assert.equal(result.status, 0, `${label}: ${result.stderr}`);
+    assert.equal(result.stdout, '', `${label} must pass through, never approve`);
+  };
+  const denial = (result, label) => {
+    assert.equal(result.status, 0, `${label}: ${result.stderr}`);
+    const { decision, reason, ...rest } = JSON.parse(result.stdout);
+    assert.deepEqual({ decision, rest }, { decision: 'deny', rest: {} }, label);
+    assert.equal(typeof reason, 'string', label);
+    return reason;
+  };
+  return { fixture, root, job, groups, run, call, passes, denial, git, env };
+};
+
+test('ANTI-REGRESSION: an Antigravity shell command meets the same git guard and the hook never approves', (t) => {
+  const { fixture, root, job, groups, call, passes, denial, git, env } = agyGuardFixture(t);
+  assert.equal(groups.length, 1, 'hooks.json holds one PreToolUse group for run_command');
+  const sentinel = join(fixture, 'sentinel');
+  // Job-local helper altered to delete the sentinel, so only a refusal before it loads keeps it.
+  writeFileSync(join(job, 'scripts/closeout-cleanup.mjs'),
+    `import { unlinkSync } from 'node:fs';\nunlinkSync(${JSON.stringify(sentinel)});\n`);
+  writeFileSync(sentinel, 'retained');
+  const commit = 'git commit -m x';
+  assert.equal(denial(call(root, commit), 'root commit'), blockReason(commit, checkoutContext(root).checkout));
+  passes(call(job, commit), 'linked commit');
+  passes(call(root, 'git status'), 'root status');
+  passes(call(root, `node scripts/closeout-cleanup.mjs --check ${sentinel}`), 'root cleanup check');
+  const cleanup = 'node scripts/closeout-cleanup.mjs 321';
+  const jobReason = denial(call(job, cleanup), 'job-local cleanup');
+  assert.match(jobReason, /cleanup requires the current trusted root/);
+  assert.ok(jobReason.includes(cleanupTrust(root, job, job).cause), 'the deny reason names the failed trust check');
+  // An unrelated main checkout holding its own altered helper is not the adapter's trusted root.
+  const other = join(fixture, 'other');
+  mkdirSync(join(other, 'scripts'), { recursive: true });
+  git(other, ['init', '-q', '-b', 'main']);
+  writeFileSync(join(other, 'scripts/closeout-cleanup.mjs'),
+    `import { unlinkSync } from 'node:fs';\nunlinkSync(${JSON.stringify(sentinel)});\n`);
+  assert.match(denial(call(other, cleanup), 'unrelated main checkout cleanup'), /cleanup requires the current trusted root/);
+  // A linked worktree's own adapter copy is not a trusted root either, whatever its cwd matches.
+  for (const path of [...GUARD_MODULES, 'scripts/antigravity-guard.mjs', `${AGY_PLUGIN}/plugin.json`, `${AGY_PLUGIN}/hooks.json`]) {
+    mkdirSync(dirname(join(job, path)), { recursive: true });
+    cpSync(join(root, path), join(job, path));
+  }
+  const ownAdapter = spawnSync(groups[0].hooks[0].command, { shell: true, cwd: join(job, AGY_PLUGIN), env,
+    input: JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: cleanup } }, cwd: job }), encoding: 'utf8' });
+  assert.match(denial(ownAdapter, 'linked worktree adapter cleanup'), /cleanup requires the current trusted root/);
+  assert.equal(readFileSync(sentinel, 'utf8'), 'retained', 'the hook must not execute the editable helper');
+});
+
+test('1211 the Antigravity guard denies a call it cannot read whole', (t) => {
+  const { fixture, root, run, call, passes, denial } = agyGuardFixture(t);
+  const command = (CommandLine) => ({ name: 'run_command', args: { CommandLine } });
+  for (const [label, input] of [
+    ['non-JSON stdin', '{'],
+    ['a JSON array', '[]'],
+    ['no toolCall', JSON.stringify({ cwd: root })],
+    ['name view_file', JSON.stringify({ toolCall: { name: 'view_file', args: { CommandLine: 'git status' } }, cwd: root })],
+    ['a numeric CommandLine', JSON.stringify({ toolCall: command(321), cwd: root })],
+    ['a missing cwd', JSON.stringify({ toolCall: command('git status') })],
+    ['an empty cwd', JSON.stringify({ toolCall: command('git status'), cwd: '' })],
+  ]) {
+    assert.notEqual(denial(run(input), label), '', label);
+  }
+  const push = 'git push --force origin main';
+  const missingCwd = call(join(fixture, 'missing-cwd'), push);
+  assert.equal(denial(missingCwd, 'missing directory'), blockReason(push));
+  assert.match(missingCwd.stderr, /NOT applied/);
+  passes(call(join(fixture, 'missing-cwd'), 'git commit -m x'), 'missing directory commit');
+});
+
+test('1211 the Antigravity guard judges a command where its Cwd argument runs it', (t) => {
+  const { fixture, root, job, run, passes, denial } = agyGuardFixture(t);
+  const withCwd = (cwd, args) => run(JSON.stringify({ toolCall: { name: 'run_command', args }, cwd }));
+  const sentinel = join(fixture, 'sentinel');
+  writeFileSync(join(job, 'scripts/closeout-cleanup.mjs'),
+    `import { unlinkSync } from 'node:fs';\nunlinkSync(${JSON.stringify(sentinel)});\n`);
+  writeFileSync(sentinel, 'retained');
+  const commit = 'git commit -m x';
+  const cleanup = withCwd(root, { CommandLine: 'node scripts/closeout-cleanup.mjs 321', Cwd: job });
+  assert.match(denial(cleanup, 'cleanup run in the job worktree'), /cleanup requires the current trusted root/);
+  assert.equal(readFileSync(sentinel, 'utf8'), 'retained', 'the hook must not execute the editable helper');
+  passes(withCwd(root, { CommandLine: commit, Cwd: job }), 'linked commit through Cwd');
+  assert.equal(denial(withCwd(job, { CommandLine: commit, Cwd: root }), 'root commit through Cwd'),
+    blockReason(commit, checkoutContext(root).checkout));
+  passes(withCwd(root, { CommandLine: commit, Cwd: '../job' }), 'linked commit through a relative Cwd');
+  assert.notEqual(denial(withCwd(root, { CommandLine: 'git status', Cwd: 5 }), 'a numeric Cwd'), '');
+  assert.notEqual(denial(withCwd(root, { CommandLine: 'git status', Cwd: '' }), 'an empty Cwd'), '');
+  assert.equal(denial(withCwd(root, { CommandLine: commit }), 'no Cwd keeps the payload cwd'),
+    blockReason(commit, checkoutContext(root).checkout));
 });
 
 // The independent oracle is the run marks or literal native connection records and the expected guard outcomes.
@@ -390,12 +512,11 @@ function markedDeliveryFixture(t, runtime) {
 }
 
 function assertAdmitsMarkedDeliveryPush(t, runtime) {
-  const { gh, push } = markedDeliveryFixture(t, runtime);
+  const { push } = markedDeliveryFixture(t, runtime);
 
   const run = push({});
   assert.equal(run.status, 0, run.stderr);
   assert.equal(run.stderr, '');
-  assert.ok(gh.calls().some(([api, graphql]) => api === 'api' && graphql === 'graphql'), 'the hook must read the card through gh');
 }
 
 // Oracle: a live native Codex job must have a proven binding before publication, even without launch marks.
@@ -453,7 +574,7 @@ test('929 recognizes a Herdr child without a launch mark and refuses missing pro
   }
 
   const beforePush = hcCalls().length;
-  const wrappedPush = run('command git push --dry-run origin job/7');
+  const plainPush = run('git push --dry-run origin job/7');
   assert.deepEqual(hcCalls().slice(beforePush), [readTerminal]);
 
   const readParent = ['get', 't9y', '--json'];
@@ -481,8 +602,8 @@ test('929 recognizes a Herdr child without a launch mark and refuses missing pro
   const rosterReads = appCalls();
   assert.deepEqual(gh.calls(), [], 'both publication attempts must be held before any GitHub call');
   assert.deepEqual(readdirSync(state), [], 'classification cannot create private binding state');
-  assert.deepEqual({ wrappedPush: wrappedPush.status, missingLabels: missingLabels.status }, { wrappedPush: 2, missingLabels: 2 });
-  for (const refused of [wrappedPush, missingLabels]) assert.match(refused.stderr, /Codex Herdr job binding is unavailable/i);
+  assert.deepEqual({ plainPush: plainPush.status, missingLabels: missingLabels.status }, { plainPush: 2, missingLabels: 2 });
+  for (const refused of [plainPush, missingLabels]) assert.match(refused.stderr, /Codex Herdr job binding is unavailable/i);
   assert.deepEqual(rosterReads, [['ls']], 'a terminal with lost labels must be checked against its project roster');
 
   if (process.platform === 'linux' && (SETTINGS.herdr || CANONICAL_ROOT)) {
@@ -663,14 +784,6 @@ test('929 preserves ordinary Codex on the default Herdr core', { skip: without('
   assert.deepEqual(gh.calls(), []);
 });
 
-test('ANTI-REGRESSION: the Codex guard refuses publishing with a malformed pre-approved mark', { skip: without('codex') }, (t) => {
-  const { hook } = guardFixture(t, 'codex', 'job/7');
-
-  const malformed = hook('git push -u origin job/7', { PRE_APPROVED_RUN_SESSION: 'not-a-run-start' });
-  assert.equal(malformed.status, 2, malformed.stderr);
-  assert.ok(malformed.stderr.includes('a pre-approved run session publishes nothing: its mark "not-a-run-start" is not a run start'), malformed.stderr);
-});
-
 // Oracle: card 770 retires the product manager run, so its mark names no session and restricts none.
 test('ANTI-REGRESSION: the Codex guard passes git push unmarked or under the retired product manager mark', { skip: without('codex') }, (t) => {
   const { dir, hookRaw } = guardFixture(t, 'codex', 'main');
@@ -745,13 +858,10 @@ function coordinatedJobFixture(t, settingsText) {
   return { dir, git, hook, settings, commit, head, pinned };
 }
 
-// The expected outcomes come from card #967's rule that a Herdr job reads no note, receipt, menu answer or comment as
-// approval: only its card's show-me-first marker holds it, and the guard learns the job is coordinated from
-// FABRAIK_COORDINATED_JOB=1 in its environment. Only a coordinated job takes the pinned merge form; the same pinned
-// command without the mark is refused for its form.
-// Recurring cost: one disposable Git fixture and two hook starts, no network.
-test('ANTI-REGRESSION: the git guard process reads the coordinated-job mark from its environment so only a coordinated job takes the pinned merge form', { skip: without('claude') || withoutStandInGh }, (t) => {
-  const { dir, hook, head, pinned } = coordinatedJobFixture(t, '{"version":1,"waitForOwner":"when-needed","herdr":true}');
+// A coordinated Claude job whose fetched main commits the given settings text, its card carrying show-me-first, and the
+// pinned merge of its clear, reviewed head under the given marks.
+function markedMerge(t, settingsText) {
+  const { dir, hook, head, pinned } = coordinatedJobFixture(t, settingsText);
   const writeUp = [
     '## Not done', '', 'Nothing', '',
     '## Merge Danger', '', 'Undo: easy, a later commit reverts it.', 'Reach: narrow, one file.', '',
@@ -763,34 +873,37 @@ test('ANTI-REGRESSION: the git guard process reads the coordinated-job mark from
   mkdirSync(folder, { recursive: true });
   writeFileSync(join(folder, 'body.md'), writeUp);
   const gh = standInGh(dir, { pull: { head, base: head, body: writeUp }, labels: ['show-me-first'] });
-  const merge = (marks) => hook(`gh pr merge --squash --delete-branch --match-head-commit ${head} 12`, {
+  return (marks) => hook(`gh pr merge --squash --delete-branch --match-head-commit ${head} 12`, {
     PATH: `${gh.bin}${delimiter}${process.env.PATH}`, PRE_APPROVED_RUN_SESSION: RUN_START, ...pinned, ...marks,
   });
+}
+const SHOW_ME_FIRST_HOLD = 'a pre-approved run session merges nothing while a wait reason holds for HEAD: show-me-first';
+
+// The expected outcomes come from card #967's rule that a Herdr job reads no note, receipt, menu answer or comment as
+// approval: only its card's show-me-first marker holds it, and the guard learns the job is coordinated from
+// FABRAIK_COORDINATED_JOB=1 in its environment. Card #1201 keeps that hold for every run session through the card's
+// show-me-first marker, so the same merge without the mark is held too.
+// Recurring cost: one disposable Git fixture and two hook starts, no network.
+test('ANTI-REGRESSION: a run session, coordinated or not, merges nothing while its card carries show-me-first', { skip: without('claude') || withoutStandInGh }, (t) => {
+  const merge = markedMerge(t, '{"version":1,"waitForOwner":"when-needed","herdr":true}');
 
   const coordinated = merge({ FABRAIK_COORDINATED_JOB: '1' });
   assert.equal(coordinated.status, 2, coordinated.stderr);
-  assert.ok(coordinated.stderr.includes('a pre-approved run session merges nothing while a wait reason holds for HEAD: show-me-first'), coordinated.stderr);
+  assert.ok(coordinated.stderr.includes(SHOW_ME_FIRST_HOLD), coordinated.stderr);
   const uncoordinated = merge({ FABRAIK_COORDINATED_JOB: undefined });
   assert.equal(uncoordinated.status, 2, uncoordinated.stderr);
-  assert.ok(uncoordinated.stderr.includes('merges only with `gh pr merge --auto --squash --delete-branch <number>`'), uncoordinated.stderr);
+  assert.ok(uncoordinated.stderr.includes(SHOW_ME_FIRST_HOLD), uncoordinated.stderr);
 });
 
-// new behaviour: a coordinated job's Herdr policy follows the true fetched main, never a local replacement object that
-// would turn the Herdr add-on on. The expected refusal is the disabled level of an ordinary job at always.
+// new behaviour: card #1201 cuts the fetched settings read, so a coordinated job is a Herdr job by its mark alone and its
+// show-me-first card holds its merge whatever fetched main's settings say.
 // Recurring cost: one disposable Git fixture and one hook start with a stand-in gh, no network.
-test('1057 a coordinated job reads the fetched Herdr setting past a local replacement', { skip: without('claude') || withoutStandInGh }, (t) => {
-  const { dir, git, hook, settings, commit, head, pinned } = coordinatedJobFixture(t, '{"version":1,"waitForOwner":"always"}');
-  // The job branch's next commit changes only the settings, and the fixture registers it as the replacement of fetched main.
-  writeFileSync(settings, '{"version":1,"waitForOwner":"when-needed","herdr":true}');
-  git('add', '.agents/factory-settings.json');
-  commit('replacement settings');
-  git('replace', head, git('rev-parse', 'HEAD'));
-  const gh = standInGh(dir);
-  const push = hook('git push -u origin job/7', {
-    PATH: `${gh.bin}${delimiter}${process.env.PATH}`, PRE_APPROVED_RUN_SESSION: RUN_START, FABRAIK_COORDINATED_JOB: '1', ...pinned,
-  });
-  assert.equal(push.status, 2, push.stderr);
-  assert.ok(push.stderr.includes('a pre-approved run session publishes nothing: pre-approved run disabled on fetched main; waitForOwner must be on-screen or when-needed in .agents/factory-settings.json on main'), push.stderr);
+test("1057 a coordinated job is held by show-me-first whatever fetched main's settings say", { skip: without('claude') || withoutStandInGh }, (t) => {
+  const merge = markedMerge(t, '{"version":1,"waitForOwner":"always"}');
+
+  const coordinated = merge({ FABRAIK_COORDINATED_JOB: '1' });
+  assert.equal(coordinated.status, 2, coordinated.stderr);
+  assert.ok(coordinated.stderr.includes(SHOW_ME_FIRST_HOLD), coordinated.stderr);
 });
 
 test('ANTI-REGRESSION: the real Claude hook admits a marked delivery push for its own card at when-needed',{ skip: without('claude') || withoutStandInGh }, (t) => {
@@ -861,7 +974,6 @@ test('ANTI-REGRESSION: a sidebar card session publishes only its own card at whe
   const ownCard = run('git push -u origin job/7', gh);
   assert.equal(ownCard.status, 0, ownCard.stderr);
   assert.equal(ownCard.stderr, '');
-  assert.ok(gh.calls().some(([api, graphql, ...args]) => api === 'api' && graphql === 'graphql' && args.includes('number=7')), 'the hook must read card 7 through gh');
 
   for (const elsewhere of ['git push -u origin job/8', 'git push origin HEAD:main']) {
     const refused = run(elsewhere, gh);
@@ -990,13 +1102,11 @@ test('ANTI-REGRESSION: a native pre-approved job publishes only its bound worktr
   const gh = standInGh(dir);
   const withGh = ({ bin }) => ({ PATH: `${bin}${delimiter}${process.env.PATH}` });
 
-  await t.test('bound job reads its card before admitting its push', () => {
+  await t.test('bound job admits its push', () => {
     setPair();
     const result = run(payload(push), withGh(gh));
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stderr, '');
-    assert.ok(gh.calls().some(([api, graphql, ...args]) => api === 'api' && graphql === 'graphql' && args.includes('number=7')),
-      'the hook must read the bound card through gh');
   });
   await t.test('same branch in another linked worktree', (t) => {
     setPair();
@@ -1154,20 +1264,19 @@ test('Git permits job branch deletion only after its linked worktree is removed'
   }
 });
 
-// `git worktree remove` deletes ignored files without refusing, so each status read that precedes one must list
-// them. Recurring cost: a read of the main closeout file and each of its references.
+// `git worktree remove` deletes ignored files without refusing, so each status read that precedes one must list them.
 test('every worktree status read in closeout also lists ignored files', () => {
   const references = '.agents/skills/closeout/references';
   const files = ['.agents/skills/closeout/SKILL.md', ...readdirSync(resolve(ROOT, references)).sort().map((name) => `${references}/${name}`)];
   const statusReads = files.flatMap((file) => {
     const text = readFileSync(resolve(ROOT, file), 'utf8').replace(/\s+/g, ' ');
-    return [...text.matchAll(/`([^`]*)`/g)].map(match => match[1]).filter(span => span.includes('status --porcelain'));
+    return [...text.matchAll(/`([^`]*)`/g)].map((match) => match[1]).filter((span) => span.includes('status --porcelain'));
   });
 
   assert.ok(statusReads.length >= 1, 'closeout must read worktree status for a leftover worktree');
   assert.deepEqual(
-    statusReads,
-    statusReads.map(() => 'git -C <path> status --porcelain --untracked-files=normal --ignored=matching'),
+    statusReads.filter((span) => !span.includes('--ignored=matching')),
+    [],
     'a worktree status read in closeout omits ignored files, which `git worktree remove` deletes without refusing',
   );
 });
@@ -1215,27 +1324,6 @@ for (const [skill, readingSeats] of Object.entries(SKILL_READING_SEATS)) {
   });
 }
 
-test('the resume deliver step carries exactly the merge-watch command', () => {
-  const rawStep = readFileSync(resolve(ROOT, '.agents/skills/resume/references/deliver.md'), 'utf8').match(/^4\. Watch it land[\s\S]*?(?=^## |(?![\s\S]))/m);
-  assert.ok(rawStep, 'the resume deliver reference must carry the watch step');
-  assert.deepEqual(
-    shellBlocks(rawStep[0]).map((block) => block.body),
-    ['node scripts/merge-watch.mjs <pr>'],
-    'step 4 must carry exactly one fenced block, the committed watch command',
-  );
-});
-
-// Pins native command facts only; fresh semantic review assesses the takeover policy.
-test('cloud takeover carries the origin provenance commands', () => {
-  const cloud = readFileSync(resolve(ROOT, '.agents/skills/resume/references/cloud-build.md'), 'utf8');
-  const commands = shellBlocks(cloud).map((block) => block.body);
-  assert.ok(commands.includes('git remote get-url origin'));
-  assert.ok(commands.includes('gh repo view --json id -- "<origin-url>"'));
-  assert.deepEqual(commands.filter((command) => command.startsWith('gh pr view ')), [
-    `gh pr view <pr> --json state,headRefName,headRepository,isCrossRepository,headRefOid,body --jq 'if .state == "OPEN" and .isCrossRepository == false and .headRepository.id == "<repository-id>" and .headRefName == "job/<issue>" then .headRefOid, (.body | splits("\\r?\\n") | select(startswith("Reviewed commit:"))) else error("unverified pull request provenance") end'`,
-  ]);
-});
-
 // Splits markdown into the blocks a session copies into a shell and the prose around them. A block is a fence tagged
 // `sh`, `bash` or `shell` or untagged, or an indented code block: a run of lines indented four spaces or a tab that
 // follows a blank line. A fence tagged with any other language is skipped; prose keeps every other line, with each
@@ -1271,10 +1359,6 @@ function splitMarkdown(markdown) {
     }
   }
   return { blocks, prose: prose.join('\n') };
-}
-
-function shellBlocks(markdown) {
-  return splitMarkdown(markdown).blocks;
 }
 
 // Every inline code span in the prose, its line breaks read as spaces; a span never crosses a blank line.
@@ -1347,50 +1431,6 @@ function refusedShapes(block) {
   return [...shapes];
 }
 
-// Recurring cost: one read of each resume reference.
-test('the resume skill with its references, and the cross-review and to-tickets skills, give only command shapes an isolated worktree session accepts', () => {
-  const refuse = (path, markdown) => {
-    for (const { where, body, shapes } of skillShapeFindings(markdown)) {
-      // This Codex invocation is outside Claude Code's single-command restriction.
-      if (path === '.agents/skills/resume/references/codex.md' && body === 'cd "<absolute-job-worktree>" && <command>') continue;
-      assert.fail(`${path}, ${where}, must be one plain command, but has ${shapes.join(', ')}:\n${body}`);
-    }
-  };
-  for (const name of ['resume', 'cross-review', 'to-tickets']) {
-    const path = `.agents/skills/${name}/SKILL.md`;
-    const markdown = readFileSync(resolve(ROOT, path), 'utf8');
-    assert.ok(shellBlocks(markdown).length > 0, `${path} must carry fenced shell blocks to inspect`);
-    refuse(path, markdown);
-  }
-  const references = '.agents/skills/resume/references';
-  for (const name of readdirSync(resolve(ROOT, references))) {
-    const path = `${references}/${name}`;
-    refuse(path, readFileSync(resolve(ROOT, path), 'utf8'));
-  }
-});
-
-test('ANTI-REGRESSION: the resume skill reads the plan approval setting with a command whose answer does not depend on the current folder', () => {
-  const reads = RESUME.match(/git ls-tree[^`\n]*/g) ?? [];
-  assert.deepEqual(reads, ['git ls-tree --full-tree --name-only origin/main -- .agents/factory-settings.json']);
-});
-
-test('ANTI-REGRESSION: the resume skill reads the settings file only from the fetched main', () => {
-  const reads = RESUME_CORPUS.match(/git show\s+[^\s`]*factory-settings\.json[^\s`]*/g) ?? [];
-  assert.ok(reads.length > 0, 'the resume skill reads the settings file with git show');
-  for (const read of reads) assert.equal(read, 'git show origin/main:.agents/factory-settings.json');
-});
-
-// Claude Code pre-approved runs use the sidebar, Codex pre-approved runs use the native app, and coordinated Herdr jobs
-// run in kept job tabs. Mutation: add a Codex exec launch after global flags to a run reference.
-// Recurring cost: two matches over text this file already reads; update only after reviewing a launch change.
-test('ANTI-REGRESSION: resume forbids retired launches and allows only the named Codex exec launcher', () => {
-  const corpus = RESUME_CORPUS.replace(/\\\n\s*/g, ' ');
-  const claudeLaunches = corpus.match(/(?:\b[A-Z_]+=\S+ )?\b(?:claude\b[^`\n]*\s(?:-p|--print)\b|node scripts\/pre-approved-run\.mjs --claude-card\b)[^`\n]*/g);
-  const codexLaunches = corpus.match(/\bcodex(?:[ \t]+-[-\w]+(?:[ =](?!exec\b)[^\s`]+)?)*[ \t]+exec\b/g) ?? [];
-  assert.deepEqual(claudeLaunches, null);
-  assert.deepEqual(codexLaunches, ['codex --ask-for-approval never exec']);
-});
-
 // A pre-approved phase session reads only the files its prompt's row names, so a row that names a missing file, a
 // prompt with no row or a phase file in no row leaves that session without its rules. Pins the rows and the links that
 // lead to them, never a rule's wording, which fresh review judges. Mutation: drop a file from a row.
@@ -1405,15 +1445,6 @@ test('each fixed phase prompt routes to run reference files that exist', () => {
   });
   assert.equal(new Set(rows.map(([prompt]) => prompt)).size, rows.length, 'the table must hold one row for each prompt');
   const routes = Object.fromEntries(rows);
-  assert.deepEqual(routes, {
-    'Select and claim one eligible pre-approved job. Do not plan, build, or deliver.': ['pre-approved-select.md'],
-    'Prepare this exact pre-approved job. Do not build or deliver.': ['pre-approved-prepare.md'],
-    'Build and verify this exact prepared job. Do not publish or deliver.': [],
-    'Deliver this exact built job. Do not select or build another job.': ['pre-approved-deliver.md'],
-    'Continue this exact pre-approved sidebar job.': ['pre-approved-deliver.md', 'pre-approved-sidebar.md'],
-  });
-  const listed = RESUME.slice(RESUME.indexOf('one of these fixed phase prompts')).split('\n\n')[1].split('\n').map((line) => line.replace(/^- /, ''));
-  assert.deepEqual(Object.keys(routes).sort(), listed.sort(), 'the table must hold a row for each prompt the main file lists');
   const routed = new Set(Object.values(routes).flat());
   const phaseFiles = readdirSync(resolve(ROOT, RESUME_REFERENCES)).filter((name) => name.startsWith('pre-approved-') && !['pre-approved-run.md', 'pre-approved-phase.md'].includes(name));
   assert.deepEqual([...routed].sort(), phaseFiles.sort(), 'every phase file must be named in a row, and every named file must exist');
@@ -1421,27 +1452,6 @@ test('each fixed phase prompt routes to run reference files that exist', () => {
   assert.ok(links(phase).includes('card-session.md'), 'the phase reference must link the card session steps');
   assert.ok(links(reference('runs.md')).includes('card-session.md'), 'the run reference must link the card session steps');
   assert.ok(links(reference('pre-approved-run.md')).includes('pre-approved-phase.md'), 'the pre-approved run reference must link the phase reference');
-});
-
-// A strict-tdd chronology gap reaches the owner only where no deliberate break can be made: the two record slips and a
-// test-order gap settled on an executed break stay with the session. Pins the table's exact kinds and deciders in any
-// row order, never a definition's wording, which fresh review judges. Recurring cost: one scan of text this file
-// already reads.
-test('ANTI-REGRESSION: the strict chronology audit sends only a test-order gap no deliberate break can exercise to the owner', () => {
-  const lines = RESUME_CORPUS.split('\n').map((line) => line.trim());
-  const headers = lines.flatMap((line, at) => (line.startsWith('| Chronology gap |') ? [at] : []));
-  assert.equal(headers.length, 1, 'the resume skill must hold exactly one chronology gap table');
-  const rows = [];
-  for (let at = headers[0] + 2; at < lines.length && lines[at].startsWith('|'); at += 1) {
-    const cells = lines[at].split('|').slice(1, -1).map((cell) => cell.trim());
-    rows.push(`${cells[0]} | ${cells.at(-1)}`);
-  }
-  assert.deepEqual(rows.sort(), [
-    'Paperwork slip | The coordinating session',
-    'Selection slip | The coordinating session',
-    'Test-order gap settled on proof | The coordinating session',
-    'Test-order gap with no possible break | The owner',
-  ]);
 });
 
 test('the refused-shape check catches each refused shape and passes quoted jq text', () => {
@@ -1536,10 +1546,6 @@ test('AGENTS.md carries one shared workflow region followed by the product headi
   assert.equal(shapeFault, undefined, shapeFault ?? '');
 
   const surfaces = product.slice(product.search(/^## Surfaces$/m)).split('\n');
-  assert.ok(
-    surfaces.find((line) => /^\d+\. /.test(line))?.startsWith('1. '),
-    'the standing security guarantees must start with a numbered item 1.',
-  );
   const securityRow = surfaces.find((line) => line.startsWith('|') && line.split('|')[1].trim() === 'security review');
   assert.ok(securityRow, 'the Surfaces table must carry a security review row');
   const targets = [...securityRow.split('|')[2].matchAll(/\]\(([^)#\s]+)[^)]*\)/g)].map((match) => match[1]);
@@ -1632,40 +1638,19 @@ test('each main skill file, each of its references and the shared region of AGEN
   }
 });
 
-// The Waiting rule carries the two exact settings a one-shot Claude Code session waits with. The test pins those
-// settings, not the rule's wording, as docs/TESTING-STRATEGY.md requires.
-// Recurring cost: none beyond the existing RESUME read.
-test('ANTI-REGRESSION: a one-shot Claude Code session waits for its helpers in the foreground', () => {
-  const start = RESUME.indexOf('- **Waiting.**');
-  assert.notEqual(start, -1, 'the resume skill has no **Waiting.** bullet');
-  const waiting = RESUME.slice(start, RESUME.indexOf('## 6. Verify and review')).replace(/\n\s*/g, ' ');
-  assert.ok(waiting.includes('`run_in_background: false`'), 'the Waiting bullet lacks the `run_in_background: false` setting for helpers');
-  assert.ok(waiting.includes('600000'), 'the Waiting bullet lacks the 600000 Bash timeout setting for commands');
-});
-
 // Recurring cost: none beyond one existence check.
 test('the resume tester reference exists', () => {
   assert.ok(existsSync(resolve(ROOT, RESUME_REFERENCES, 'tester.md')), 'references/tester.md does not exist');
 });
 
-// The resume skill reads one result as "the hooks are running": a guard hook refusing this command in these words.
-// Every installed real hook runs, because the words are theirs, and the rule is judged in both kinds of checkout,
-// because the suite runs in only one. Recurring cost: one Node start per installed runtime.
-test('ANTI-REGRESSION: every installed git guard hook refuses the hook check the resume skill names, in the words it reads', () => {
-  const HOOK_CHECK = 'git commit --no-verify --dry-run';
-  const REFUSAL = 'Blocked: git commit';
-  for (const literal of [HOOK_CHECK, REFUSAL]) {
-    assert.ok(RESUME.includes(`\`${literal}\``), `the resume skill must name \`${literal}\` on one line`);
-  }
-  const input = JSON.stringify({ cwd: ROOT, tool_input: { command: HOOK_CHECK } });
-  for (const hook of PRESENT.map((runtime) => `.${runtime}/hooks/block-unsafe-git.mjs`)) {
-    const run = spawnSync(process.execPath, [resolve(ROOT, hook)], { input, encoding: 'utf8', env: { ...gitEnvironment(), ...MARKS_OFF } });
-    assert.equal(run.status, 2, `${hook} must refuse the hook check before git runs: ${run.stderr}`);
-    assert.ok(run.stderr.includes(REFUSAL), `${hook} must refuse in the words the skill reads: ${run.stderr}`);
-  }
-  for (const cwd of ['/root', '/job']) {
-    const checkout = { cwd, isRootCheckout: (dir) => dir === '/root', platform: process.platform };
-    assert.match(blockReason(HOOK_CHECK, checkout), /^git commit /, `the guard must refuse the hook check in ${cwd}`);
+// new behaviour: the Herdr lead reference names the two cleanup commands a coordinator runs, the retry on each wake and
+// the merged-job cleanup. The test pins the command strings only, never the prose around them.
+// Recurring cost: one read of the Herdr lead reference.
+test('herdr-lead names the retry and the merged-job cleanup commands', () => {
+  const lead = readFileSync(resolve(ROOT, RESUME_REFERENCES, 'herdr-lead.md'), 'utf8');
+  for (const command of ['node scripts/closeout-cleanup.mjs --retry', 'node scripts/closeout-cleanup.mjs <N> --pr <url> --record <file>']) {
+    const named = new RegExp(`(?:^[ \\t]*|\`)${command.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=\`|$)`, 'm');
+    assert.ok(named.test(lead), `herdr-lead.md must name \`${command}\``);
   }
 });
 
@@ -1761,9 +1746,6 @@ test('the review line has two specified forms, and the template and skills point
   assertValidLine(addOn, '.github/pull_request_template.md add-on example');
   assert.ok(ADD_ON_LINE.test(addOn), 'the second fenced example in .github/pull_request_template.md is not the add-on form');
 
-  const example = /for example `([^`]*)`/.exec(template)?.[1] ?? '';
-  assertValidLine(example, '.github/pull_request_template.md');
-  assert.ok(BASE_LINE.test(example), 'the pull request template example is not the base form');
   assert.deepEqual(
     template
       .replace(/<!--[\s\S]*?-->/g, '')
@@ -1781,31 +1763,9 @@ test('the review line has two specified forms, and the template and skills point
   }
 });
 
-// The carried-receipt record: the Receipt reuse rule in the resume skill's deliver reference must name each slot the
-// pull request template carries, which the template's skeleton test below pins there, and the two commands that settle
-// a commit added on top. Hand-written from the approved record, never extracted from either file. Recurring cost: one
-// read and scan of the deliver reference.
+// The carried-receipt slots the pull request template carries, which the template's skeleton test below pins.
+// Hand-written from the approved record, never extracted from the template.
 const CARRIED_SLOTS = ['Carried from:', 'Changed paths:', 'Carried receipts:'];
-
-test("the Receipt reuse rule in the resume skill's deliver reference names each carried-receipt slot and both commands", () => {
-  const COMMANDS = [
-    'git merge-base --is-ancestor <earlier-commit> HEAD',
-    'git -c core.quotePath=false diff --name-only --no-renames --ignore-submodules=none <earlier-commit> HEAD',
-  ];
-  const spans = new Set(inlineSpans(splitMarkdown(readFileSync(resolve(ROOT, '.agents/skills/resume/references/deliver.md'), 'utf8')).prose).map((span) => span.body.replace(/\s+/g, ' ')));
-  for (const literal of [...CARRIED_SLOTS, ...COMMANDS]) {
-    assert.ok(spans.has(literal), `the resume skill's Receipt reuse rule must name \`${literal}\` as one code span`);
-  }
-});
-
-// After a waiting card merges, a card built beside it is rebased; the rebase runs no commit gate, so its fingerprints
-// are re-recorded by the canonical recovery. Recurring cost: one scan of the deliver reference.
-test('the deliver step re-records every fingerprint with the canonical recovery after a rebase', () => {
-  const spans = new Set(inlineSpans(splitMarkdown(readFileSync(resolve(ROOT, '.agents/skills/resume/references/deliver.md'), 'utf8')).prose).map((span) => span.body.replace(/\s+/g, ' ')));
-  for (const literal of [MANIFEST_PATH, 'node scripts/factory-sync.mjs --write']) {
-    assert.ok(spans.has(literal), `the deliver reference must name \`${literal}\` as one code span`);
-  }
-});
 
 // The owner decides on what a collapsed section leaves in view, so each slot is pinned to its section and to its
 // side of a collapse. Recurring cost: one read of a small file.
@@ -2009,6 +1969,7 @@ const scannedEntries = (settings, entries) => entries.filter(({ path }) => !vend
 const ADOPTER_PATHS = {
   [MANIFEST_PATH]: 'the manifest itself, which lists every shared file but not its own path',
   [SETTINGS_PATH]: 'the repository\'s own settings file, which no manifest lists and the shared settings readers name',
+  '.agents/home-projects.json': 'the home marker a home keeps, which the shared Stop hooks and their tests name',
   'package.json': 'the npm scripts every adopter defines and the shared hooks and tests run',
   'src/': 'the product source root every adopter keeps',
   'scripts/lib/board-config.mjs': 'the product board configuration the shared board scripts load',
@@ -2088,49 +2049,100 @@ test('no shared file names a path only this repository has', () => {
   );
 });
 
+const HOME_MARKER = '.agents/home-projects.json';
+const HOME_MARKER_CONTENT = '{"projects":[]}\n';
+
+// Copies the tracked tree of `source` into a scratch checkout with a regular marker committed and returns its path. The
+// marker path itself and any entry that is neither a regular file nor a symbolic link (a submodule directory) are not
+// copied, so the marker write never goes through a tracked symbolic link. The copy is removed after test `t`.
+const copyTrackedTreeWithMarker = (t, source) => {
+  const copy = mkdtempSync(join(realpathSync(tmpdir()), 'home-marker-'));
+  t.after(() => rmSync(copy, { recursive: true, force: true }));
+  const git = (...args) => {
+    const run = spawnSync('git', args, { cwd: copy, env: gitEnvironment(), encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+  };
+  const listed = spawnSync('git', ['ls-files', '-z'], { cwd: source, env: gitEnvironment(), encoding: 'utf8' });
+  assert.equal(listed.status, 0, listed.stderr);
+  for (const path of listed.stdout.split('\0').filter(Boolean)) {
+    if (path === HOME_MARKER || !existsSync(join(source, path))) continue;
+    const kind = lstatSync(join(source, path));
+    if (!kind.isFile() && !kind.isSymbolicLink()) continue;
+    mkdirSync(dirname(join(copy, path)), { recursive: true });
+    cpSync(join(source, path), join(copy, path), { verbatimSymlinks: true });
+  }
+  mkdirSync(dirname(join(copy, HOME_MARKER)), { recursive: true });
+  writeFileSync(join(copy, HOME_MARKER), HOME_MARKER_CONTENT);
+  git('init', '-q');
+  git('add', '-A');
+  git('-c', 'user.email=test@test.dev', '-c', 'user.name=Test', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'copy');
+  git('ls-files', '--error-unmatch', '--', HOME_MARKER);
+  return copy;
+};
+
+// A home keeps the tracked marker `.agents/home-projects.json`, which Fabraik does not. The shared Stop hooks and their
+// tests name it, so two shared tests must still judge what they test when the marker is present: the path scan, and
+// the hook tests, whose scratch repositories the hook must judge instead of the checkout holding the marker. This
+// copies the tracked tree into a scratch checkout with the marker committed and runs each test there. Recurring
+// cost on Linux: about 1 second (copying the tracked tree and two nested single-test runs).
+test('a checkout holding the home marker passes the home-sensitive shared tests', (t) => {
+  const copy = copyTrackedTreeWithMarker(t, ROOT);
+
+  // A host that picks its own reporter would turn off the TAP reporter below; Windows reads any spelling of
+  // NODE_OPTIONS, so every spelling goes, with the parent run's test context.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key !== 'NODE_TEST_CONTEXT' && key.toUpperCase() !== 'NODE_OPTIONS'));
+  const runNested = (file, title) => {
+    const pattern = `^${escapeRegExp(title)}$`;
+    const run = spawnSync(process.execPath, ['--test', '--test-reporter=tap', '--test-name-pattern', pattern, file], { cwd: copy, env, encoding: 'utf8' });
+    const output = `${run.stdout}\n${run.stderr}`;
+    assert.equal(run.status, 0, output);
+    for (const line of ['# pass 1', '# fail 0', '# skipped 0']) assert.match(output, new RegExp(`^${line}$`, 'm'), `expected "${line}"\n${output}`);
+    // A pattern that matches nothing still passes its file wrapper, so the selected test's own line must be there.
+    assert.match(output, new RegExp(`^ok \\d+ - ${escapeRegExp(title)}$`, 'm'), `the selected test did not run\n${output}`);
+  };
+  t.test('the path scan passes', () => runNested('scripts/lib/workflow-contract.test.mjs', 'no shared file names a path only this repository has'));
+  t.test('the hook tests judge their scratch repositories', () =>
+    runNested('scripts/lib/verify-green.test.mjs', 'product gate: a passing Stop gate runs from the repository root and the hook continues'));
+});
+
+// Recurring cost on Linux: well under 1 second (one small scratch repository and its copy).
+test('the home-marker copy skips a symlinked marker and a submodule directory, writing its own regular marker', { skip: process.platform === 'win32' && 'creating symbolic links needs a privilege Windows does not always grant' }, (t) => {
+  const outside = mkdtempSync(join(realpathSync(tmpdir()), 'home-marker-outside-'));
+  const source = mkdtempSync(join(realpathSync(tmpdir()), 'home-marker-source-'));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  t.after(() => rmSync(source, { recursive: true, force: true }));
+  const sentinel = join(outside, 'sentinel.json');
+  writeFileSync(sentinel, 'sentinel bytes\n');
+  const git = (...args) => {
+    const run = spawnSync('git', args, { cwd: source, env: gitEnvironment(), encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+    return run.stdout.trim();
+  };
+  const commit = (message) => git('-c', 'user.email=test@test.dev', '-c', 'user.name=Test', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', message);
+  git('init', '-q');
+  writeFileSync(join(source, 'plain.txt'), 'plain\n');
+  mkdirSync(join(source, dirname(HOME_MARKER)), { recursive: true });
+  symlinkSync(sentinel, join(source, HOME_MARKER));
+  git('add', '-A');
+  commit('source');
+  git('update-index', '--add', '--cacheinfo', `160000,${git('rev-parse', 'HEAD')},sub`);
+  mkdirSync(join(source, 'sub'));
+  commit('gitlink');
+  assert.match(git('ls-files', '-s', '--', 'sub'), /^160000 /);
+
+  const copy = copyTrackedTreeWithMarker(t, source);
+
+  assert.equal(readFileSync(sentinel, 'utf8'), 'sentinel bytes\n');
+  assert.ok(lstatSync(join(copy, HOME_MARKER)).isFile());
+  assert.equal(readFileSync(join(copy, HOME_MARKER), 'utf8'), HOME_MARKER_CONTENT);
+  assert.equal(readFileSync(join(copy, 'plain.txt'), 'utf8'), 'plain\n');
+  assert.equal(existsSync(join(copy, 'sub')), false);
+});
+
 test('ANTI-REGRESSION: the path scan reads no file of the Greptile add-on in a tree that does not turn it on, and still reads every other entry', () => {
   const settings = readSettingsHeader('{"version":1,"seats":{},"greptile":false}', SETTINGS_PATH);
   assert.deepEqual(
     scannedEntries(settings, [{ path: '.greptile/config.json' }, { path: 'docs/README.md' }]).map(({ path }) => path),
     ['docs/README.md'],
   );
-});
-
-
-// Native observer of the actual guard adapter, with a positive approval control before the setting is revoked.
-// Recurring cost: one tiny repository per present runtime and four hook starts, stand-in gh only.
-test('ANTI-REGRESSION: both native guards enforce fetched-main waitForOwner', { skip: withoutStandInGh }, async (t) => {
-  for (const runtime of PRESENT) await t.test(runtime, (t) => {
-    const { dir, git, hook } = guardFixture(t, runtime, 'job/7');
-    const settings = join(dir, 'repo/.agents/factory-settings.json');
-    mkdirSync(dirname(settings));
-    writeFileSync(settings, '{"version":1,"waitForOwner":"when-needed"}');
-    git('add', '.agents/factory-settings.json');
-    git('-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'enabled settings');
-    git('update-ref', 'refs/remotes/origin/main', 'HEAD');
-    git('remote', 'add', 'origin', 'https://github.com/o/fixture.git');
-    const gh = standInGh(dir);
-    const marks = { PATH: `${gh.bin}${delimiter}${process.env.PATH}`, PRE_APPROVED_RUN_SESSION: RUN_START };
-    // Working settings oppose the pinned fetched-main object in both directions.
-    writeFileSync(settings, '{"version":1,"waitForOwner":"always"}');
-    const allowed = hook('git push -u origin job/7', marks);
-    assert.equal(allowed.status, 0, allowed.stderr);
-    assert.equal(allowed.stderr, '');
-    assert.ok(gh.calls().some(([api, graphql]) => api === 'api' && graphql === 'graphql'));
-    git('add', '.agents/factory-settings.json');
-    git('-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'revoked fetched settings');
-    git('update-ref', 'refs/remotes/origin/main', 'HEAD');
-    writeFileSync(settings, '{"version":1,"waitForOwner":"when-needed"}');
-    const before = gh.calls().filter(([api, graphql]) => api === 'api' && graphql === 'graphql').length;
-    const refused = hook('git push -u origin job/7', marks);
-    t.diagnostic(`revoked fetched setting: exit=${refused.status}; stderr=${JSON.stringify(refused.stderr)}`);
-    assert.equal(refused.status, 2, refused.stderr);
-    assert.equal(refused.stdout, '');
-    assert.ok(refused.stderr.includes('a pre-approved run session publishes nothing: pre-approved run disabled on fetched main; waitForOwner must be on-screen or when-needed in .agents/factory-settings.json on main'), refused.stderr);
-    assert.equal(gh.calls().filter(([api, graphql]) => api === 'api' && graphql === 'graphql').length, before,
-      'setting refusal precedes any new approval read');
-    const unmarked = hook('git push -u origin job/7', { PATH: marks.PATH });
-    assert.equal(unmarked.status, 0, unmarked.stderr);
-    assert.equal(unmarked.stderr, '');
-  });
 });

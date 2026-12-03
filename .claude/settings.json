@@ -34,6 +34,15 @@
             "command": "node \"${FABRAIK_WORKFLOW_ROOT:-$CLAUDE_PROJECT_DIR}/.claude/hooks/check-builder-handoff.mjs\" || { s=$?; [ -z \"$FABRAIK_WORKFLOW_ROOT\" ] || exit 2; exit $s; }"
           }
         ]
+      },
+      {
+        "matcher": "^(Agent|SendMessage)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${FABRAIK_WORKFLOW_ROOT:-$CLAUDE_PROJECT_DIR}/.claude/hooks/record-factory-dispatch.mjs\""
+          }
+        ]
       }
     ],
     "PermissionRequest": [
@@ -54,6 +63,15 @@
           {
             "type": "command",
             "command": "node \"${FABRAIK_WORKFLOW_ROOT:-$CLAUDE_PROJECT_DIR}/.claude/hooks/owner-menu.mjs\""
+          }
+        ]
+      },
+      {
+        "matcher": "Agent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${FABRAIK_WORKFLOW_ROOT:-$CLAUDE_PROJECT_DIR}/.claude/hooks/record-factory-dispatch.mjs\""
           }
         ]
       }
