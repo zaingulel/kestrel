@@ -5,8 +5,8 @@ This file is part of the `resume` skill: a section number or quoted heading in i
 
 - **Strict construction has two handoffs.** For each `strict-tdd` claim, first dispatch a test-only handoff,
   carrying a `Stage: test-only` line: its approved plan and file list allow evidence changes only, with independently grounded expectations and the
-  failing observation to log: meaningful red, or the absence failure the plan declared under the local testing
-  strategy's no-baseline alternative. When it returns, commit every change the stage made as one stage commit
+  failing observation to log: meaningful red, or the absence failure the plan declared under the `tdd`
+  skill's declared-failure route. When it returns, commit every change the stage made as one stage commit
   whose message names the claim and says it ends at expected red; the **Chronology audit** below reads
   that commit. Inspect the actual diff and run-log receipt before dispatching any
   implementation. Confirm the failure meets the local testing strategy's behavioural-red qualifications and
@@ -20,13 +20,15 @@ This file is part of the `resume` skill: a section number or quoted heading in i
   evidence-only changes. Carry that record into the implementation handoff with the validated test contract
   fixed: test identities, assertions, expected values and their source. The implementation handoff carries a
   `Stage: implementation` line, one `Frozen test: <file> :: <full title>` line per frozen identity and one or more
-  `Red receipt:` lines, each a failing run-log receipt copied whole, together naming every frozen test; each receipt
-  must be a whole line of the run log of the job worktree, which the handoff's `Working directory` names. The
-  handoff hook on Claude Code and the dispatch hook on Codex refuse a strict handoff without its `Stage:` line, and
-  an implementation handoff without these lines or with a receipt the log does not hold. That proves only that the job
-  worktree's run log holds a well-formed failing receipt naming every frozen test. The session writes that log, and one
-  exit code covers the whole selection, so it cannot show that each test failed or why: the coordinator's validation
-  of each failure and the chronology audit's stage-commit read stay. Validate once per coherent claim or
+  `Red receipt:` lines, each a failing run-log receipt copied whole, together naming every frozen test. Before that
+  dispatch the coordinator reads each receipt in the job worktree's run log and confirms it is the exact failing run
+  of its frozen test: the command names the file and whole title, and the recorded outcomes show that test failing and
+  nothing unrelated failing or passing. No hook checks the `Stage:`, `Frozen test:` or `Red receipt:` lines. The
+  `reasons:` line under a receipt, never copied into a handoff, replaces the validation rerun where it shows the
+  claimed failure; the coordinator still reruns where the receipt's outcomes are unread (`tests=unread`, a nested run,
+  a load failure, no `reasons:` line), where a message does not show the claimed reason, and where the counts show an
+  unintended skip or todo (the exact-selection rule above). The chronology audit's
+  stage-commit read stays too. Validate once per coherent claim or
   newly distinct safeguard, not per assertion. A newly discovered safeguard stops for classification before
   editing. An incorrect oracle stops for coordinator revalidation and an explicit revised contract before work
   resumes; a builder never quietly edits the frozen assertions to obtain green. The testing strategy owns
@@ -70,8 +72,8 @@ This file is part of the `resume` skill: a section number or quoted heading in i
   Implementation already completed without valid red goes to the **Chronology audit** below, which alone
   decides whether the gap is a slip or a test-order gap settled on an executed mutation; later checks cannot manufacture
   earlier evidence.
-- **Chronology audit.** Before dispatching the review, and again before the re-review that follows a `strict-tdd`
-  review repair, audit each `strict-tdd` claim's worklog, stage commit and diff for the red and the coordinator
+- **Chronology audit.** Before dispatching the review, and again for each `strict-tdd` review repair before its first
+  repair pass by a reviewer seat or its settlement by the session, whichever comes first, audit each `strict-tdd` claim's worklog, stage commit and diff for the red and the coordinator
   validation "5. Build" requires. A record whose red receipt selected exactly the frozen identities and whose
   validation verdict was recorded before implementation dispatch is complete. Any other gap is settled by its kind:
 
@@ -102,9 +104,9 @@ This file is part of the `resume` skill: a section number or quoted heading in i
   implementation dispatch and the red receipt it accepted where that is the proof; the quoted red receipt line; and
   the check of the frozen contract. For a paperwork slip that record is also its validation verdict. Name the slip
   with that evidence on the claim's row of the pull request body's Test receipts. A selection slip's red discharges no
-  discrimination proof: the claim takes the executed mutation `docs/TESTING-STRATEGY.md` names. A test-order gap settles
+  discrimination proof: the claim takes the executed mutation the `tdd` skill names. A test-order gap settles
   on proof: cite that mutation where its receipts still hold for the frozen tests and their code, or have it run as that
-  strategy says. A late test without that proof goes back for it, and one a mutation leaves green goes to a builder
+  skill says. A late test without that proof goes back for it, and one a mutation leaves green goes to a builder
   under a revised test contract; neither reaches the owner. Name the gap with its receipts on the claim's Test receipts
   row as a test-order gap settled on proof. No mutation can be made only when no change to the code in the job worktree
   makes the focused test fail by its own assertion and pass once restored: the code lies outside the worktree, or every

@@ -216,7 +216,7 @@ gh api graphql \
   -f p=<PARENT_ID> -f c=<CHILD_ID>
 ```
 
-Choose the Workstream by the convention in [`docs/ISSUE-TRACKER.md`](../../../docs/ISSUE-TRACKER.md#workstream-convention).
+Choose the Workstream by the convention in [`docs/ISSUE-TRACKER.md`](../../../docs/ISSUE-TRACKER.md).
 
 ### 7. Issue body shape
 

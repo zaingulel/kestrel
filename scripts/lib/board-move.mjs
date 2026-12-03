@@ -19,30 +19,28 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import {
-  BOARD_OWNER, BOARD_OWNER_TYPE, BOARD_PROJECT_NUMBER, BOARD_REPOSITORY, PARKED_LANE, ROUTING_FIELD,
-} from './board-config.mjs';
-import { BOARD_CARD_FIELDS } from './board.mjs';
+import { PARKED_LANE, ROUTING_FIELD } from './board-config.mjs';
+import { BOARD_CARD_FIELDS, CONFIGURED_BOARD } from './board.mjs';
 import { JIRA_IDENTIFIER, LINEAR_IDENTIFIER, isAzureIdentifier } from './tracker.mjs';
 
 // The value that clears a non-Status field (`--lane 12:none` releases a parked card).
 // Status is never cleared: an unfielded card is drift the board scan reports.
 const CLEAR_VALUE = 'none';
 
-// GraphQL for a single-select field (id + options) on the configured project. Also carries the
-// project id, so one read resolves both.
-export function singleSelectFieldQuery(fieldName) {
-  return `{ ${BOARD_OWNER_TYPE}(login:"${BOARD_OWNER}") { projectV2(number:${BOARD_PROJECT_NUMBER}) { id field(name:"${fieldName}") ` +
+// GraphQL for a single-select field (id + options) on the board's project, the configured one unless a board
+// identity is given. Also carries the project id, so one read resolves both.
+export function singleSelectFieldQuery(fieldName, board = CONFIGURED_BOARD) {
+  return `{ ${board.ownerType}(login:"${board.owner}") { projectV2(number:${board.project}) { id field(name:"${fieldName}") ` +
     '{ ... on ProjectV2SingleSelectField { id options { id name } } } } } }';
 }
 
 // Read the issue side once, with the current field value, or the board read's card fields so an
 // archived item parses like a listed card, only when requested.
-export function issueItemQuery(issueNumber, { fieldName = /** @type {string | null} */ (null), card = false } = {}) {
+export function issueItemQuery(issueNumber, { fieldName = /** @type {string | null} */ (null), card = false, board = CONFIGURED_BOARD } = {}) {
   const value = fieldName == null ? ''
     : `value: fieldValueByName(name: "${fieldName}") { ... on ProjectV2ItemFieldSingleSelectValue { name } } `;
   const cardFields = card ? `${BOARD_CARD_FIELDS} ` : '';
-  return `{ repository(owner:"${BOARD_OWNER}", name:"${BOARD_REPOSITORY}") { issue(number:${issueNumber}) ` +
+  return `{ repository(owner:"${board.owner}", name:"${board.repository}") { issue(number:${issueNumber}) ` +
     '{ id projectItems(first:20) { totalCount nodes { id isArchived ' +
     'project { number owner { ... on User { login } ... on Organization { login } } } ' + value + cardFields + '} } } } }';
 }
@@ -50,9 +48,9 @@ export function issueItemQuery(issueNumber, { fieldName = /** @type {string | nu
 // From a singleSelectFieldQuery response, the project id + field id + its options.
 // Fail-loud if the shape is malformed or the field is missing. `fieldName` only
 // names the field in those two messages (defaults to Status, this module's caller).
-export function parseSingleSelectField(json, fieldName = 'Status') {
+export function parseSingleSelectField(json, fieldName = 'Status', board = CONFIGURED_BOARD) {
   const d = typeof json === 'string' ? JSON.parse(json) : json;
-  const projectV2 = d?.data?.[BOARD_OWNER_TYPE]?.projectV2;
+  const projectV2 = d?.data?.[board.ownerType]?.projectV2;
   if (!projectV2 || typeof projectV2.id !== 'string' || !projectV2.id) {
     throw new Error(`${fieldName.toLowerCase()}-field JSON has no project id`);
   }
@@ -99,12 +97,12 @@ export function wakeCoordinator(command = fileURLToPath(new URL('../coordinator.
   return String(result.stdout ?? '').trim() || `coordinator.mjs wake ended with ${result.status ?? result.signal}`;
 }
 
-// The board item is the one on the configured owner's project of the configured number, since
-// another owner's project can share that number. A complete nonmatching connection means absence;
+// The board item is the one on the board owner's project of the board's number, the configured board unless
+// one is given, since another owner's project can share that number. A complete nonmatching connection means absence;
 // an unreadable one, a count that disagrees with its items, or two items on the board refuses.
 // Archived items stay visible here because the board read lists unarchived cards only.
-export function lookupIssueBoardItem(number, exec, { fieldName = /** @type {string | null} */ (null), card = false } = {}) {
-  const graphqlResponse = exec(['api', 'graphql', '-f', `query=${issueItemQuery(number, { fieldName, card })}`]);
+export function lookupIssueBoardItem(number, exec, { fieldName = /** @type {string | null} */ (null), card = false, board = CONFIGURED_BOARD } = {}) {
+  const graphqlResponse = exec(['api', 'graphql', '-f', `query=${issueItemQuery(number, { fieldName, card, board })}`]);
   let payload;
   try {
     payload = typeof graphqlResponse === 'string' ? JSON.parse(graphqlResponse) : graphqlResponse;
@@ -151,11 +149,13 @@ export function lookupIssueBoardItem(number, exec, { fieldName = /** @type {stri
       );
     }
   }
+  // GitHub logins are case-insensitive, and the board owner of a project the home lists is spelled as the home's
+  // list writes it.
   const matches = projectItems.nodes.filter((node) =>
-    node.project.number === BOARD_PROJECT_NUMBER && node.project.owner.login === BOARD_OWNER);
+    node.project.number === board.project && node.project.owner.login.toLowerCase() === board.owner.toLowerCase());
   if (matches.length > 1) {
     throw new Error(
-      `board item probe GraphQL response has ${matches.length} items on project ${BOARD_OWNER}/${BOARD_PROJECT_NUMBER}; expected at most one`,
+      `board item probe GraphQL response has ${matches.length} items on project ${board.owner}/${board.project}; expected at most one`,
     );
   }
   const [boardItem] = matches;
@@ -201,12 +201,14 @@ export function parseBatchArgs(args, valueLabel = 'Status', tracker = 'github') 
 // `{ issueNumber, statusName, skipped, cleared }` pairs, written (`skipped: false`) or
 // already-there (`skipped: true`) alike, so a caller can report which happened. `cleared`
 // is true when the pair cleared the field, whether this call wrote the clear or the field
-// was already clear — computed once here so callers never re-derive it.
-export function moveCards(pairs, exec, fieldName = 'Status') {
+// was already clear — computed once here so callers never re-derive it. `board` is the configured board
+// unless a home passes that of a project the home lists.
+export function moveCards(pairs, exec, fieldName = 'Status', board = CONFIGURED_BOARD) {
   if (!Array.isArray(pairs) || pairs.length === 0) throw new Error('moveCards requires at least one pair');
   const { projectId, fieldId, options } = parseSingleSelectField(
-    exec(['api', 'graphql', '-f', `query=${singleSelectFieldQuery(fieldName)}`]),
+    exec(['api', 'graphql', '-f', `query=${singleSelectFieldQuery(fieldName, board)}`]),
     fieldName,
+    board,
   );
   const completed = [];
   for (const { issueNumber, statusName } of pairs) {
@@ -222,7 +224,7 @@ export function moveCards(pairs, exec, fieldName = 'Status') {
       }
       const clear = fieldName !== 'Status' && statusName.trim().toLowerCase() === CLEAR_VALUE;
       const optionId = clear ? null : optionIdFor(options, statusName, fieldName);
-      const { item } = lookupIssueBoardItem(issueNumber, exec, { fieldName });
+      const { item } = lookupIssueBoardItem(issueNumber, exec, { fieldName, board });
       if (!item) {
         throw new Error(ROUTING_FIELD
           ? `issue #${issueNumber} is not on the board — add it with Status and ${ROUTING_FIELD}: `
@@ -257,8 +259,8 @@ export function moveCards(pairs, exec, fieldName = 'Status') {
 }
 
 // The project item id of a card on the board. A card that is not there is refused before any write.
-function boardItemIdFor(number, exec) {
-  const { item } = lookupIssueBoardItem(number, exec);
+function boardItemIdFor(number, exec, board) {
+  const { item } = lookupIssueBoardItem(number, exec, { board });
   if (!item) throw new Error(`issue #${number} is not on the board`);
   return item.id;
 }
@@ -266,8 +268,9 @@ function boardItemIdFor(number, exec) {
 // Put the card in the project's order: after afterNumber's card, or first when afterNumber is null.
 // updateProjectV2ItemPosition without afterId moves the item to the top; the ids travel as variables,
 // never spliced into the query text. afterNumber is validated because it is interpolated into the
-// board item probe's query text, as issueNumber is.
-export function placeCardAfter(issueNumber, afterNumber, exec) {
+// board item probe's query text, as issueNumber is. `board` is the configured board unless a home passes that of a
+// project the home lists.
+export function placeCardAfter(issueNumber, afterNumber, exec, board = CONFIGURED_BOARD) {
   if (!Number.isInteger(issueNumber) || issueNumber <= 0) {
     throw new Error(`invalid issue number: ${issueNumber}`);
   }
@@ -275,10 +278,12 @@ export function placeCardAfter(issueNumber, afterNumber, exec) {
     throw new Error(`invalid issue number: ${afterNumber}`);
   }
   const { projectId } = parseSingleSelectField(
-    exec(['api', 'graphql', '-f', `query=${singleSelectFieldQuery('Status')}`]),
+    exec(['api', 'graphql', '-f', `query=${singleSelectFieldQuery('Status', board)}`]),
+    'Status',
+    board,
   );
-  const itemId = boardItemIdFor(issueNumber, exec);
-  const afterItemId = afterNumber === null ? null : boardItemIdFor(afterNumber, exec);
+  const itemId = boardItemIdFor(issueNumber, exec, board);
+  const afterItemId = afterNumber === null ? null : boardItemIdFor(afterNumber, exec, board);
   const mutation = afterItemId === null
     ? 'mutation($project: ID!, $item: ID!) { updateProjectV2ItemPosition(input: {projectId: $project, itemId: $item}) { clientMutationId } }'
     : 'mutation($project: ID!, $item: ID!, $after: ID!) { updateProjectV2ItemPosition(input: {projectId: $project, itemId: $item, afterId: $after}) { clientMutationId } }';

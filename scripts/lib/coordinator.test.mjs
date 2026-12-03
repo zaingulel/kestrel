@@ -122,15 +122,15 @@ function hcFor(records, calls) {
 }
 
 // One open of the coordinator over `listing`, the `hc get` records `records` and a settings file of `text`, on `platform` (Linux
-// unless given) with `node` as the Node executable: its exit code and what it did.
-/** @param {{ listing: any, records?: Record<string, unknown>, text?: string, root?: string, login?: string, platform?: string, node?: string }} options */
-async function opened({ listing, records = {}, text = settingsText(), root = ROOT, login = 'owner', platform = 'linux', node }) {
+// unless given) with `node` as the Node executable, on `runtime` where one is chosen for this open: its exit code and what it did.
+/** @param {{ listing: object, records?: Record<string, unknown>, text?: string, root?: string, login?: string, platform?: string, node?: string, runtime?: string }} options */
+async function opened({ listing, records = {}, text = settingsText(), root = ROOT, login = 'owner', platform = 'linux', node, runtime }) {
   const git = [];
   const app = [];
   const hcCalls = [];
   const lines = [];
-  const options = { root, login, git: gitFor(text, git), herdrApp: herdrAppFor(listing, app), hc: hcFor(records, hcCalls), capLock: (work) => work(),
-    platform, node, print: (line) => lines.push(line) };
+  const options = { root, login, runtimeOverride: runtime, git: gitFor(text, git), herdrApp: herdrAppFor(listing, app), hc: hcFor(records, hcCalls),
+    capLock: (work) => work(), platform, node, print: (line) => lines.push(line) };
   const code = await openCoordinator(options);
   return { code, git, app, hcCalls, said: lines.join('\n') };
 }
@@ -344,7 +344,8 @@ test('a refused coordinator read prints its reset time and exits 6 without waiti
   assert.ok(!held.app.some((args) => args.includes('tab.new')), 'no tab is opened');
 });
 
-// One project's coordinator tools over fakes: `spaces` is what herdr-app lists. A `tab.new` adds a tab with either a
+// One project's coordinator tools over fakes: `spaces` is what herdr-app lists, the local space whose folder is
+// `coordinatorFolder` (the root unless given) with a Coordinator tab of `coordinatorAddresses`. A `tab.new` adds a tab with either a
 // shell or a help pane, and `hc run` attaches to the tab in its labels. The fake hc answers by subcommand: `ls` lists
 // `terminals` (those carrying every `--label k=v` it is given, by the labels of their entry or else of their `details`
 // record, as a real Herdr filters; a finished one only with `--all`, an entry with no state of its own by the state of its record), `get` answers `details` by address (a real `hc get
@@ -367,13 +368,13 @@ const CODEX_JOB_PROMPT = (card) => `${CODEX_BIND_FIRST} ${JOB_PROMPT(card)} ${CO
 // `text` as a regular expression that matches it literally.
 const escaped = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-/** @param {{ root?: string, spaces: any[], pages: unknown, refuseDetails?: boolean, refuseOlder?: boolean, details?: DetailReplies, drafts?: DraftReplies, issues?: Record<number, string>, branches?: number[], worktrees?: number[], tabNew?: { code: number, stdout: string, stderr: string }, onLaunch?: () => void }} options */
-function jobFixture({ root = ROOT, spaces, pages, refuseDetails, refuseOlder, details, drafts, issues, branches = [], worktrees = [], tabNew, onLaunch }) {
+/** @param {{ root?: string, coordinatorFolder?: string, spaces: any[], pages: unknown, refuseDetails?: boolean, refuseOlder?: boolean, details?: DetailReplies, drafts?: DraftReplies, issues?: Record<number, string>, branches?: number[], worktrees?: number[], tabNew?: { code: number, stdout: string, stderr: string }, onLaunch?: () => void }} options any because a typed space fails tsc at `spaces.find(...).tabs.push` (TS2532 Object is possibly undefined at 395) without a runtime or assertion change */
+function jobFixture({ root = ROOT, coordinatorFolder = root, spaces, pages, refuseDetails, refuseOlder, details, drafts, issues, branches = [], worktrees = [], tabNew, onLaunch }) {
   const tracker = trackerFor({ pages, refuseDetails, refuseOlder, details, drafts, issues });
-  const fixture = { terminals: /** @type {Record<string, any>[]} */ ([]),
-    details: /** @type {Record<string, any>} */ ({ t0: { ...liveRecord({ foregroundPid: 100 }), address: 't0', cwd: root } }),
+  const fixture = { terminals: /** @type {{ address: string, state?: string, labels?: Record<string, string>, [field: string]: unknown }[]} */ ([]),
+    details: /** @type {Record<string, any>} */ ({ t0: { ...liveRecord({ foregroundPid: 100 }), address: 't0', cwd: root } }), // any because a typed record fails tsc where tests read `details.t7.labels` (TS18048 at 680, 1045 and 1051 if optional) and the liveRecord and listing builders set `labels` on none or `status` to null (TS2322 at 1640 and 1776 if required)
     coordinatorAddresses: ['t0'], app: /** @type {string[][]} */ ([]), helpPanes: new Set(),
-    paneCloses: /** @type {{ pane: string, listed: any[] }[]} */ ([]),
+    paneCloses: /** @type {{ pane: string, listed: { id: string, tabs: { id: string, terminals?: unknown }[] }[] }[]} */ ([]),
     replies: /** @type {Record<string, { code: number, stdout: string, stderr: string }>} */ ({}),
     launch: { code: 0, stdout: JSON.stringify({ address: 't10' }), stderr: '' },
     calls: /** @type {string[][]} */ ([]), lines: /** @type {string[]} */ ([]), tracker };
@@ -382,7 +383,7 @@ function jobFixture({ root = ROOT, spaces, pages, refuseDetails, refuseOlder, de
     fixture.app.push(args);
     if (args[0] === 'ls') {
       if (fixture.replies['app ls']) return fixture.replies['app ls'];
-      const projected = spaces.map((project) => project.folder === root && project.machine === null
+      const projected = spaces.map((project) => project.folder === coordinatorFolder && project.machine === null
         ? withCoordinator(project, fixture.coordinatorAddresses) : project);
       lastListing = structuredClone(projected);
       return { code: 0, stdout: JSON.stringify({ spaces: projected }), stderr: '' };
@@ -458,12 +459,12 @@ function jobFixture({ root = ROOT, spaces, pages, refuseDetails, refuseOlder, de
   // The options a coordinator wires beyond the tracker tools are typed loosely so the fake hands startJob what the command does.
   fixture.herdrApp = herdrApp;
   fixture.hc = hc;
-  fixture.start = (card, options = {}) => startJob(/** @type {any} */ ({ root, login: 'owner', card, herdrApp, hc, parent: 't0', ...tracker.options, now: () => Date.parse(RUN_AT),
+  fixture.start = (card, options = {}) => startJob(/** @type {Parameters<typeof startJob>[0]} */ ({ root, login: 'owner', card, herdrApp, hc, parent: 't0', ...tracker.options, now: () => Date.parse(RUN_AT),
     newSessionId: () => SESSION, hostname: 'here', transcript: () => undefined, cap: () => 10, capLock: (work) => work(), git,
     ...options, print: (line) => fixture.lines.push(line) }));
-  fixture.unfinished = (options = {}) => listUnfinished(/** @type {any} */ ({ root, login: 'owner', herdrApp, hc, ...tracker.options, hostname: 'here', git,
+  fixture.unfinished = (options = {}) => listUnfinished(/** @type {Parameters<typeof listUnfinished>[0]} */ ({ root, login: 'owner', herdrApp, hc, ...tracker.options, hostname: 'here', git,
     ...options, print: (line) => fixture.lines.push(line) }));
-  fixture.forward = (options = {}) => startForwarder(/** @type {any} */ ({ root, herdrApp, hc, parent: 't0', ...options, print: (line) => fixture.lines.push(line) }));
+  fixture.forward = (options = {}) => startForwarder(/** @type {Parameters<typeof startForwarder>[0]} */ ({ root, herdrApp, hc, parent: 't0', ...options, print: (line) => fixture.lines.push(line) }));
   fixture.runs = () => fixture.calls.filter((args) => args[0] === 'run');
   // A live job terminal of card `card` as `hc ls --json` lists it (no labels, as a real Herdr lists) and `hc get --json` reads it
   // (with its labels), running `foreground`: 'bash' is the shell a kept terminal holds once its program is gone, any other name a
@@ -503,11 +504,12 @@ function committedRoot(root) {
   pinGit(root, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
   return root;
 }
-// A clone of workflowRepository's repository in a folder named fabraik, so its jobs carry ROOT's job names; the clone's path.
-function fabraikRepository(t) {
+// A clone of workflowRepository's repository in a folder named `name`, fabraik unless given, so its jobs carry ROOT's job
+// names; the clone's path.
+function fabraikRepository(t, name = 'fabraik') {
   const source = workflowRepository(t);
-  pinGit(source, 'clone', '--quiet', source, 'fabraik');
-  return join(source, 'fabraik');
+  pinGit(source, 'clone', '--quiet', source, name);
+  return join(source, name);
 }
 
 test('coordinator starts card N as a kept Claude session running resume in its tab job N', async (t) => {
@@ -736,7 +738,7 @@ test('ANTI-REGRESSION: unfinished whose Herdr, repository or tracker read fails 
     const git = gitFor(settingsText(), [], { branches: [6], worktrees: [13] });
     return { git: (args) => (args[0] === verb ? failing(`fatal: ${verb} failed`)() : git(args)) };
   };
-  /** @type {[string, Record<string, unknown>, (job: any) => Record<string, unknown> | void, RegExp][]} */
+  /** @type {[string, Record<string, unknown>, (job: ReturnType<typeof jobFixture>) => Record<string, unknown> | void, RegExp][]} */
   const cases = [
     ['the branch read failing', {}, repositoryFails('for-each-ref'), /for-each-ref failed/],
     ['the worktree read failing', {}, repositoryFails('worktree'), /worktree failed/],
@@ -1068,7 +1070,7 @@ test('ANTI-REGRESSION: a coordinator start whose running places or cap cannot be
     job.addJob(address, 11, 'claude', 'working');
     replace(job, address);
   };
-  /** @type {[string, (job: any) => void, Record<string, unknown>, RegExp][]} */
+  /** @type {[string, (job: ReturnType<typeof jobFixture>) => void, Record<string, unknown>, RegExp][]} */
   const cases = [
     ['malformed JSON from hc get', bad('t11', (job, a) => { job.replies[a] = { code: 0, stdout: '{not json', stderr: '' }; }), {}, /t11/],
     ['hc get exiting 1', bad('t11', (job, a) => { job.replies[a] = { code: 1, stdout: '', stderr: 'no terminal t11' }; }), {}, /t11/],
@@ -1286,6 +1288,21 @@ test('1159 a job recorded before model labels resumes on the settings even with 
   const said = job.lines.join('\n');
   assert.ok(said.includes('Card 5 started before its model and effort were recorded, so it resumes on sonnet at effort high; a named choice applies only to a job that starts fresh.'), said);
   assert.ok(!said.includes('keeps the model and effort it started on'), said);
+});
+
+// new behaviour
+test('1211 a job recorded before model labels resumes on opus at medium under a saved Antigravity setting', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const root = fabraikRepository(t);
+  const main = pinGit(root, 'rev-parse', 'refs/heads/main');
+  const job = resumeFixture(root);
+  addKept(job, 't11', 5, 'live', keptLabels(5));
+  launchesReplacement(job, 't20', { ...workflowLabels(main), 'fabraik.model': 'opus', 'fabraik.effort': 'medium' });
+  const git = gitFor(settingsText({ coordinator: { runtime: 'antigravity' } }), [], { root, branches: [5] });
+  assert.equal(await job.start(5, { git, cap: () => 1, ...resumeOptions('file'), jobChoice: { model: 'haiku', effort: 'max', runtime: 'claude' } }), 0, job.lines.join('\n'));
+  const [args] = job.runs();
+  assert.ok(args.includes('ANTHROPIC_MODEL=opus') && args.includes('CLAUDE_CODE_EFFORT_LEVEL=medium'), args.join(' '));
+  assert.ok(!args.some((word) => /gemini/.test(word)), args.join(' '));
 });
 
 // A legacy job's record as Herdr keeps it: the argv of the real Claude launch, carrying the pair `entries`.
@@ -1757,6 +1774,25 @@ test('coordinator keeps the root while a project job runs and catches up when id
     }
   });
 
+  // The Coordinator's own record with only its program changed: its address, process and creation fields stay the fixture's.
+  const coordinatorAddress = posix ? 't1' : 't0';
+  const asCoordinator = (child, foreground, status) => {
+    const original = job.details[coordinatorAddress];
+    child.after(() => {
+      job.details[coordinatorAddress] = original;
+      pinGit(root, 'reset', '--hard', localOid);
+    });
+    job.details[coordinatorAddress] = { ...original, argv: ['/usr/bin/env', foreground], foreground: { ...original.foreground, name: foreground }, status };
+  };
+  await t.test('1211 an idle root advances beside an Antigravity Coordinator', async (child) => {
+    asCoordinator(child, 'agy', { app: 'antigravity', state: 'idle' });
+    await expect(0, ROOT_ADVANCED);
+  });
+  await t.test('1211 a running Coordinator terminal of an unrecognised program changes nothing', async (child) => {
+    asCoordinator(child, 'python', { state: 'idle' });
+    await expect(1, /^Root update unavailable: the sole Coordinator could not be verified for this terminal\.$/);
+  });
+
   writeFileSync(notes, 'local changes\n');
   await expect(7, /\b(?:dirty|uncommitted)\b|local changes|not clean/i);
   pinGit(root, 'commit', '-am', 'Local changes');
@@ -1787,6 +1823,9 @@ test('coordinator holds main for an uncached POSIX worktree command', async (t) 
   const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'coordinator-manual-')));
   t.after(() => rmSync(scratch, { recursive: true, force: true }));
   const worktree = join(scratch, 'job');
+  writeFileSync(join(scratch, 'note'), '');
+  symlinkSync(join(worktree, 'gone'), join(scratch, 'dangling'));
+  symlinkSync(worktree, join(scratch, 'worktree-link'));
   pinGit(root, 'branch', 'job/9', localOid);
   const address = 't9';
   const coordinatorPid = 100;
@@ -1805,33 +1844,62 @@ test('coordinator holds main for an uncached POSIX worktree command', async (t) 
   const shellArgs = ['-ww', '-p', String(shellPid), '-o', 'pid=', '-o', 'args='];
   const sentinel = 'token=fixture-private-manual-probe-123';
   const unavailable = /^Root update unavailable: .+/;
-  const terminalUnavailable = /^Root update unavailable: terminal worktree activity could not be verified\.$/;
+  const stageRefusal = (stage) => new RegExp(`^Root update unavailable: terminal worktree activity could not be verified \\(stage: ${stage}\\)\\.$`);
+  const sampleComparison = stageRefusal('sample comparison');
+  const processTable = stageRefusal('process table');
+  const terminalMarkers = stageRefusal('terminal markers');
+  const processIdentity = stageRefusal('process identity');
+  const workingDirectories = stageRefusal('working directories');
+  const jobInventory = stageRefusal('job inventory');
+  const processRecheck = stageRefusal('process recheck');
+  const herdrServerList = stageRefusal('Herdr server list');
+  const shellDetection = stageRefusal('shell detection');
   const holder = /\bterminal t9\b/i;
   const cases = [
-    { name: 'stable foreground changes from outside to the worktree', code: 1, reason: terminalUnavailable, cwdChanges: true },
-    { name: 'same process runs a command after its first idle sample', code: 1, reason: terminalUnavailable, idleChanges: true },
+    { name: 'stable foreground changes from outside to the worktree', code: 1, reason: sampleComparison, cwdChanges: true },
+    { name: 'same process runs a command after its first idle sample', code: 1, reason: sampleComparison, idleChanges: true },
     { name: 'active executable carries a shell-shaped title', code: 7, reason: holder, falseShell: true },
-    { name: 'local terminal PID has a different native holder', code: 1, reason: terminalUnavailable, wrongHolder: true, noPrivate: true },
-    { name: 'Coordinator-only inventory omits a native holder terminal', code: 1, reason: terminalUnavailable, coordinatorOnly: true, noPrivate: true },
-    { name: 'holder child carries the wrong terminal marker', code: 1, reason: terminalUnavailable, wrongMarker: true },
-    { name: 'Linux process identity changes between census and descriptor reads', code: 1, reason: terminalUnavailable, linuxReplaced: true, noPrivate: true },
+    { name: 'local terminal PID has a different native holder', code: 1, reason: processTable, wrongHolder: true, noPrivate: true },
+    { name: 'Coordinator-only inventory omits a native holder terminal', code: 1, reason: processTable, coordinatorOnly: true, noPrivate: true },
+    { name: 'holder child carries the wrong terminal marker', code: 1, reason: terminalMarkers, wrongMarker: true },
+    { name: 'Linux process identity changes between census and descriptor reads', code: 1, reason: processIdentity, linuxReplaced: true, noPrivate: true },
     { name: 'verified idle shell has an unreadable directory', code: 0, reason: ROOT_ADVANCED, idle: true, missingCwd: true },
-    { name: 'active command has an unreadable directory', code: 1, reason: terminalUnavailable, missingCwd: true },
+    { name: 'active command has an unreadable directory', code: 1, reason: workingDirectories, missingCwd: true },
     { name: 'Darwin verifies a live foreground with a shell title and a different image', code: 7, reason: /^Root update held: .+/, darwin: true, falseShell: true },
-    { name: 'Darwin holder has an unlisted native terminal', code: 1, reason: terminalUnavailable, darwin: true, extraRoot: true, noPrivate: true },
-    { name: 'Darwin private read would target a changed native process', code: 1, reason: terminalUnavailable, darwin: true, falseShell: true, darwinReplaced: true },
-    { name: 'Darwin second inventory reveals a pending newly registered root', code: 1, reason: terminalUnavailable, darwin: true, pendingRoot: true, noPrivate: true },
-    { name: 'Darwin caller belongs outside the excluded Coordinator ancestry', code: 1, reason: terminalUnavailable, darwin: true, wrongCaller: true, noPrivate: true },
+    { name: 'Darwin holder has an unlisted native terminal', code: 1, reason: processTable, darwin: true, extraRoot: true, noPrivate: true },
+    { name: 'Darwin private read would target a changed native process', code: 1, reason: workingDirectories, darwin: true, falseShell: true, darwinReplaced: true },
+    { name: 'Darwin second inventory reveals a pending newly registered root', code: 1, reason: jobInventory, darwin: true, pendingRoot: true, noPrivate: true },
+    { name: 'Darwin caller belongs outside the excluded Coordinator ancestry', code: 1, reason: processTable, darwin: true, wrongCaller: true, noPrivate: true },
     { name: 'early project inventory failure stays private', code: 1, reason: unavailable, earlyFailure: 'app' },
     { name: 'early terminal list failure stays private', code: 1, reason: unavailable, earlyFailure: 'ls' },
     { name: 'early terminal detail failure stays private', code: 1, reason: unavailable, earlyFailure: 'get' },
     { name: 'cached outside while a command enters the worktree', code: 7, reason: holder },
     { name: 'terminal and worktree appear at ancestry completion', code: 7, reason: holder, newCandidate: true },
     { name: 'cached inside after the command ends', code: 0, reason: ROOT_ADVANCED, idle: true },
+    { name: 'idle shell executable unreadable', code: 1, reason: shellDetection, idle: true, unreadableShellExe: true },
     { name: 'live command stays outside', code: 0, reason: ROOT_ADVANCED, outside: true },
-    { name: 'outside command changes birth identity', code: 1, reason: unavailable, outside: true, changedBirth: true },
-    { name: 'native observer fails', code: 1, reason: unavailable, probeFails: true },
+    { name: 'outside command changes birth identity', code: 1, reason: processRecheck, outside: true, changedBirth: true },
+    { name: 'native observer fails', code: 1, reason: processTable, probeFails: true },
+    { name: 'Herdr server list unreadable', code: 1, reason: herdrServerList, unreadableHolders: true },
+    { name: 'registered worktree folder missing', code: 1, reason: workingDirectories, missingWorktree: true },
+    { name: 'foreground member exits between samples', code: 1, reason: processRecheck, outside: true, zombie: { before: 'S', state: 'Z', threads: 1 } },
+    { name: 'stable one-thread zombie beside a live outside command', code: 0, reason: ROOT_ADVANCED, outside: true, zombie: { state: 'Z', threads: 1 }, zombieCwdUnread: true },
+    { name: 'stable zombie beside a live command in the worktree', code: 7, reason: holder, zombie: { state: 'Z', threads: 1 } },
+    { name: 'idle shell with a zombie in its own foreground group', code: 0, reason: ROOT_ADVANCED, idle: true, zombie: { state: 'Z', threads: 1 }, zombieCwdUnread: true },
+    { name: 'foreground group of only exited zombies', code: 1, reason: processIdentity, outside: true, zombie: { state: 'Z', threads: 1, only: true } },
+    { name: 'zombie with surviving threads', code: 1, reason: processIdentity, outside: true, zombie: { state: 'Z', threads: 2 } },
+    // existing behaviour: a Herdr server or terminal leader that exited keeps refusing the write.
+    { name: 'exited Herdr server stays unavailable', code: 1, reason: processIdentity, outside: true, exited: 'holder' },
+    { name: 'exited terminal leader stays unavailable', code: 1, reason: processIdentity, outside: true, exited: 'leader' },
+    // existing behaviour: a launch folder that fails to resolve for a reason other than being missing keeps refusing the write.
+    { name: 'launch folder resolves through a file', code: 1, reason: workingDirectories, outside: true, launch: join(scratch, 'note', 'job') },
+    // new behaviour: a deleted launch folder is judged by its nearest existing ancestor.
+    { name: 'deleted launch folder outside every worktree', code: 0, reason: ROOT_ADVANCED, outside: true, launch: join(scratch, 'removed-job', 'src') },
+    { name: 'deleted launch folder inside the worktree', code: 7, reason: holder, outside: true, launch: join(worktree, 'removed', 'src') },
+    { name: 'deleted launch folder through a link into the worktree', code: 7, reason: holder, outside: true, launch: join(scratch, 'worktree-link', 'removed', 'src') },
+    { name: 'launch folder is a dangling link',code: 1, reason: workingDirectories, outside: true, launch: join(scratch, 'dangling', 'src') },
   ];
+  const zombiePid = 4102;
   const followMain = Reflect.get(coordinator, 'followMain');
   const rootState = () => ({
     local: pinGit(root, 'rev-parse', 'refs/heads/main'),
@@ -1853,18 +1921,20 @@ test('coordinator holds main for an uncached POSIX worktree command', async (t) 
     const addCandidate = () => {
       pinGit(root, 'worktree', 'add', worktree, 'job/9');
       if (scenario.coordinatorOnly) return;
-      job.terminals.push({ address, cwd: scratch, state: 'live' });
+      job.terminals.push({ address, cwd: scenario.launch ?? scratch, state: 'live' });
       const detail = liveRecord({ foreground: 'bash', argv: shell, pid: shellPid, foregroundPid: shellPid, status: null });
       const foreground = scenario.idle
         ? { name: basename(process.execPath), pid: commandPid, cwd: worktree, argv: [process.execPath, 'task.mjs'] }
         : { ...detail.foreground, cwd: scratch, argv: shell };
-      job.details[address] = { ...detail, address, created_ms: created, cwd: scratch, foreground, labels: {} };
+      job.details[address] = { ...detail, address, created_ms: created, cwd: scenario.launch ?? scratch, foreground, labels: {} };
     };
     if (!scenario.newCandidate) addCandidate();
+    if (scenario.missingWorktree) rmSync(worktree, { recursive: true });
 
     let locked = false;
     let metadataReads = 0;
     let cwdReads = 0;
+    let zombieStatReads = 0;
     let argumentReads = 0;
     let darwinImageRead = false;
     const selfForeground = scenario.idle || scenario.idleChanges || scenario.falseShell;
@@ -1891,7 +1961,10 @@ test('coordinator holds main for an uncached POSIX worktree command', async (t) 
     const hc = async (args) => {
       if (args.join(' ') === 'server status --json') {
         record('holder census');
-        return { code: 0, stdout: JSON.stringify({ holders: [{ pid: holderPid, instance: 'fixture-holder', current: true }] }), stderr: '' };
+        const holders = scenario.unreadableHolders
+          ? [{ pid: holderPid, instance: 'fixture-holder' }, { pid: holderPid + 1, instance: 'fixture-holder' }]
+          : [{ pid: holderPid, instance: 'fixture-holder', current: true }];
+        return { code: 0, stdout: JSON.stringify({ holders }), stderr: '' };
       }
       if (scenario.pendingRoot && args[0] === 'ls' && !args.includes('--label') && metadataReads > 0 && !job.details.t10) {
         record('pending root appears');
@@ -1903,6 +1976,7 @@ test('coordinator holds main for an uncached POSIX worktree command', async (t) 
       if (args[0] === 'get' && args[1] === address) record('candidate detail');
       return reply;
     };
+    const zombieState = () => (scenario.zombie?.before && zombieStatReads <= 1 ? scenario.zombie.before : scenario.zombie?.state);
     const processes = () => {
       const terminal = scenario.darwin ? 'ttys007' : 'pts/7';
       const coordinatorTerminal = scenario.darwin ? 'ttys005' : 'pts/5';
@@ -1910,15 +1984,19 @@ test('coordinator holds main for an uncached POSIX worktree command', async (t) 
       const shellGroup = selfForeground ? shellPid : commandPid;
       const changedBirth = (scenario.changedBirth && metadataReads > 1) || (scenario.darwinReplaced && darwinImageRead);
       const rows = [
-        { pid: holderPid, parent: 1, group: holderPid, fg: -1, tty: '?', session: holderPid, device: 0, tick: 100, time: '09:59:59' },
+        { pid: holderPid, parent: 1, group: holderPid, fg: -1, tty: '?', session: holderPid, device: 0, tick: 100, time: '09:59:59',
+          ...(scenario.exited === 'holder' && { state: 'Z', threads: 1 }) },
         { pid: coordinatorPid, parent: holderPid, group: coordinatorPid, fg: coordinatorPid, tty: coordinatorTerminal,
           session: coordinatorPid, device: 34821, tick: 200, time: '10:00:00' },
         { pid: callerPid, parent: scenario.wrongCaller ? 1 : coordinatorPid, group: callerPid, fg: -1, tty: '?',
           session: callerPid, device: 0, tick: 300, time: '10:00:01' },
         { pid: shellPid, parent: shellParent, group: shellPid, fg: shellGroup, tty: terminal,
-          session: shellPid, device: 34823, tick: changedBirth ? 400 : 200, time: changedBirth && selfForeground ? '10:00:02' : '10:00:00' },
+          session: shellPid, device: 34823, tick: changedBirth ? 400 : 200, time: changedBirth && selfForeground ? '10:00:02' : '10:00:00',
+          ...(scenario.exited === 'leader' && { state: 'Z', threads: 1 }) },
       ];
-      if (!selfForeground) rows.push({ pid: commandPid, parent: shellPid, group: commandPid, fg: commandPid, tty: terminal,
+      if (scenario.zombie) rows.push({ pid: zombiePid, parent: selfForeground ? shellPid : commandPid, group: shellGroup, fg: shellGroup, tty: terminal,
+        session: shellPid, device: 34823, tick: 300, time: '10:00:01', state: zombieState(), threads: scenario.zombie.threads });
+      if (!selfForeground && !scenario.zombie?.only) rows.push({ pid: commandPid, parent: shellPid, group: commandPid, fg: commandPid, tty: terminal,
         session: shellPid, device: 34823, tick: changedBirth ? 400 : 300, time: changedBirth ? '10:00:02' : '10:00:01' });
       if (scenario.extraRoot) rows.push({ pid: 4200, parent: holderPid, group: 4200, fg: 4200, tty: 'ttys008',
         session: 4200, device: 34824, tick: 300, time: '10:00:01' });
@@ -1928,6 +2006,10 @@ test('coordinator holds main for an uncached POSIX worktree command', async (t) 
       record(`/proc/${pid}/cwd`);
       if (scenario.missingCwd) throw new Error(sentinel);
       if (pid === shellPid) return selfForeground ? worktree : scratch;
+      if (pid === zombiePid) {
+        if (zombieState() === 'Z') throw new Error(sentinel);
+        return scratch;
+      }
       if (pid === commandPid) {
         cwdReads += 1;
         return scenario.outside || (scenario.cwdChanges && cwdReads === 1) ? scratch : worktree;
@@ -1976,10 +2058,11 @@ test('coordinator holds main for an uncached POSIX worktree command', async (t) 
         return {
           readFile(field) {
             if (field === 'stat') {
+              if (pid === zombiePid) zombieStatReads += 1;
               const row = processes().find((entry) => entry.pid === pid);
               if (!row) throw new Error('native identity disappeared');
               const parent = scenario.linuxReplaced && pid === shellPid ? 1 : row.parent;
-              const stat = ['S', parent, row.group, row.session, row.device, row.fg, ...Array(13).fill(0), row.tick];
+              const stat = [row.state ?? 'S', parent, row.group, row.session, row.device, row.fg, ...Array(11).fill(0), row.threads ?? 0, 0, row.tick];
               return Buffer.from(`${pid} (command name (with parentheses)) ${stat.join(' ')}\n`);
             }
             if (field === 'environ' && [coordinatorPid, shellPid].includes(pid)) {
@@ -1993,6 +2076,7 @@ test('coordinator holds main for an uncached POSIX worktree command', async (t) 
           readLink(field) {
             if (field === 'cwd') return readCwd(pid);
             if (field === 'exe' && pid === shellPid) {
+              if (scenario.unreadableShellExe) throw new Error('shell executable unreadable');
               record('native shell executable');
               return scenario.falseShell ? process.execPath : '/bin/bash';
             }
@@ -2010,7 +2094,7 @@ test('coordinator holds main for an uncached POSIX worktree command', async (t) 
     };
     const result = await followMain(options);
     snapshots.push({ scenario, result, root: rootState(), events, lines: job.lines });
-    pinGit(root, 'worktree', 'remove', worktree);
+    pinGit(root, 'worktree', ...(scenario.missingWorktree ? ['prune'] : ['remove', worktree]));
   }
 
   // Capture all cases before asserting so the first failure still leaves the complete baseline observation.
@@ -2037,6 +2121,16 @@ test('coordinator holds main for an uncached POSIX worktree command', async (t) 
       assert.equal(native, -1, name);
       continue;
     }
+    if (scenario.unreadableHolders) {
+      assert.ok(ancestry >= 0 && events[ancestry].locked, name);
+      assert.equal(native, -1, name);
+      continue;
+    }
+    if (scenario.missingWorktree) {
+      assert.ok(ancestry >= 0 && events[ancestry].locked, name);
+      assert.ok(!events.some(({ kind }) => kind.startsWith('/proc/') || kind.startsWith('environment ')), `${name}: refuse before private reads`);
+      continue;
+    }
     assert.ok(ancestry >= 0 && native > ancestry && events[ancestry].locked, name);
     assert.ok(events.slice(native).every(({ locked }) => locked), name);
     const beforeNative = ['registered worktree', 'holder census'];
@@ -2052,6 +2146,7 @@ test('coordinator holds main for an uncached POSIX worktree command', async (t) 
       assert.equal(privateReads.filter((kind) => kind === `environment ${shellPid}`).length, 1, `${name}: discover bad marker on the scoped root`);
       assert.ok(privateReads.every((kind) => kind === `environment ${shellPid}` || kind === `environment ${coordinatorPid}`), `${name}: no arguments or directory after bad marker`);
     }
+    if (scenario.zombieCwdUnread) assert.ok(!reads.includes(`/proc/${zombiePid}/cwd`), `${name}: an exited member's directory is never read`);
     if (scenario.pendingRoot) assert.ok(reads.includes('pending root appears'), name);
     if (scenario.darwinReplaced) {
       assert.ok(reads.includes('native shell executable'), name);
@@ -2062,16 +2157,16 @@ test('coordinator holds main for an uncached POSIX worktree command', async (t) 
       assert.ok(reads.indexOf('native macOS directory') > reads.indexOf('native shell executable'), name);
       assert.doesNotMatch(lines[0], /\bterminal t9\b/i, name);
     }
-    if (scenario.idle) {
+    if (scenario.idle && !scenario.unreadableShellExe) {
       assert.ok(events.slice(native + 1, events.indexOf(merges[0])).some(({ kind }) => kind === 'native shell arguments'), name);
       assert.ok(!reads.includes(shellLink), `${name}: verified idle never needs its directory`);
     }
     if (scenario.idleChanges) assert.ok(reads.filter((kind) => kind === 'native shell arguments').length >= 2, name);
     if (scenario.cwdChanges) assert.ok(reads.filter((kind) => kind === commandLink).length >= 2, name);
-    if ((!scenario.darwin && code === 7) || scenario.outside) {
+    if ((!scenario.darwin && code === 7) || (scenario.outside && reason !== processIdentity)) {
       const cwdRead = events.findIndex(({ kind }) => kind === (scenario.falseShell ? shellLink : commandLink));
       assert.ok(cwdRead > native, name);
-      if (scenario.outside) {
+      if (scenario.outside && reason !== workingDirectories) {
         const lastRead = events.findLastIndex(({ kind }) => kind === 'native metadata');
         assert.ok(lastRead > cwdRead && (code !== 0 || events.indexOf(merges[0]) > lastRead), name);
       }
@@ -2120,7 +2215,7 @@ test('coordinator holds main for an uncached Windows worktree command', async (t
   const malformedSecret = 'fixture-private-malformed-output-4102';
   const protectedSecret = 'fixture-private-native-argv-4100';
   const held = /\bterminal t9\b/i;
-  const unavailable = /^Root update unavailable: terminal worktree activity could not be verified\.$/;
+  const unavailable = /^Root update unavailable: terminal worktree activity could not be verified \(stage: native process observation\)\.$/;
   const setupUnavailable = /^Root update unavailable: .+/;
   const cases = [
     { name: 'retained labelled prompt with cached child after the verified prompt returns', kind: 'retained idle', code: 0, reason: ROOT_ADVANCED },
@@ -2141,6 +2236,11 @@ test('coordinator holds main for an uncached Windows worktree command', async (t
     { name: 'local tip changes after native probe', kind: 'idle', late: 'local', code: 7, reason: /recorded main refs no longer match/ },
     { name: 'tracking tip changes after native probe', kind: 'idle', late: 'tracking', code: 7, reason: /recorded main refs no longer match/ },
     { name: 'root becomes dirty after native probe', kind: 'idle', late: 'dirty', code: 7, reason: /root checkout is dirty/ },
+    // existing behaviour: a launch folder that cannot be read for a reason other than being missing keeps refusing the write.
+    { name: 'launch folder cannot be read', kind: 'outside', launch: win32.join(outside, 'locked'), code: 1, reason: unavailable },
+    // new behaviour: a deleted launch folder is judged by its nearest existing ancestor.
+    { name: 'deleted launch folder outside every worktree', kind: 'outside', launch: win32.join(outside, 'removed-job', 'src'), code: 0, reason: ROOT_ADVANCED },
+    { name: 'deleted launch folder inside the worktree', kind: 'outside', launch: win32.join(worktreeFolder, 'removed', 'src'), code: 7, reason: held },
   ];
 
   const followMain = Reflect.get(coordinator, 'followMain');
@@ -2151,7 +2251,7 @@ test('coordinator holds main for an uncached Windows worktree command', async (t
     pinGit(root, 'worktree', 'add', worktree, 'job/9');
     const job = jobFixture({ root: projectRoot, spaces: [space('spproject1', basename(root), [], null, projectRoot)], pages: [] });
     job.details.t0 = { ...WINDOWS_RUNNING, address: 't0', cwd: projectRoot };
-    const launchFolder = kind === 'idle' || kind === 'retained idle' ? worktreeFolder : outside;
+    const launchFolder = scenario.launch ?? (kind === 'idle' || kind === 'retained idle' ? worktreeFolder : outside);
     const cachedForeground = kind === 'idle' || kind === 'retained idle'
       ? { name: 'node.exe', pid: commandPid, cwd: commandFolder, argv: [WINDOWS_NODE, 'task.mjs'] }
       : { name: image, pid: shellPid, cwd: outside, argv: promptArgv };
@@ -2220,6 +2320,10 @@ test('coordinator holds main for an uncached Windows worktree command', async (t
           return kind === 'redirected provider' ? redirectedInterpreter : interpreter;
         }
         if (pathKind === 'directory' && absolute === commandFolder) record('command directory');
+        if (pathKind === 'directory' && absolute === win32.join(outside, 'locked')) throw Object.assign(new Error(malformedSecret), { code: 'EACCES' });
+        const missing = [win32.join(outside, 'removed-job', 'src'), win32.join(outside, 'removed-job'),
+          win32.join(worktreeFolder, 'removed', 'src'), win32.join(worktreeFolder, 'removed')];
+        if (pathKind === 'directory' && missing.includes(absolute)) throw Object.assign(new Error(malformedSecret), { code: 'ENOENT' });
         if (pathKind === 'directory' && [projectRoot, outside, worktreeFolder, commandFolder, siblingFolder, accountHome].includes(absolute)) return absolute;
         throw new Error('unexpected native path resolution');
       },
@@ -2747,7 +2851,7 @@ test('ANTI-REGRESSION: a resumed Herdr job keeps its recorded workflow version',
 test('ANTI-REGRESSION: a job whose session cannot be resumed is reported with its cause and no session starts', async (t) => {
   if (OFF_LINUX) return t.skip(OFF_LINUX);
   // Each failed check refuses before any kill or launch, naming the session, its cause and the record to remove.
-  /** @type {[string, (job: any) => void, string | undefined, string, string, RegExp][]} */
+  /** @type {[string, (job: ReturnType<typeof jobFixture>) => void, string | undefined, string, string, RegExp][]} */
   const checks = [
     ['a missing transcript', (job) => addKept(job, 't11', 5, 'finished'), undefined, KEPT_SESSION, 't11', /transcript/i],
     ['a session label that is no v4 UUID', (job) => addKept(job, 't11', 5, 'live', keptLabels(5, { session: '11111111-1111-1111-8111-111111111111' })),
@@ -2781,7 +2885,7 @@ test('ANTI-REGRESSION: a job whose session cannot be resumed is reported with it
 
   // A launch that fails, or a replacement whose labels differ, removes only the replacement and keeps the old record so a
   // later start tries again; nothing falls back to a fresh session.
-  /** @type {[string, (job: any) => void, string[], RegExp][]} */
+  /** @type {[string, (job: ReturnType<typeof jobFixture>) => void, string[], RegExp][]} */
   const launches = [
     ['hc run failing', (job) => { job.launch = { code: 1, stdout: '', stderr: 'name_taken: fabraik-job-5' }; }, [], /name_taken/],
     ['a replacement whose labels differ', (job) => launchesReplacement(job, 't20', keptLabels(5, { runStart: '2026-11-19T13:00:00Z' })), ['t20'], /./],
@@ -2809,7 +2913,7 @@ const coordinatorListing = (terminals) => ({ spaces: [{ ...space('spproject1', '
 const listed = (...addresses) => addresses.map((terminal) => ({ terminal }));
 
 // The `hc get --json` record of a live terminal running `foreground`, started through `argv`, at `status`.
-/** @param {{ foreground?: string, argv?: string[], status?: { state: string } | null, pid?: number, foregroundPid?: number, state?: string }} [fields] */
+/** @param {{ foreground?: string, argv?: string[], status?: { state: string, app?: string } | null, pid?: number, foregroundPid?: number, state?: string }} [fields] */
 const liveRecord = ({ foreground = 'claude', argv = ['/usr/bin/env', 'claude'], status = { state: 'idle' }, pid = 100, foregroundPid = 101, state = 'live' } = {}) =>
   ({ state, pid, argv, foreground: { name: foreground, pid: foregroundPid }, status });
 
@@ -2970,6 +3074,7 @@ test('1127 starts the requested runtime in the same Herdr project tab', async (t
     const project = space('spproject1', 'fabraik', [['tbjob5', 'job 5']], null, root);
     const job = jobFixture({ root, spaces: [space('spother', 'elsewhere'), project], pages: READY_BOARD() });
     if (parentRuntime === 'codex') job.details.t0 = { ...codex, status: { app: 'codex', state: 'working' }, address: 't0', cwd: root };
+    if (parentRuntime === 'antigravity') job.details.t0 = { ...agyRecord('idle'), address: 't0', cwd: root };
     const git = gitFor(settingsText({ runtimes, coordinator: { runtime: savedRuntime, model: 'sonnet', effort: 'high' } }), [], { root });
     const start = (choice = {}) => job.start(5, {
       git,
@@ -2982,18 +3087,28 @@ test('1127 starts the requested runtime in the same Herdr project tab', async (t
     return { job, project, start };
   };
 
-  for (const [parentRuntime, savedRuntime, requested, executable] of [
+  // An Antigravity Coordinator starts a Claude Code job at opus and medium, whatever model the setting names for itself.
+  /** @type {{ model: string, effort: string, runtime: 'codex' }} */
+  const named = { model: 'gpt-6-sol', effort: 'high', runtime: 'codex' };
+  /** @type {[string, string, string | undefined, string, { runtimes?: string[], jobChoice?: typeof named, carries?: string[] }?][]} */
+  const rows = [
     ['claude', 'claude', 'codex', codexExecutable],
     ['codex', 'codex', 'claude', 'claude'],
     ['claude', 'codex', undefined, 'claude'],
     ['codex', 'claude', undefined, codexExecutable],
-  ]) {
-    const { job, project, start } = ready(parentRuntime, savedRuntime);
-    const label = [parentRuntime, requested ?? 'omitted'].join(', ');
-    assert.equal(await start(requested ? { runtimeOverride: requested } : {}), 0, label + ': ' + job.lines.join('\n'));
+    ['antigravity', 'antigravity', undefined, 'claude', { carries: ['ANTHROPIC_MODEL=opus', 'CLAUDE_CODE_EFFORT_LEVEL=medium'] }],
+    ['antigravity', 'antigravity', undefined, codexExecutable, { runtimes: ['codex'] }],
+    ['antigravity', 'antigravity', 'codex', codexExecutable],
+    ['antigravity', 'antigravity', undefined, codexExecutable, { jobChoice: named, carries: ['-m gpt-6-sol -c model_reasoning_effort=high'] }],
+  ];
+  for (const [parentRuntime, savedRuntime, requested, executable, { runtimes, jobChoice, carries = [] } = {}] of rows) {
+    const { job, project, start } = ready(parentRuntime, savedRuntime, runtimes);
+    const label = [parentRuntime, requested ?? 'omitted', runtimes?.join('+') ?? 'both installed', jobChoice?.model ?? 'no model'].join(', ');
+    assert.equal(await start({ ...(requested ? { runtimeOverride: requested } : {}), ...(jobChoice ? { jobChoice } : {}) }), 0, label + ': ' + job.lines.join('\n'));
     assert.equal(job.runs().length, 1, label);
     const [run] = job.runs();
     assert.equal(nativeArgv(run).slice(1).find((word) => !/^\w+=/.test(word)), executable, label);
+    for (const words of carries) assert.ok(` ${run.join(' ')} `.includes(` ${words} `), `${label} carries ${words}: ${run.join(' ')}`);
     assert.deepEqual(run.slice(0, 6), ['run', '--bg', '--keep', '--parent', 't0', '--outlive-parent'], label);
     assert.equal(run[run.indexOf('--cwd') + 1], root, label);
     const labels = run.filter((_, i) => run[i - 1] === '--label');
@@ -3747,7 +3862,7 @@ test('coordinator wake exits 1 and sends nothing where the Coordinator tab lists
 // One relay of the panel line over `listing` and the `hc get` records `records` by address: its result and the sends.
 // The namespace is read through the relay's own shape, so the file type-checks where the export is missing.
 /** @typedef {{ relayToCoordinator: (options: { root: string, herdrApp: Function, hc: Function, line: string, platform?: NodeJS.Platform }) => Promise<{ code: number, message: string }> }} Relay */
-/** @param {{ listing: any, records?: Record<string, any> }} scene */
+/** @param {{ listing: object, records?: Record<string, unknown> }} scene */
 async function relayed({ listing, records = {} }) {
   const hcCalls = [];
   const result = await /** @type {Relay} */ (/** @type {unknown} */ (coordinator)).relayToCoordinator({ root: ROOT, herdrApp: herdrAppFor(listing, []), hc: hcFor(records, hcCalls), line: PANEL_LINE });
@@ -3761,7 +3876,7 @@ test('relay sends the panel line only to the one receptive coordinator terminal 
   const shell = liveRecord({ foreground: 'bash', argv: ['/usr/bin/bash'], status: null, foregroundPid: 100 });
   const one = (record) => ({ listing: coordinatorListing(listed('t9')), records: { t9: record } });
   const two = (first, second) => ({ listing: coordinatorListing(listed('t9', 't8')), records: { t9: first, t8: second } });
-  for (const [why, scene] of /** @type {[string, { listing: any, records?: Record<string, any> }][]} */ ([
+  for (const [why, scene] of /** @type {[string, { listing: object, records?: Record<string, unknown> }][]} */ ([
     ['an idle Claude Code coordinator', one(liveRecord())],
     ['an idle Codex coordinator', one(codex('idle'))],
     ['a Codex coordinator that is done', one(codex('done'))],
@@ -3770,7 +3885,7 @@ test('relay sends the panel line only to the one receptive coordinator terminal 
     assert.equal(result.code, 0, `${why}: ${result.message}`);
     assert.deepEqual(result.sends, [['send', 't9', PANEL_LINE]], `${why}: the one line is sent to it`);
   }
-  for (const [why, scene] of /** @type {[string, { listing: any, records?: Record<string, any> }][]} */ ([
+  for (const [why, scene] of /** @type {[string, { listing: object, records?: Record<string, unknown> }][]} */ ([
     ['a Claude Code coordinator asking the owner', one(liveRecord({ status: { state: 'blocked' } }))],
     ['a working Codex coordinator', one(codex('working'))],
     ['a Codex coordinator still starting', one(codex(null))],
@@ -3797,6 +3912,90 @@ test('relay refuses a record for a different coordinator terminal', async () => 
   assert.equal(result.code, 1);
   assert.match(result.message, /\bt9\b/);
   assert.match(result.message, /\bt8\b/);
+});
+
+// The `hc get --json` record of an Antigravity Coordinator started through the launch form, at Herdr status `state` (none where null).
+/** @param {string | null} state */
+const agyRecord = (state) => liveRecord({ foreground: 'agy', argv: ['/usr/bin/env', 'agy'], status: state === null ? null : { app: 'antigravity', state } });
+
+// new behaviour: an agy started directly, whose foreground is the terminal's own process, is a running Coordinator
+test('1211 a live agy Coordinator started directly counts as running and is never replaced', async () => {
+  const direct = liveRecord({ foreground: 'agy', argv: ['agy', '--mode', 'auto', '--model', 'gemini-4-neon-high', '--effort', 'medium', '-i', 'prompt'],
+    status: { app: 'antigravity', state: 'idle' }, pid: 100, foregroundPid: 100 });
+  for (const text of [settingsText(), ANTIGRAVITY_SETTING]) {
+    const there = await opened({ listing: coordinatorListing(listed('t9')), records: { t9: direct }, text });
+    assert.equal(there.code, 5, there.said);
+    assert.match(there.said, /tbc/);
+    assert.deepEqual(there.app, [['ls']], 'no tab is opened or closed');
+    assert.deepEqual(there.hcCalls.filter(([kind]) => kind !== 'get'), [], 'nothing is killed or sent');
+  }
+});
+
+test('1211 wakes an Antigravity Coordinator only at the statuses it can receive', async () => {
+  for (const jobQuestion of [false, true]) {
+    const notice = jobQuestion ? 'A job is waiting for an answer in the queue.' : 'A card moved to Ready.';
+    for (const state of ['idle', 'done', 'working']) {
+      const result = await woke({ listing: coordinatorListing(listed('t9')), records: { t9: agyRecord(state) }, jobQuestion });
+      assert.equal(result.code, 0, `${state}: ${result.said}`);
+      assert.deepEqual(result.sends, [['send', 't9', notice]], state);
+    }
+    for (const state of ['blocked', null]) {
+      const result = await woke({ listing: coordinatorListing(listed('t9')), records: { t9: agyRecord(state) }, jobQuestion });
+      assert.equal(result.code, 4, `${state}: ${result.said}`);
+      assert.deepEqual(result.sends, [], `${state}: nothing is sent`);
+    }
+    const starting = liveRecord({ foreground: 'env', status: null, foregroundPid: 100 });
+    for (const other of [agyRecord('idle'), starting]) {
+      const ambiguous = await woke({ listing: coordinatorListing(listed('t9', 't8')), records: { t9: agyRecord('done'), t8: other }, jobQuestion });
+      assert.equal(ambiguous.code, 4, ambiguous.said);
+      assert.deepEqual(ambiguous.sends, [], ambiguous.said);
+      assert.match(ambiguous.said, /ambiguous|more than one/i);
+    }
+  }
+});
+
+test('1211 relays a panel answer to an idle or done Antigravity Coordinator only', async () => {
+  for (const state of ['idle', 'done']) {
+    const result = await relayed({ listing: coordinatorListing(listed('t9')), records: { t9: agyRecord(state) } });
+    assert.equal(result.code, 0, `${state}: ${result.message}`);
+    assert.deepEqual(result.sends, [['send', 't9', PANEL_LINE]], state);
+  }
+  for (const state of ['working', 'blocked']) {
+    const result = await relayed({ listing: coordinatorListing(listed('t9')), records: { t9: agyRecord(state) } });
+    assert.equal(result.code, 4, `${state}: ${result.message}`);
+    assert.deepEqual(result.sends, [], `${state}: nothing is sent`);
+    assert.match(result.message, /^[^\n]+$/, `${state}: one line says why`);
+    assert.match(result.message, new RegExp(`its status is "${state}"`), `${state}: names its status, not a start`);
+  }
+});
+
+test('1211 a Codex or Antigravity Coordinator whose Herdr status names another program takes no wake or answer', async () => {
+  const mismatched = [
+    ['an agy foreground with a Claude Code status', liveRecord({ foreground: 'agy', argv: ['/usr/bin/env', 'agy'], status: { app: 'claude-code', state: 'idle' } })],
+    ['a codex foreground with an Antigravity status', liveRecord({ foreground: 'codex', argv: ['/usr/bin/env', 'codex', '--no-daemon'], foregroundPid: 100, status: { app: 'antigravity', state: 'idle' } })],
+  ];
+  for (const [why, record] of mismatched) {
+    const scene = { listing: coordinatorListing(listed('t9')), records: { t9: record } };
+    for (const jobQuestion of [false, true]) {
+      const woken = await woke({ ...scene, jobQuestion });
+      assert.equal(woken.code, 4, `${why}: ${woken.said}`);
+      assert.deepEqual(woken.sends, [], `${why}: no wake is sent`);
+    }
+    const answered = await relayed(scene);
+    assert.equal(answered.code, 4, `${why}: ${answered.message}`);
+    assert.deepEqual(answered.sends, [], `${why}: no answer is sent`);
+    assert.match(answered.message, /^[^\n]+$/, `${why}: one line says why`);
+  }
+});
+
+test('1211 an Antigravity terminal that is not live is not running, and a Claude Coordinator is woken beside a running one', async () => {
+  const stopped = liveRecord({ foreground: 'agy', argv: ['/usr/bin/env', 'agy'], status: { app: 'antigravity', state: 'idle' }, state: 'finished' });
+  const replaced = await opened({ listing: coordinatorListing(listed('t9')), records: { t9: stopped }, text: ANTIGRAVITY_SETTING });
+  assert.equal(replaced.code, 0, replaced.said);
+
+  const both = await woke({ listing: coordinatorListing(listed('t8', 't9')), records: { t8: liveRecord({ status: { state: 'idle' } }), t9: agyRecord('idle') } });
+  assert.equal(both.code, 0, both.said);
+  assert.deepEqual(both.sends, [['send', 't8', 'A card moved to Ready.']]);
 });
 
 const closes = (app) => app.filter(([kind, command]) => kind === 'do' && command === 'tab.close');
@@ -4246,6 +4445,75 @@ test('1126 the Codex Coordinator launches with the question role on POSIX and Wi
   });
 });
 
+const ANTIGRAVITY_SETTING = settingsText({ coordinator: { runtime: 'antigravity' } });
+const agyArgs = (model, effort, login = 'owner') => ['--mode', 'auto', '--model', model, '--effort', effort, '-i', prompt(login)];
+
+// new behaviour: an Antigravity Coordinator opens only where fetched main saves it, in auto mode with no permission flag
+test('1211 opens an Antigravity Coordinator only where the settings opt in, as agy in auto mode with the settings model and effort', async () => {
+  const listing = { spaces: [space('spproject1', 'fabraik', [['tb1', '1']], null, ROOT)] };
+  for (const [why, text, runtime, argv] of /** @type {[string, string, string | undefined, string[]][]} */ ([
+    ['the saved default', ANTIGRAVITY_SETTING, undefined, ['/usr/bin/env', 'agy', ...agyArgs('gemini-4-neon-high', 'medium')]],
+    ['a chosen Antigravity open', ANTIGRAVITY_SETTING, 'antigravity', ['/usr/bin/env', 'agy', ...agyArgs('gemini-4-neon-high', 'medium')]],
+    ['a named model and effort', settingsText({ coordinator: { runtime: 'antigravity', model: 'gemini-4-neon-low', effort: 'high' } }), undefined,
+      ['/usr/bin/env', 'agy', ...agyArgs('gemini-4-neon-low', 'high')]],
+  ])) {
+    const opens = await opened({ listing, text, runtime });
+    assert.equal(opens.code, 0, `${why}: ${opens.said}`);
+    assert.deepEqual(newTabs(opens.app).map((args) => flagsOf(args).argv), [argv], why);
+  }
+
+  const refused = await opened({ listing, runtime: 'antigravity' });
+  assert.equal(refused.code, 1, refused.said);
+  assert.match(refused.said, /antigravity/);
+  assert.deepEqual(refused.app.filter(([kind]) => kind === 'do'), [], 'nothing is started');
+});
+
+test('1211 the Windows Coordinator launch runs agy in auto mode with the model and effort and no permission flag', async () => {
+  const winTab = await opened({ listing: windowsSpace(), root: WINDOWS_ROOT, platform: 'win32', node: WINDOWS_NODE, text: ANTIGRAVITY_SETTING });
+  assert.equal(winTab.code, 0, winTab.said);
+  assert.deepEqual(newTabs(winTab.app).map((args) => flagsOf(args).argv), [
+    ['C:\\Program Files\\nodejs\\node.exe', 'C:\\r\\scripts\\coordinator.mjs', 'launch', '--runtime', 'antigravity', '--login', 'owner',
+      '--model', 'gemini-4-neon-high', '--effort', 'medium'],
+  ]);
+  const winChild = await launched({ runtime: 'antigravity', login: 'owner', model: 'gemini-4-neon-low', effort: 'high' });
+  assert.equal(winChild.code, 0, winChild.said);
+  assert.deepEqual(winChild.calls, [{ program: 'agy', args: agyArgs('gemini-4-neon-low', 'high'), stdio: 'inherit', env: { PATH: 'C:\\bin' } }]);
+});
+
+test('1211 a one-off Claude Code open under a saved Antigravity setting launches opus at medium', async () => {
+  const named = settingsText({ coordinator: { runtime: 'antigravity', model: 'gemini-4-neon-low', effort: 'high' } });
+  for (const text of [ANTIGRAVITY_SETTING, named]) {
+    const posix = await opened({ listing: { spaces: [space('spproject1', 'fabraik', [['tb1', '1']], null, ROOT)] }, text, runtime: 'claude' });
+    assert.equal(posix.code, 0, posix.said);
+    assert.deepEqual(newTabs(posix.app).map((args) => flagsOf(args).argv), [argvFor('opus', 'medium', 'owner')]);
+    const winTab = await opened({ listing: windowsSpace(), root: WINDOWS_ROOT, platform: 'win32', node: WINDOWS_NODE, text, runtime: 'claude' });
+    assert.equal(winTab.code, 0, winTab.said);
+    assert.deepEqual(newTabs(winTab.app).map((args) => flagsOf(args).argv), [
+      ['C:\\Program Files\\nodejs\\node.exe', 'C:\\r\\scripts\\coordinator.mjs', 'launch', '--runtime', 'claude', '--login', 'owner', '--model', 'opus', '--effort', 'medium'],
+    ]);
+  }
+});
+
+test('1211 the command line accepts an Antigravity open and launch and still refuses an Antigravity start', (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const listing = (name, root) => ({ spaces: [space('spproject1', name, [], null, root)] });
+  const opens = wireFixture(t, { listing, text: ANTIGRAVITY_SETTING });
+  for (const args of [['open', '--runtime', 'antigravity'], ['open', '--login', 'owner', '--runtime', 'antigravity']]) {
+    const done = opens.run(args);
+    assert.equal(done.status, 0, args.join(' ') + done.stdout + done.stderr);
+  }
+  const agy = (login) => ['/usr/bin/env', 'agy', ...agyArgs('gemini-4-neon-high', 'medium', login)];
+  assert.deepEqual(newTabs(opens.calls().filter(({ tool }) => tool === 'herdr-app').map(({ args }) => args)).map((args) => flagsOf(args).argv),
+    [agy('octocat'), agy('owner')]);
+
+  const wire = wireFixture(t, { listing, text: ANTIGRAVITY_SETTING });
+  const launch = wire.run(['launch', '--runtime', 'antigravity', '--login', 'owner', '--model', 'gemini-4-neon-low', '--effort', 'high']);
+  assert.doesNotMatch(launch.stderr, /^usage: /, 'the launch parses');
+  const refused = wire.run(['start', '5', '--login', 'owner', '--runtime', 'antigravity']);
+  assert.equal(refused.status, 2, refused.stdout + refused.stderr);
+  assert.match(refused.stderr, /^usage: node scripts\/coordinator\.mjs /);
+});
+
 // new behaviour: a runtime that cannot be started is named with its cause
 test('the coordinator launch prints why the runtime did not run and exits 1', async () => {
   const failed = await launched({ runtime: 'claude', login: 'owner', model: 'opus', effort: 'medium' },
@@ -4286,7 +4554,7 @@ test('two coordinator opens racing leave one Coordinator tab, and the second clo
   const herdrApp = async (args) => {
     app.push(args);
     if (args[0] === 'ls') return { code: 0, stdout: JSON.stringify({ spaces }), stderr: '' };
-    if (args[1] === 'tab.new') spaces[0].tabs.push(/** @type {any} */ ({ id: 'tbnew', name: 'Coordinator', terminals: [{ terminal: 'tnew' }] }));
+    if (args[1] === 'tab.new') spaces[0].tabs.push(/** @type {{ id: string, name: string }} */ ({ id: 'tbnew', name: 'Coordinator', terminals: [{ terminal: 'tnew' }] }));
     return { code: 0, stdout: '{}', stderr: '' };
   };
   const starting = liveRecord({ foreground: 'env', status: null, foregroundPid: 100 });
@@ -4693,12 +4961,29 @@ test('coordinator open refuses a space holding more than one Coordinator tab', a
 // comments from `tracker.comments` (none where it names none), the open draft pull requests `tracker.drafts`, and a
 // `rate_limit` probe with an allowance left; any other call fails. When enabled, the fake Codex records the app-server
 // working directory and the incoming messages in the same log as Herdr.
-/** @param {import('node:test').TestContext} t @param {{ listing: any, hc?: Record<string, string | string[]> | ((main: string) => Record<string, string | string[]>), text?: string, login?: string | null, codexHooks?: (root: string) => unknown, repository?: { branches: number[], worktrees: number[] }, tracker?: { nodes: any[], comments: Record<number, string[]>, drafts: { number: number, headRefName: string }[] } }} options */
+// Each of `projects` is a repository of one empty commit beside the project folder, under that name, whose origin is the
+// enrolled owner's GitHub repository of that name: the fake git passes a read of a folder's origin, and the top-level and
+// common-directory reads made inside such a repository, through to the real git. The fake gh answers a board listing that
+// names an owner `tracker.boards` holds with that owner's page, `api users/<owner> --jq .type` with User, and a card's
+// issue read with its state in `tracker.issues`, whose cards have no comments. With `ownerQuota` that owner read is refused,
+// and the `rate_limit` probe answers that the REST allowance is spent until RESET_SECONDS. Each of `linked` is a linked
+// worktree of the project folder beside it, under that name, whose top-level and common-directory reads pass to the real git.
+/** @param {import('node:test').TestContext} t @param {{ listing: (name: string, root: string) => unknown, hc?: Record<string, string | string[]> | ((main: string) => Record<string, string | string[]>), text?: string, login?: string | null, codexHooks?: (root: string) => unknown, repository?: { branches: number[], worktrees: number[] }, projects?: string[], linked?: string[], ownerQuota?: boolean, tracker?: { nodes: any[], comments: Record<number, string[]>, drafts: { number: number, headRefName: string }[], boards?: Record<string, any>, issues?: Record<number, string> } }}options any because typed tracker nodes fail tsc where `content` is null or an untyped record (TS2322 at 6805 for `content: Record<string, unknown> | null`) and line 4769 reads `content.number` */
 function wireFixture(t, { listing, hc = {}, text = settingsText({ coordinator: { model: 'sonnet', effort: 'high' } }),
-  login = 'octocat\n', codexHooks, repository = { branches: [], worktrees: [] },
+  login = 'octocat\n', codexHooks, repository = { branches: [], worktrees: [] }, projects = [], linked = [], ownerQuota = false,
   tracker = { nodes: [], comments: {}, drafts: [] } }) {
   const root = join(realpathSync(mkdtempSync(join(tmpdir(), 'coordinator-wire-'))), 'Wire Project');
   const main = pinGit(committedRoot(root), 'rev-parse', 'refs/heads/main');
+  const clones = projects.map((name) => {
+    const clone = committedRoot(join(dirname(root), name));
+    pinGit(clone, 'remote', 'add', 'origin', `https://github.com/${ENROLLED_OWNER}/${name}.git`);
+    return clone;
+  });
+  const worktrees = linked.map((name) => {
+    const worktree = join(dirname(root), name);
+    pinGit(root, 'worktree', 'add', '--detach', worktree);
+    return worktree;
+  });
   const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
   const hcReplies = typeof hc === 'function' ? hc(main) : hc;
   const bin = join(dirname(root), 'bin');
@@ -4721,7 +5006,9 @@ function wireFixture(t, { listing, hc = {}, text = settingsText({ coordinator: {
   const worktreeReadNul = [...worktreeRead, '-z'];
   fake('git', `const line = args.join(' ');
 const say = (text) => process.stdout.write(text);
-if (process.env.FABRAIK_TEST_FOLLOW_MAIN_GIT === '1' || line.includes('--end-of-options') || ['merge-base', 'cat-file'].includes(args[0]) || line === 'rev-parse --show-object-format') {
+const originRead = args[0] === '-C' && args.slice(2).join(' ') === 'config --get remote.origin.url';
+const inClone = ${JSON.stringify([...clones, ...worktrees])}.includes(process.cwd()) && (line.includes('--show-toplevel') || line.includes('--git-common-dir'));
+if (process.env.FABRAIK_TEST_FOLLOW_MAIN_GIT === '1' || originRead || inClone || line.includes('--end-of-options') || ['merge-base', 'cat-file'].includes(args[0]) || line === 'rev-parse --show-object-format') {
   const done = require('node:child_process').spawnSync(${JSON.stringify(realGit)}, args, { input: require('node:fs').readFileSync(0), maxBuffer: 64 * 1024 * 1024 });
   process.stdout.write(done.stdout);
   process.stderr.write(done.stderr);
@@ -4766,21 +5053,30 @@ lines.on('line', (line) => {
     process.exit(1);
   }
 });`);
-  const details = Object.fromEntries(tracker.nodes.map(({ content }) => [content.number, cardDetail(content.number, tracker.comments[content.number] ?? [])]));
-  const replies = { board: leanBoardPage(tracker.nodes), issues: issuesPage([]), details, drafts: tracker.drafts };
+  const boards = tracker.boards ?? {};
+  const issueStates = tracker.issues ?? {};
+  const boardNumbers = Object.values(boards).flatMap((page) => Object.values(page.data)[0].projectV2.items.nodes.map(({ content }) => content.number));
+  const details = Object.fromEntries([...boardNumbers, ...Object.keys(issueStates).map(Number)].map((number) => [number, cardDetail(number, [])]));
+  Object.assign(details, Object.fromEntries(tracker.nodes.map(({ content }) => [content.number, cardDetail(content.number, tracker.comments[content.number] ?? [])])));
+  const replies = { board: leanBoardPage(tracker.nodes), boards, issueStates, issues: issuesPage([]), details, drafts: tracker.drafts };
   fake('gh', `const replies = ${JSON.stringify(replies)};
 const query = args.find((arg) => arg.startsWith('query=')) ?? '';
 const say = (value) => process.stdout.write(JSON.stringify(value));
-if (args[0] === 'api' && args[1] === 'rate_limit') say({ resources: { graphql: { limit: 5000, remaining: 4999, reset: 1 }, core: { limit: 5000, remaining: 4999, reset: 1 } } });
+if (args[0] === 'api' && args[1] === 'rate_limit') say({ resources: { graphql: { limit: 5000, remaining: 4999, reset: 1 }, core: ${JSON.stringify(ownerQuota ? { limit: 5000, remaining: 0, reset: RESET_SECONDS } : { limit: 5000, remaining: 4999, reset: 1 })} } });
 else if (args.join(' ') === 'api user --jq .login') {
   const login = ${JSON.stringify(login)};
   if (login === null) { process.stderr.write('fake gh: login unavailable'); process.exit(1); }
   process.stdout.write(login);
 }
 else if (args[0] === 'pr' && args[1] === 'list' && args.includes('--draft')) say(replies.drafts);
+else if (args[0] === 'api' && /^users\\/[^/]+$/.test(args[1]) && args.slice(2).join(' ') === '--jq .type') {
+  if (${ownerQuota}) { process.stderr.write('gh: API rate limit exceeded for user ID 12345. (HTTP 403)'); process.exit(1); }
+  process.stdout.write('User\\n');
+}
+else if (args[0] === 'issue' && args[1] === 'view' && replies.issueStates[args[2]] !== undefined) say({ state: replies.issueStates[args[2]] });
 else if (query.includes('fragment CardDetails')) say({ data: { repository: Object.fromEntries([...query.matchAll(/\\bi(\\d+): issue\\(number:/g)].map(([, n]) => ['i' + n, replies.details[n] ?? null])) } });
 else if (/\\bissues\\(/.test(query)) say(replies.issues);
-else if (/\\bprojectV2\\(number:/.test(query) && /\\bitems\\(first:/.test(query) && !args.some((arg) => arg.startsWith('endCursor='))) say(replies.board);
+else if (/\\bprojectV2\\(number:/.test(query) && /\\bitems\\(first:/.test(query) && !args.some((arg) => arg.startsWith('endCursor='))) say(replies.boards[/\\blogin:"([^"]+)"/.exec(query)?.[1]] ?? replies.board);
 else { process.stderr.write('fake gh: unexpected ' + args.join(' ')); process.exit(1); }`);
   const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)) : []);
   const run = (args, env = {}, cwd = root) => spawnSync(process.execPath, [COMMAND, ...args], { cwd, encoding: 'utf8', timeout: 20_000,
@@ -4835,6 +5131,7 @@ process.stdout.write(JSON.stringify(reply[1]));
 import child from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
+import { promisify } from 'node:util';
 for (const key of ['spawn', 'spawnSync', 'execFile', 'execFileSync']) {
   const original = child[key];
   child[key] = (file, ...args) => {
@@ -4844,6 +5141,16 @@ for (const key of ['spawn', 'spawnSync', 'execFile', 'execFileSync']) {
     }
     return original(file, ...args);
   };
+  // The wrapper would drop execFile's promisify.custom, so promisify(execFile) would resolve a bare string.
+  if (original[promisify.custom]) {
+    child[key][promisify.custom] = (file, ...args) => {
+      if (/(?:^|[\\\\/])(?:hc|herdr-app)(?:\\.exe)?$/i.test(file)) {
+        appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify({ tool: file }) + '\\n');
+        throw new Error('fixture blocks Herdr calls');
+      }
+      return original[promisify.custom](file, ...args);
+    };
+  }
 }
 syncBuiltinESMExports();
 `);
@@ -5021,7 +5328,7 @@ function deliveryWorld(t, { previous = OPEN_PR } = {}) {
     const signal = AbortSignal.timeout(5000);
     while (!predicate()) await once(notifications, 'receipt', { signal });
   };
-  /** @type {Map<string, any>} */
+  /** @type {Map<string, { state?: string, labels: Record<string, string>, [field: string]: unknown }>} */
   const terminals = new Map();
   /** @type {{ address: string, phase: string, reason?: string, repo?: string, pr?: number }[]} */
   const labels = [];
@@ -5178,7 +5485,7 @@ test('Herdr delivery queues jobs on the same repository and isolates other repos
   const a = world.job(17);
   const b = world.job(18);
   const c = world.job(19, { repo: 'example/two' });
-  /** @type {[any, { result: Promise<number> }][]} */
+  /** @type {[ReturnType<ReturnType<typeof deliveryWorld>["job"]>, { result: Promise<number> }][]} */
   const holds = [];
   try {
     const first = a.go(HOLD);
@@ -5341,6 +5648,28 @@ test('ANTI-REGRESSION: Herdr delivery holds and readies a pull request whose set
     await stopDelivery(job, hold);
   }
   assert.equal(job.output.some((line) => /holds a key besides/.test(line)), false, job.output.join('\n'));
+});
+
+// new behaviour: a held delivery's merge watch reads GitHub through the watch's own read, never the delivery's own `gh`.
+test("a held Herdr delivery hands its merge watch the watch's own GitHub read", async (t) => {
+  if (DELIVERY_LINUX_ONLY) return t.skip(DELIVERY_LINUX_ONLY);
+  const world = deliveryWorld(t);
+  const job = world.job(17);
+  const hold = await heldDelivery(world, job);
+  try {
+    await armPrior(world, job);
+    const ghRead = async () => { throw new Error('the stub watch makes no GitHub read'); };
+    const handed = [];
+    assert.equal(await job.run(['17', '--held-delivery'], { ghRead, watch: async (_pr, { output, ghExec, coordinated }) => {
+      handed.push(ghExec);
+      output.log(`required checks passed on ${coordinated.head}`);
+      return 0;
+    } }), 0, job.output.join('\n'));
+    assert.equal(handed.length, 1, 'the delivery opens one watch');
+    assert.ok(handed[0] === ghRead, handed[0] === job.ghExec ? "the watch was handed the delivery's own gh" : 'the watch was handed another read');
+  } finally {
+    await stopDelivery(job, hold);
+  }
 });
 
 // The Windows process chain a job's delivery runs in: the delivery under claude.exe, which the job terminal's foreground (pid 4100) started.
@@ -7110,7 +7439,7 @@ const SUBSCRIPTION_SNAPSHOT = JSON.stringify({ channel: null, seq: 79880, termin
 // A hc over the job terminals `jobs` holds by address, which a case changes as its events arrive, recording every call:
 // `ls` lists the live ones, finished ones too with --all, and each address `twice` holds two times; `get` answers a record;
 // `send` answers the codes `sendCodes` gives in order, then 0.
-/** @param {Record<string, any>} jobs @param {string[][]} calls @param {number[]} sendCodes @param {Set<string>} twice */
+/** @param {Record<string, { state?: unknown }>} jobs @param {string[][]} calls @param {number[]} sendCodes @param {Set<string>} twice */
 function forwardHc(jobs, calls, sendCodes, twice) {
   return async (args) => {
     calls.push(args);
@@ -7346,7 +7675,7 @@ test('forward starts the watch in the job notes tab as a child of the coordinato
   assert.deepEqual(fixture.calls.filter(([verb]) => verb === 'read').at(-1), ['read', 't10', '--lines', '5']);
 });
 
-// new behaviour: forward refuses before any change unless HC_TERMINAL_ID is the sole running Claude or Codex Coordinator
+// new behaviour: forward refuses before any change unless HC_TERMINAL_ID is the sole running Claude, Codex or Antigravity Coordinator
 test('forward refuses when it is not run from the sole coordinator', async () => {
   const other = forwardFixture({ jobs: [{ address: 't5', card: 42, parent: 't3' }] });
   const twin = forwardFixture({ jobs: [{ address: 't5', card: 42, parent: 't3' }] });
@@ -7359,6 +7688,22 @@ test('forward refuses when it is not run from the sole coordinator', async () =>
     assert.deepEqual(fixture.calls.filter(([verb]) => ['run', 'rm', 'send', 'kill'].includes(verb)), [], label);
     assert.ok(!fixture.app.some(([verb]) => verb === 'do'), `${label} changes no tab`);
   }
+});
+
+test('1211 forward starts the watch from the sole Antigravity Coordinator and refuses an unrecognised foreground', async () => {
+  const running = (foreground, status) => ({ ...liveRecord({ foreground, argv: ['/usr/bin/env', foreground], status, foregroundPid: 100 }), address: 't1', cwd: ROOT });
+  const antigravity = forwardFixture({ jobs: [{ address: 't5', card: 42, parent: 't3' }] });
+  antigravity.details.t1 = running('agy', { app: 'antigravity', state: 'idle' });
+  antigravity.replies['read t10'] = { code: 0, stdout: 'forward-ready\n', stderr: '' };
+  assert.equal(await antigravity.forward(), 0, antigravity.lines.join('\n'));
+  assert.deepEqual(antigravity.runs().map((run) => run.slice(0, 4)), [['run', '--bg', '--parent', 't1']]);
+
+  const unrecognised = forwardFixture({ jobs: [{ address: 't5', card: 42, parent: 't3' }] });
+  unrecognised.details.t1 = running('python', { state: 'idle' });
+  assert.equal(await unrecognised.forward(), 1, unrecognised.lines.join('\n'));
+  assert.match(unrecognised.lines.join('\n'), /HC_TERMINAL_ID/);
+  assert.deepEqual(unrecognised.calls.filter(([verb]) => ['run', 'rm', 'send', 'kill'].includes(verb)), []);
+  assert.ok(!unrecognised.app.some(([verb]) => verb === 'do'), 'no tab is changed');
 });
 
 // new behaviour: the coordinator's own forwarder that stopped with a failure is reported, kept for reading, and not replaced
@@ -8121,4 +8466,579 @@ test('the launch-job command starts claude with the job marks in its environment
   const run = spawnSync(process.execPath, [COMMAND, 'launch-job', 'A=1', 'B=2', 'claude', '--x', 'y'], { encoding: 'utf8', env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH}` } });
   assert.equal(run.stdout, 'A=1 B=2\nargs=--x y\n', run.stderr);
   assert.equal(run.status, 7);
+});
+
+// The home coordinator runs each enrolled project from the home: the owner of every enrolled project below, its board number
+// 7, and an enrolled clone whose origin reads as that owner's GitHub repository of the clone's name while fetches stay local.
+const ENROLLED_OWNER = 'enrolled-owner';
+function enrolledRepository(t, name) {
+  const clone = fabraikRepository(t, name);
+  const origin = `https://github.com/${ENROLLED_OWNER}/${name}.git`;
+  pinGit(clone, 'remote', 'set-url', 'origin', origin);
+  pinGit(clone, 'config', `url.${dirname(clone)}.insteadOf`, origin);
+  return clone;
+}
+// A home beside the clone `clone`: a repository of one empty commit named home.
+const homeBeside = (clone) => committedRoot(join(dirname(clone), 'home'));
+// A start of the clone `root` from `home`: the home space holds the Coordinator t0, running from the home, and an empty tab
+// job 5 tbhomejob5; `project` is the clone's own space and `others` the further spaces listed between them.
+/** @param {{ root: string, home: string, project: object, others?: object[], pages?: unknown, branches?: number[] }} options */
+function homeJobFixture({ root, home, project, others = [], pages = READY_BOARD(), branches = [] }) {
+  const job = jobFixture({ root, coordinatorFolder: home, pages, branches,
+    spaces: [space('sphome', 'home', [['tbhomejob5', 'job 5']], null, home), ...others, project] });
+  job.details.t0.cwd = home;
+  return job;
+}
+const runFlag = (run, flag) => run[run.indexOf(flag) + 1];
+const runLabels = (run) => run.filter((_, index) => run[index - 1] === '--label');
+const changingCalls = (job) => job.calls.filter(([verb]) => ['label', 'send', 'run'].includes(verb));
+
+// new behaviour
+test("coordinator home: two enrolled projects each start card 5 under the home's coordinator", async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const enrolled = enrolledRepository(t, 'enrolled');
+  const second = enrolledRepository(t, 'second');
+  const home = homeBeside(enrolled);
+  const first = homeJobFixture({ root: enrolled, home, project: space('spenrolled', 'enrolled', [['tbprojjob5', 'job 5']], null, enrolled) });
+  // The second start also lists the first project's live job 5, in the first project's own space.
+  const next = homeJobFixture({ root: second, home, project: space('spsecond', 'second', [['tbprojjob5', 'job 5']], null, second),
+    others: [space('spenrolled', 'enrolled', [['tbfirstjob5', 'job 5']], null, enrolled)] });
+  next.addJob('t20', 5, 'claude', 'working', { 'fabraik.space': 'spenrolled', 'herdr.space': 'spenrolled', 'herdr.tab': 'tbfirstjob5' });
+  Object.assign(next.terminals[0], { name: 'enrolled-job-5', cwd: enrolled });
+  next.details.t20.name = 'enrolled-job-5';
+  next.launch = { code: 0, stdout: JSON.stringify({ address: 't21' }), stderr: '' };
+  for (const { job, root, projectSpace, name } of [{ job: first, root: enrolled, projectSpace: 'spenrolled', name: 'enrolled-job-5' },
+    { job: next, root: second, projectSpace: 'spsecond', name: 'second-job-5' }]) {
+    assert.equal(await job.start(5, { coordinatorRoot: home }), 0, `${name}: ${job.lines.join('\n')}`);
+    const runs = job.runs();
+    assert.equal(runs.length, 1, name);
+    const [run] = runs;
+    assert.equal(runFlag(run, '--parent'), 't0', name);
+    assert.equal(runFlag(run, '--name'), name);
+    assert.equal(runFlag(run, '--cwd'), root, name);
+    const labels = runLabels(run);
+    for (const label of [`herdr.space=${projectSpace}`, 'herdr.tab=tbprojjob5', `fabraik.space=${projectSpace}`, 'fabraik.card=5']) {
+      assert.ok(labels.includes(label), `${name}: ${label} in ${labels.join(' ')}`);
+    }
+    assert.ok(!job.app.some((args) => args[1] === 'tab.new'), `${name}: the project's open tab job 5 is reused`);
+  }
+});
+
+// new behaviour
+test("coordinator home: start refuses while the project's own space still runs a Coordinator", async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const enrolled = enrolledRepository(t, 'enrolled');
+  const home = homeBeside(enrolled);
+  const project = withCoordinator(space('spenrolled', 'enrolled', [['tbprojjob5', 'job 5']], null, enrolled), ['t7']);
+  project.tabs = project.tabs.map((tab) => (tab.name === 'Coordinator' ? { ...tab, id: 'tbownc' } : tab));
+  const job = homeJobFixture({ root: enrolled, home, project });
+  job.details.t7 = { ...liveRecord({ pid: 107, foregroundPid: 108 }), address: 't7', cwd: enrolled };
+  assert.equal(await job.start(5, { coordinatorRoot: home }), 1, job.lines.join('\n'));
+  assert.equal(job.lines.at(-1),
+    `Card 5 not started: ${enrolled} is coordinated from the home, but its own space spenrolled still runs a Coordinator; close it first.`);
+  assert.deepEqual(changingCalls(job), []);
+});
+
+// new behaviour
+test("coordinator home: an enrolled project's notes forwarder runs the home's copy under its own name", async () => {
+  const home = '/srv/projects/home';
+  /** @type {Record<string, string>} */
+  const roots = { spenrolled: '/srv/projects/enrolled', spsecond: '/srv/projects/second' };
+  // A forward for the project of space `id` from the home's Coordinator t1, whose spaces hold an earlier coordinator's live job
+  // in each project space `jobs` names, and the finished forwarders of t1 `forwarders` names.
+  /** @param {string} id @param {{ jobs?: string[], forwarders?: { address: string, space: string, tab: string }[] }} options */
+  const forwardFor = (id, { jobs = [], forwarders = [] }) => {
+    const fixture = jobFixture({ root: roots[id], coordinatorFolder: home, pages: READY_BOARD(), spaces: [space('sphome', 'home', [['tbhome1', '1']], null, home),
+      space('spenrolled', 'enrolled', [['tbenrolled1', '1']], null, roots.spenrolled),
+      space('spsecond', 'second', forwarders.length ? [['tbsecond1', '1'], ['tbsecondnotes', 'job notes']] : [['tbsecond1', '1']], null, roots.spsecond)] });
+    const { t0: coordinatorRecord } = fixture.details;
+    delete fixture.details.t0;
+    fixture.details.t1 = { ...coordinatorRecord, address: 't1', cwd: home };
+    fixture.coordinatorAddresses = ['t1'];
+    jobs.forEach((jobSpace, index) => {
+      const address = `t${5 + index}`;
+      fixture.addJob(address, 42 + index, 'claude', 'working', { 'fabraik.space': jobSpace });
+      Object.assign(fixture.terminals[fixture.terminals.length - 1], { parent: 't3', cwd: roots[jobSpace] });
+      Object.assign(fixture.details[address], { parent: 't3', status_ms: 100 });
+    });
+    for (const { address, space: forwarderSpace, tab } of forwarders) {
+      const name = `t1-notes-${forwarderSpace.slice(2)}`;
+      fixture.terminals.push({ address, name, parent: 't1', state: 'finished', exit_code: 0, reason: 'exited' });
+      fixture.details[address] = { address, name, state: 'finished', parent: 't1', pid: 300, argv: [process.execPath], foreground: { name: 'node', pid: 300 },
+        status: null, exit_code: 0, reason: 'exited', labels: { 'fabraik.role': 'forwarder', 'fabraik.space': forwarderSpace, 'herdr.tab': tab } };
+    }
+    fixture.replies['read t10'] = { code: 0, stdout: 'forward-ready\n', stderr: '' };
+    return fixture;
+  };
+
+  // One parent starts a forwarder for each project, named for that project, running the home's own command from the home.
+  for (const [id, key] of [['spenrolled', 'enrolled'], ['spsecond', 'second']]) {
+    const fixture = forwardFor(id, { jobs: ['spenrolled', 'spsecond'] });
+    assert.equal(await fixture.forward({ parent: 't1', coordinatorRoot: home }), 0, `${key}: ${fixture.lines.join('\n')}`);
+    const created = fixture.app.filter(([, command]) => command === 'tab.new');
+    assert.deepEqual(created.map((args) => flagsOf(args).space), [id], `${key}: the job notes tab opens in the project's space`);
+    assert.deepEqual(fixture.runs(), [['run', '--bg', '--parent', 't1', '--name', `t1-notes-${key}`, '--cwd', home,
+      '--label', `herdr.space=${id}`, '--label', 'herdr.tab=tb-job-notes', '--label', 'fabraik.role=forwarder', '--label', `fabraik.space=${id}`,
+      '--json', '--', process.execPath, join(home, 'scripts', 'coordinator.mjs'), 'forward-watch', '--coordinator', 't1', '--space', id]], key);
+  }
+
+  // With no earlier job left, the project's finished forwarder is removed and its tab closed by its project-space id.
+  const finished = forwardFor('spsecond', { forwarders: [{ address: 't8', space: 'spsecond', tab: 'tbsecondnotes' }] });
+  assert.equal(await finished.forward({ parent: 't1', coordinatorRoot: home }), 0, finished.lines.join('\n'));
+  assert.deepEqual(finished.calls.filter(([verb]) => verb === 'rm'), [['rm', 't8']]);
+  assert.deepEqual(finished.app.filter(([, command]) => command === 'tab.close'), [['do', 'tab.close', '--id', 'tbsecondnotes']]);
+  assert.deepEqual(finished.runs(), []);
+});
+
+// new behaviour
+test('coordinator home: a Codex job for an enrolled project is refused before any label, send or run', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const enrolled = enrolledRepository(t, 'enrolled');
+  const home = homeBeside(enrolled);
+  const refusal = 'Card 5 not started: a Codex job in a project the home coordinates cannot bind to its coordinator; start it as a Claude Code job.';
+  const project = () => space('spenrolled', 'enrolled', [['tbprojjob5', 'job 5']], null, enrolled);
+  const settings = settingsText({ runtimes: ['claude', 'codex'] });
+  /** @param {ReturnType<typeof homeJobFixture>} job @param {number[]} branches @param {Record<string, unknown>} options */
+  const startFrom = async (job, branches, options) => {
+    const hooks = [];
+    const status = await job.start(5, { coordinatorRoot: home, git: gitFor(settings, [], { root: enrolled, branches }),
+      checkCodexHooks: async () => {
+        hooks.push('checked');
+        return { status: 'ready', executable: codexExecutable, verifyExecutable: () => {} };
+      },
+      readCodexBinding: () => null, ...options });
+    return { status, hooks };
+  };
+
+  // A fresh start that asks for Codex.
+  const fresh = homeJobFixture({ root: enrolled, home, project: project() });
+  const freshly = await startFrom(fresh, [], { runtimeOverride: 'codex' });
+  assert.equal(freshly.status, 1, fresh.lines.join('\n'));
+  assert.equal(fresh.lines.at(-1), refusal);
+  assert.deepEqual(changingCalls(fresh), [], 'a fresh Codex choice');
+  assert.deepEqual(freshly.hooks, [], 'a fresh Codex choice checks no Codex hooks');
+
+  // A retained stopped Codex job of card 5, which the stopped branch would label and tell to carry on.
+  const stopped = homeJobFixture({ root: enrolled, home, project: project(), pages: [leanBoardPage([issue(5, { status: 'In progress' })])], branches: [5] });
+  stopped.addJob('t15', 5, 'codex', 'done', { 'fabraik.stopped': 'overload', 'fabraik.space': 'spenrolled', 'fabraik.runtime': 'codex' });
+  Object.assign(stopped.terminals[0], { agent: 'codex', cwd: enrolled, name: 'enrolled-job-5' });
+  const record = stopped.details.t15;
+  Object.assign(record, { name: 'enrolled-job-5', cwd: enrolled, argv: nativeArgv(codexJobRunArgs('t0', RUN_AT, undefined)),
+    foreground: { name: 'codex', pid: record.pid, argv: [codexExecutable, '--no-daemon'], cwd: enrolled }, status: { app: 'codex', state: 'done' } });
+  const retained = await startFrom(stopped, [5], {});
+  assert.equal(retained.status, 1, stopped.lines.join('\n'));
+  assert.equal(stopped.lines.at(-1), refusal);
+  assert.deepEqual(changingCalls(stopped), [], 'a retained stopped Codex job');
+  assert.deepEqual(retained.hooks, [], 'a retained stopped Codex job checks no Codex hooks');
+  assert.equal(record.labels['fabraik.stopped'], 'overload', 'the stop marker stays');
+});
+
+// new behaviour
+test("coordinator home: follow-main for an enrolled project advances that project's main under the home's coordinator", async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const enrolled = enrolledRepository(t, 'enrolled');
+  const home = homeBeside(enrolled);
+  const localOid = pinGit(enrolled, 'rev-parse', 'refs/heads/main');
+  const fetchedOid = advanceMain(enrolled, 'M2');
+  pinGit(enrolled, 'reset', '--hard', localOid);
+  const job = homeJobFixture({ root: enrolled, home, project: space('spenrolled', 'enrolled', [], null, enrolled), pages: [] });
+  const lines = [];
+  const git = (args) => execFileSync('git', args, { cwd: enrolled, env: gitEnvironment(), encoding: 'utf8', stdio: 'pipe' });
+  const followMain = Reflect.get(coordinator, 'followMain');
+  // Held in a variable first, since the home's root is a new option of followMain.
+  const options = { root: enrolled, coordinatorRoot: home, herdrApp: job.herdrApp, hc: job.hc, parent: 't0',
+    capLock: (work) => work(), git, print: (line) => lines.push(line), platform: /** @type {const} */ ('linux'), localOid, fetchedOid };
+  const result = await followMain(options);
+  assert.equal(result, 0, lines.join('\n'));
+  assert.equal(pinGit(enrolled, 'rev-parse', 'refs/heads/main'), fetchedOid);
+});
+
+// The wire home's Herdr listing: the home space holding the Coordinator t0, and the enrolled clone's space with tab job 5.
+const homeListing = (name, root) => ({ spaces: [withCoordinator(space('sphome', name, [], null, root)),
+  space('spenrolled', 'enrolled', [['tbjob5', 'job 5']], null, join(dirname(root), 'enrolled'))] });
+// The wire home's list: `enrolled`, coordinated, on board 7 of the enrolled owner, and `idle`, an entry it does not coordinate.
+function writeHomeList(home) {
+  const entry = (name, project) => ({ name, path: join(dirname(home), name), repository: `${ENROLLED_OWNER}/${name}`,
+    board: { tracker: 'github', owner: ENROLLED_OWNER, project } });
+  mkdirSync(join(home, '.agents'), { recursive: true });
+  writeFileSync(join(home, '.agents', 'home-projects.json'), JSON.stringify({ projects: [{ ...entry('enrolled', 7), coordinated: true }, entry('idle', 8)] }));
+}
+// The wire home's list naming each given project, in order, all coordinated.
+function writeCoordinatedList(home, names) {
+  const projects = names.map((name, index) => ({ name, path: join(dirname(home), name), repository: `${ENROLLED_OWNER}/${name}`,
+    board: { tracker: 'github', owner: ENROLLED_OWNER, project: 7 + index }, coordinated: true }));
+  mkdirSync(join(home, '.agents'), { recursive: true });
+  writeFileSync(join(home, '.agents', 'home-projects.json'), JSON.stringify({ projects }));
+}
+// A card of the enrolled board, and that board's listing page.
+const enrolledIssue = (number, status = 'Ready') => leanNode({ id: `PVTI_enrolled${number}`, title: `Enrolled card ${number}`, status,
+  content: { __typename: 'Issue', number, blockers: [], repository: { nameWithOwner: `${ENROLLED_OWNER}/enrolled` } } });
+function enrolledBoardPage(nodes) {
+  const { projectV2 } = Object.values(leanBoardPage(nodes).data)[0];
+  return { data: { user: { login: ENROLLED_OWNER, projectV2: { ...projectV2, number: 7 } } } };
+}
+const NO_TERMINALS = JSON.stringify({ hidden_finished: 0, machines: [], terminals: [] });
+
+// new behaviour
+test('coordinator home: start --project refuses a name the home does not coordinate, before any Herdr call', (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const { root, calls, run } = wireFixture(t, { listing: homeListing, projects: ['enrolled'],
+    hc: { ...WIRE_COORDINATOR_GET, ls: NO_TERMINALS, run: JSON.stringify({ address: 't10' }) } });
+  writeHomeList(root);
+  const refused = run(['start', '--project', 'idle', '5', '--login', 'owner'], { HC_TERMINAL_ID: 't0' });
+  const said = refused.stdout + refused.stderr;
+  assert.notEqual(refused.status, 0, said);
+  assert.ok(said.includes(`${join(root, '.agents', 'home-projects.json')}: project "idle" is not marked "coordinated": true`), said);
+  assert.deepEqual(calls().filter(({ tool }) => tool === 'hc' || tool === 'herdr-app'), []);
+});
+
+// new behaviour
+test("coordinator home: start --project starts only on the project's own Ready state", (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  for (const { label, enrolled, configured, started } of [
+    { label: "the project's card 5 is Ready and the home's is absent", enrolled: [enrolledIssue(5)], configured: [], started: true },
+    { label: "the home's card 5 is Ready and the project's is in Backlog", enrolled: [enrolledIssue(5, 'Backlog')], configured: [issue(5)], started: false },
+  ]) {
+    const { root, calls, run } = wireFixture(t, { listing: homeListing, projects: ['enrolled'],
+      hc: { ...WIRE_COORDINATOR_GET, ls: NO_TERMINALS, run: JSON.stringify({ address: 't10' }) },
+      tracker: { nodes: configured, comments: {}, drafts: [], boards: { [ENROLLED_OWNER]: enrolledBoardPage(enrolled) } } });
+    writeHomeList(root);
+    const ran = run(['start', '--project', 'enrolled', '5', '--login', 'owner'], { HC_TERMINAL_ID: 't0' });
+    const said = `${label}: ${ran.stdout}${ran.stderr}`;
+    const launches = calls().filter(({ tool, args }) => tool === 'hc' && args[0] === 'run');
+    if (started) {
+      assert.equal(ran.status, 0, said);
+      assert.equal(launches.length, 1, said);
+    } else {
+      assert.equal(ran.status, 1, said);
+      assert.ok(ran.stdout.split('\n').includes('Card 5 is not a startable Ready card.'), said);
+      assert.deepEqual(launches, [], said);
+    }
+    const boardQueries = calls().filter(({ tool }) => tool === 'gh')
+      .flatMap(({ args }) => args.filter((arg) => arg.startsWith('query=') && /\bprojectV2\(/.test(arg)));
+    assert.ok(boardQueries.length > 0, `${label}: the board is read`);
+    for (const query of boardQueries) {
+      assert.match(query, /\buser\(login:"enrolled-owner"\)/, label);
+      assert.match(query, /\bprojectV2\(number:7\)/, label);
+    }
+  }
+});
+
+// new behaviour
+test("coordinator home: unfinished --project reads the project's issues", (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  // Card 5 has a job branch and worktree but is not on the enrolled board read, so its issue is read: it is closed.
+  const { root, calls, run } = wireFixture(t, { listing: homeListing, projects: ['enrolled'], hc: { ls: NO_TERMINALS },
+    repository: { branches: [5], worktrees: [5] },
+    tracker: { nodes: [], comments: {}, drafts: [], boards: { [ENROLLED_OWNER]: enrolledBoardPage([]) }, issues: { 5: 'CLOSED' } } });
+  writeHomeList(root);
+  const listed = run(['unfinished', '--project', 'enrolled', '--login', 'owner']);
+  assert.equal(listed.status, 0, listed.stdout + listed.stderr);
+  assert.equal(listed.stdout.trim(), '#5 held: its card is closed');
+  const views = calls().filter(({ tool, args }) => tool === 'gh' && args[0] === 'issue' && args[1] === 'view');
+  assert.ok(views.length > 0, 'the card missing from the board read is read from its issue');
+  for (const { args } of views) assert.equal(args[args.indexOf('--repo') + 1], `${ENROLLED_OWNER}/enrolled`, args.join(' '));
+});
+
+// new behaviour
+test('coordinator home: a Codex default runtime for an enrolled project is refused before any label, send or run', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const enrolled = enrolledRepository(t, 'enrolled');
+  const home = homeBeside(enrolled);
+  const job = homeJobFixture({ root: enrolled, home, project: space('spenrolled', 'enrolled', [['tbprojjob5', 'job 5']], null, enrolled) });
+  // The home's Coordinator runs Codex, so a fresh job with no override, choice or record defaults to Codex.
+  job.details.t0 = { ...codex, status: { app: 'codex', state: 'working' }, address: 't0', cwd: home };
+  const hooks = [];
+  const status = await job.start(5, { coordinatorRoot: home,
+    git: gitFor(settingsText({ runtimes: ['claude', 'codex'] }), [], { root: enrolled, branches: [] }),
+    checkCodexHooks: async () => {
+      hooks.push('checked');
+      return { status: 'ready', executable: codexExecutable, verifyExecutable: () => {} };
+    },
+    readCodexBinding: () => null });
+  assert.equal(status, 1, job.lines.join('\n'));
+  assert.equal(job.lines.at(-1),
+    'Card 5 not started: a Codex job in a project the home coordinates cannot bind to its coordinator; start it as a Claude Code job.');
+  assert.deepEqual(changingCalls(job), []);
+  assert.deepEqual(hooks, [], 'no Codex hooks are checked');
+});
+
+// new behaviour
+test("coordinator home: cards --project lists the project's Ready cards from its own board", (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  // The configured board holds Ready card 5 and the enrolled board Ready card 6. The run inherits a Git directory naming the
+  // `idle` clone, whose origin is another repository, so the enrolled clone's origin is read only with that variable removed.
+  const { root, calls, run } = wireFixture(t, { listing: homeListing, projects: ['enrolled', 'idle'], hc: { ls: NO_TERMINALS },
+    tracker: { nodes: [issue(5)], comments: {}, drafts: [], boards: { [ENROLLED_OWNER]: enrolledBoardPage([enrolledIssue(6)]) } } });
+  writeHomeList(root);
+  const listed = run(['cards', '--project', 'enrolled', '--login', 'owner'], { GIT_DIR: join(dirname(root), 'idle', '.git') });
+  assert.equal(listed.status, 0, listed.stdout + listed.stderr);
+  assert.equal(listed.stdout.trim(), '#6 Enrolled card 6');
+  const queries = calls().filter(({ tool }) => tool === 'gh')
+    .flatMap(({ args }) => args.filter((arg) => arg.startsWith('query=') && /\bprojectV2\(/.test(arg)));
+  assert.ok(queries.length > 0, 'the board is read');
+  for (const query of queries) {
+    assert.match(query, /\buser\(login:"enrolled-owner"\)/);
+    assert.match(query, /\bprojectV2\(number:7\)/);
+  }
+});
+
+// new behaviour
+test("coordinator home: unfinished --project reads card details from the project's board", (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  // Card 5 has a job branch and worktree; the configured board holds card 9 and the enrolled board no card.
+  const { root, calls, run } = wireFixture(t, { listing: homeListing, projects: ['enrolled'], hc: { ls: NO_TERMINALS },
+    repository: { branches: [5], worktrees: [5] },
+    tracker: { nodes: [issue(9)], comments: {}, drafts: [], boards: { [ENROLLED_OWNER]: enrolledBoardPage([]) }, issues: { 5: 'CLOSED' } } });
+  writeHomeList(root);
+  const listed = run(['unfinished', '--project', 'enrolled', '--login', 'owner']);
+  assert.equal(listed.status, 0, listed.stdout + listed.stderr);
+  assert.equal(listed.stdout.trim(), '#5 held: its card is closed');
+  const reads = calls().filter(({ tool }) => tool === 'gh')
+    .flatMap(({ args }) => args.filter((arg) => arg.startsWith('query=') && arg.includes('fragment CardDetails')));
+  assert.ok(reads.length > 0, 'the card details are read');
+  for (const query of reads) assert.ok(query.includes(`repository(owner:"${ENROLLED_OWNER}" name:"enrolled")`), query);
+});
+
+// new behaviour
+test("coordinator home: follow-main --project updates the project's clone, not the home", (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const { root, main: homeOid, run } = wireFixture(t, { listing: homeListing, projects: ['enrolled'],
+    hc: { ...WIRE_COORDINATOR_GET, ls: NO_TERMINALS } });
+  writeHomeList(root);
+  const clone = join(dirname(root), 'enrolled');
+  const localOid = pinGit(clone, 'rev-parse', 'refs/heads/main');
+  pinGit(clone, 'commit', '--allow-empty', '-m', 'Fetched main');
+  const fetchedOid = pinGit(clone, 'rev-parse', 'refs/heads/main');
+  pinGit(clone, 'update-ref', 'refs/remotes/origin/main', fetchedOid);
+  pinGit(clone, 'reset', '--hard', localOid);
+  const followed = run(['follow-main', '--project', 'enrolled', localOid, fetchedOid], { HC_TERMINAL_ID: 't0' });
+  const report = followed.stdout + followed.stderr;
+  assert.equal(followed.status, 0, report);
+  assert.match(report, ROOT_ADVANCED);
+  assert.equal(pinGit(clone, 'rev-parse', 'refs/heads/main'), fetchedOid);
+  assert.equal(pinGit(root, 'rev-parse', 'refs/heads/main'), homeOid, "the home's main stays");
+});
+
+// existing behaviour
+test("coordinator home: follow-main --project is not held by another enrolled project's live job", (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  // Job t5 of `other` is live in its own space; `--project enrolled` judges only enrolled's root and jobs, so it still updates.
+  const listing = (_name, home) => ({ spaces: [withCoordinator(space('sphome', 'Wire Project', [], null, home)),
+    space('spenrolled', 'enrolled', [], null, join(dirname(home), 'enrolled')),
+    space('spother', 'other', [['tbjob5', 'job 5']], null, join(dirname(home), 'other'))] });
+  const listed = JSON.stringify({ terminals: [{ address: 't5', state: 'live', cwd: '/other' }] });
+  const record = JSON.stringify({ ...liveRecord({ state: 'live' }), address: 't5', cwd: '/other',
+    labels: { 'fabraik.role': 'job', 'fabraik.space': 'spother' } });
+  const { root, main: homeOid, run } = wireFixture(t, { listing, projects: ['enrolled', 'other'],
+    hc: { ...WIRE_COORDINATOR_GET, ls: NO_TERMINALS, 'ls:--label:fabraik.role=job:--label:fabraik.space=spother:--all:--json': listed, 'ls:--json': listed, 'get:t5:--json': record } });
+  const entry = (name, project) => ({ name, path: join(dirname(root), name), repository: `${ENROLLED_OWNER}/${name}`,
+    board: { tracker: 'github', owner: ENROLLED_OWNER, project }, coordinated: true });
+  mkdirSync(join(root, '.agents'), { recursive: true });
+  writeFileSync(join(root, '.agents', 'home-projects.json'), JSON.stringify({ projects: [entry('enrolled', 7), entry('other', 8)] }));
+  const clone = join(dirname(root), 'enrolled');
+  const localOid = pinGit(clone, 'rev-parse', 'refs/heads/main');
+  pinGit(clone, 'commit', '--allow-empty', '-m', 'Fetched main');
+  const fetchedOid = pinGit(clone, 'rev-parse', 'refs/heads/main');
+  pinGit(clone, 'update-ref', 'refs/remotes/origin/main', fetchedOid);
+  pinGit(clone, 'reset', '--hard', localOid);
+  const followed = run(['follow-main', '--project', 'enrolled', localOid, fetchedOid], { HC_TERMINAL_ID: 't0' });
+  const report = followed.stdout + followed.stderr;
+  assert.equal(followed.status, 0, report);
+  assert.equal(pinGit(clone, 'rev-parse', 'refs/heads/main'), fetchedOid);
+  assert.equal(pinGit(root, 'rev-parse', 'refs/heads/main'), homeOid, "the home's main stays");
+});
+
+// The home's root with its project list committed, and the main `commit` makes fetched while the root stays at the list's commit.
+function homeRootBehind(root, commit) {
+  pinGit(root, 'add', '.agents/home-projects.json');
+  pinGit(root, 'commit', '-m', 'Home project list');
+  const localOid = pinGit(root, 'rev-parse', 'refs/heads/main');
+  commit();
+  const fetchedOid = pinGit(root, 'rev-parse', 'refs/heads/main');
+  pinGit(root, 'update-ref', 'refs/remotes/origin/main', fetchedOid);
+  pinGit(root, 'reset', '--hard', localOid);
+  return { localOid, fetchedOid };
+}
+
+// new behaviour
+test("coordinator home: follow-main holds the home's root while a job of an enrolled project uses it", (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  // The job belongs to the second of two coordinated projects, the first being idle. Its folder is only compared between its
+  // listing and its record, so any one absolute path serves.
+  const listing = (name, home) => ({ spaces: [withCoordinator(space('sphome', name, [], null, home)),
+    space('spenrolled', 'enrolled', [], null, join(dirname(home), 'enrolled')),
+    space('spother', 'other', [['tbjob5', 'job 5']], null, join(dirname(home), 'other'))] });
+  const cwd = '/other';
+  const listed = (state) => JSON.stringify({ terminals: [{ address: 't5', state, cwd }] });
+  const record = (state) => JSON.stringify({ ...liveRecord({ state }), address: 't5', cwd,
+    labels: { 'fabraik.role': 'job', 'fabraik.space': 'spother' } });
+  const jobKey = 'ls:--label:fabraik.role=job:--label:fabraik.space=spother:--all:--json';
+  const empty = (root) => pinGit(root, 'commit', '--allow-empty', '-m', 'Fetched main');
+  for (const { label, status, report, replies, commit } of [
+    { label: 'live', status: 7, report: /project other\b.*\bt5\b/, commit: empty,
+      replies: { [jobKey]: listed('live'), 'ls:--json': listed('live'), 'get:t5:--json': record('live') } },
+    { label: 'retained', status: 7, report: /retained job record t5\b/,
+      replies: { [jobKey]: listed('finished'), 'get:t5:--json': record('finished') },
+      commit: (root) => {
+        mkdirSync(join(root, 'scripts', 'lib'), { recursive: true });
+        writeFileSync(join(root, 'scripts', 'lib', 'workflow-pin.mjs'), '// pin\n');
+        pinGit(root, 'add', 'scripts/lib/workflow-pin.mjs');
+        pinGit(root, 'commit', '-m', 'Fetched main');
+      } },
+    { label: 'idle', status: 0, report: ROOT_ADVANCED, replies: {}, commit: empty },
+  ]) {
+    const { root, run } = wireFixture(t, { listing, projects: ['enrolled', 'other'],
+      hc: { ...WIRE_COORDINATOR_GET, ls: NO_TERMINALS, ...replies } });
+    writeCoordinatedList(root, ['enrolled', 'other']);
+    const { localOid, fetchedOid } = homeRootBehind(root, () => commit(root));
+    const followed = run(['follow-main', localOid, fetchedOid], { HC_TERMINAL_ID: 't0' });
+    const said = `${label}: ${followed.stdout}${followed.stderr}`;
+    assert.equal(followed.status, status, said);
+    assert.match(said, report, said);
+    assert.equal(pinGit(root, 'rev-parse', 'refs/heads/main'), status === 0 ? fetchedOid : localOid, said);
+  }
+});
+
+// new behaviour
+test("coordinator home: follow-main leaves the home's root untouched when an enrolled project shares its Herdr space", (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  // Herdr lists the enrolled project's folder under the home's own space id, so no read of it could show that project's jobs.
+  const listing = (name, home) => ({ spaces: [withCoordinator(space('sphome', name, [], null, home)),
+    space('sphome', 'enrolled', [], null, join(dirname(home), 'enrolled'))] });
+  const { root, run } = wireFixture(t, { listing, projects: ['enrolled'], hc: { ...WIRE_COORDINATOR_GET, ls: NO_TERMINALS } });
+  writeCoordinatedList(root, ['enrolled']);
+  const { localOid, fetchedOid } = homeRootBehind(root, () => pinGit(root, 'commit', '--allow-empty', '-m', 'Fetched main'));
+  const followed = run(['follow-main', localOid, fetchedOid], { HC_TERMINAL_ID: 't0' });
+  const said = followed.stdout + followed.stderr;
+  assert.equal(followed.status, 1, said);
+  assert.ok(said.includes('Root update unavailable: the local Herdr project space could not be verified.'), said);
+  assert.equal(pinGit(root, 'rev-parse', 'refs/heads/main'), localOid, said);
+});
+
+// new behaviour
+test("coordinator home: follow-main leaves the home's root untouched when its project list names a project twice", (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const { root, run } = wireFixture(t, { listing: homeListing, projects: ['enrolled'], hc: { ...WIRE_COORDINATOR_GET, ls: NO_TERMINALS } });
+  writeCoordinatedList(root, ['enrolled', 'enrolled']);
+  const { localOid, fetchedOid } = homeRootBehind(root, () => pinGit(root, 'commit', '--allow-empty', '-m', 'Fetched main'));
+  const followed = run(['follow-main', localOid, fetchedOid], { HC_TERMINAL_ID: 't0' });
+  const said = followed.stdout + followed.stderr;
+  assert.equal(followed.status, 1, said);
+  assert.ok(said.startsWith('Root update unavailable:'), said);
+  assert.ok(said.includes('is listed more than once'), said);
+  assert.equal(pinGit(root, 'rev-parse', 'refs/heads/main'), localOid, said);
+});
+
+// new behaviour
+test("coordinator home: follow-main leaves the home's root untouched when its project list cannot be read", (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const { root, run } = wireFixture(t, { listing: homeListing, projects: ['enrolled'], hc: { ...WIRE_COORDINATOR_GET, ls: NO_TERMINALS } });
+  mkdirSync(join(root, '.agents'), { recursive: true });
+  writeFileSync(join(root, '.agents', 'home-projects.json'), '{');
+  const { localOid, fetchedOid } = homeRootBehind(root, () => pinGit(root, 'commit', '--allow-empty', '-m', 'Fetched main'));
+  const followed = run(['follow-main', localOid, fetchedOid], { HC_TERMINAL_ID: 't0' });
+  const said = followed.stdout + followed.stderr;
+  assert.equal(followed.status, 1, said);
+  assert.ok(said.startsWith('Root update unavailable:'), said);
+  assert.ok(said.includes('home-projects.json'), said);
+  assert.equal(pinGit(root, 'rev-parse', 'refs/heads/main'), localOid, said);
+});
+
+// new behaviour
+test('coordinator home: --project with a flag-like name is a usage error before any read', (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const { root, calls, run } = wireFixture(t, { listing: homeListing, projects: ['enrolled'],
+    hc: { ...WIRE_COORDINATOR_GET, ls: NO_TERMINALS, run: JSON.stringify({ address: 't10' }) } });
+  writeHomeList(root);
+  // The second form would parse as a start of card 5 were its flag-like name taken as the project.
+  for (const args of [['start', '--project', '--login', 'x', '5'], ['start', '--project', '-enrolled', '5', '--login', 'owner']]) {
+    const refused = run(args, { HC_TERMINAL_ID: 't0' });
+    const said = `${args.join(' ')}: ${refused.stdout}${refused.stderr}`;
+    assert.equal(refused.status, 2, said);
+    assert.ok(refused.stderr.includes('start [--project <name>] <card> --login <GitHub login>'), said);
+    assert.deepEqual(calls().filter(({ tool }) => ['gh', 'hc', 'herdr-app'].includes(tool)), [], said);
+  }
+});
+
+// new behaviour: the Coordinator is verified in the integration checkout, so the project it acts for comes from that checkout's
+// list too; a linked worktree of the home holding its own list must not widen what the home coordinates.
+test("coordinator home: start --project resolves the project from the integration checkout's list, not a linked worktree's", (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const { root, calls, run } = wireFixture(t, { listing: homeListing, projects: ['enrolled', 'idle'], linked: ['home-worktree'],
+    hc: { ...WIRE_COORDINATOR_GET, ls: NO_TERMINALS, run: JSON.stringify({ address: 't10' }) } });
+  writeHomeList(root);
+  // The worktree's own list marks `idle` coordinated; the integration checkout's does not.
+  const worktree = join(dirname(root), 'home-worktree');
+  const idle = { name: 'idle', path: join(dirname(root), 'idle'), repository: `${ENROLLED_OWNER}/idle`,
+    board: { tracker: 'github', owner: ENROLLED_OWNER, project: 8 }, coordinated: true };
+  mkdirSync(join(worktree, '.agents'), { recursive: true });
+  writeFileSync(join(worktree, '.agents', 'home-projects.json'), JSON.stringify({ projects: [idle] }));
+  const refused = run(['start', '--project', 'idle', '5', '--login', 'owner'], { HC_TERMINAL_ID: 't0' }, worktree);
+  const said = refused.stdout + refused.stderr;
+  assert.notEqual(refused.status, 0, said);
+  assert.ok(said.includes(`${join(root, '.agents', 'home-projects.json')}: project "idle" is not marked "coordinated": true`), said);
+  assert.deepEqual(calls().filter(({ tool }) => tool === 'hc' || tool === 'herdr-app'), []);
+});
+
+// new behaviour: a forwarder and a root update read no board, so they make no GitHub read at all.
+test('coordinator home: forward --project and follow-main --project make no GitHub read', (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  // The home's Coordinator is t1, since a forwarder's parent must be an address Herdr gives, which t0 is not.
+  const listing = (name, home) => ({ spaces: [withCoordinator(space('sphome', name, [], null, home), ['t1']),
+    space('spenrolled', 'enrolled', [['tbjob5', 'job 5']], null, join(dirname(home), 'enrolled'))] });
+  const { root, calls, run } = wireFixture(t, { listing, projects: ['enrolled'],
+    hc: { 'get:t1:--json': JSON.stringify({ ...liveRecord({ foregroundPid: 100 }), address: 't1' }), ls: NO_TERMINALS } });
+  writeHomeList(root);
+  const forwarded = run(['forward', '--project', 'enrolled'], { HC_TERMINAL_ID: 't1' });
+  assert.equal(forwarded.status, 0, forwarded.stdout + forwarded.stderr);
+  assert.deepEqual(calls().filter(({ tool }) => tool === 'gh'), [], 'forward');
+
+  const clone = join(dirname(root), 'enrolled');
+  const localOid = pinGit(clone, 'rev-parse', 'refs/heads/main');
+  pinGit(clone, 'commit', '--allow-empty', '-m', 'Fetched main');
+  const fetchedOid = pinGit(clone, 'rev-parse', 'refs/heads/main');
+  pinGit(clone, 'update-ref', 'refs/remotes/origin/main', fetchedOid);
+  pinGit(clone, 'reset', '--hard', localOid);
+  const followed = run(['follow-main', '--project', 'enrolled', localOid, fetchedOid], { HC_TERMINAL_ID: 't1' });
+  assert.equal(followed.status, 0, followed.stdout + followed.stderr);
+  assert.deepEqual(calls().filter(({ tool }) => tool === 'gh'), [], 'follow-main');
+});
+
+// new behaviour
+test('coordinator home: a GitHub quota refusal while resolving the project ends cards, unfinished and start with the reset and exit 6', (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const line = `GitHub refused a coordinator tracker read for quota; repeat it after ${new Date(RESET_SECONDS * 1000).toISOString()}.`;
+  for (const args of [['cards', '--project', 'enrolled', '--login', 'owner'], ['unfinished', '--project', 'enrolled', '--login', 'owner'],
+    ['start', '--project', 'enrolled', '5', '--login', 'owner']]) {
+    const { root, calls, run } = wireFixture(t, { listing: homeListing, projects: ['enrolled'], ownerQuota: true,
+      hc: { ...WIRE_COORDINATOR_GET, ls: NO_TERMINALS, run: JSON.stringify({ address: 't10' }) },
+      tracker: { nodes: [], comments: {}, drafts: [], boards: { [ENROLLED_OWNER]: enrolledBoardPage([enrolledIssue(5)]) } } });
+    writeHomeList(root);
+    const held = run(args, { HC_TERMINAL_ID: 't0' });
+    const said = `${args[0]}: ${held.stdout}${held.stderr}`;
+    assert.equal(held.status, 6, said);
+    assert.equal(held.stdout.trim(), line, said);
+    assert.deepEqual(calls().filter(({ tool, args: called }) => tool === 'hc' && called[0] === 'run'), [], said);
+  }
+});
+
+// new behaviour: the home's Coordinator runs under the home's own settings, so the project's installed runtimes judge only the job.
+test('coordinator home: a home Coordinator runtime the project does not install still starts a job of a runtime it does', async (t) => {
+  if (OFF_LINUX) return t.skip(OFF_LINUX);
+  const enrolled = enrolledRepository(t, 'enrolled');
+  const home = homeBeside(enrolled);
+  for (const { label, record, runtimeOverride } of [
+    { label: 'an Antigravity Coordinator', record: agyRecord('idle'), runtimeOverride: undefined },
+    { label: 'a Codex Coordinator asked for a Claude Code job', record: { ...codex, status: { app: 'codex', state: 'working' } }, runtimeOverride: /** @type {const} */ ('claude') },
+  ]) {
+    const job = homeJobFixture({ root: enrolled, home, project: space('spenrolled', 'enrolled', [['tbprojjob5', 'job 5']], null, enrolled) });
+    job.details.t0 = { ...record, address: 't0', cwd: home };
+    const status = await job.start(5, { coordinatorRoot: home, runtimeOverride,
+      git: gitFor(settingsText({ runtimes: ['claude'] }), [], { root: enrolled, branches: [] }) });
+    assert.equal(status, 0, `${label}: ${job.lines.join('\n')}`);
+    const runs = job.runs();
+    assert.equal(runs.length, 1, label);
+    assert.equal(nativeArgv(runs[0]).slice(1).find((word) => !/^\w+=/.test(word)), 'claude', `${label}: ${runs[0].join(' ')}`);
+  }
 });

@@ -10,7 +10,7 @@ This file is part of the `resume` skill: a section number or quoted heading in i
   a sentence in `AGENTS.md` or in a skill could not prevent twice, the same measurable friction across three independent
   jobs, a required new runtime or provider integration, or externally imposed security or platform drift. The friction
   route admits machinery only after the card's What to build names the friction and what doing less was tried first:
-  fewer checks, deleted work, or a native feature. A store, cache, capture, retry, route, tracked input or repeated run
+  fewer checks, deleted work, or a native feature. A store, cache, capture, retry, route, tracked input, repeated run or new case a guard reads
   added to existing machinery meets the same bar as new machinery. This rule is the one home for how machinery leaves: a
   job that removes a friction another way deletes the machinery that friction admitted, and a card that rewrites a
   testing strategy, a coding standard or the workflow text of `AGENTS.md` lists the machinery it keeps and settles keep,

@@ -34,7 +34,7 @@ test('checkMarkdownLinks: a dead relative Markdown link is reported with its fil
     'The resume workflow is documented here.',
     'See [work execution](references/work-execution.md) for the detail.',
   ].join('\n');
-  const dead = checkMarkdownLinks('.claude/skills/resume/SKILL.md', md, () => false);
+  const dead = checkMarkdownLinks('.claude/skills/resume/SKILL.md', md, () => false, () => null);
   assert.deepEqual(dead, [{
     target: 'references/work-execution.md',
     resolved: '.claude/skills/resume/references/work-execution.md',
@@ -53,16 +53,16 @@ test('extractMarkdownLinks: anchor-only and external targets are never extracted
   assert.deepEqual(extractMarkdownLinks(md), [{ target: 'docs/DESIGN.md', line: 5 }]);
 });
 
-test('extractMarkdownLinks: a trailing #anchor fragment and a trailing :NNN suffix are stripped', () => {
+test('extractMarkdownLinks: a trailing #anchor fragment is carried apart from the target and a trailing :NNN suffix is stripped', () => {
   const md = [
     'See [the delivery map](docs/AI-WORKFLOW-REFERENCE.md#delivery-map).',
     'The bug is at [board.mjs](scripts/lib/board.mjs:42).',
     'An image: ![diagram](docs/img/flow.png#fragment)',
   ].join('\n');
   assert.deepEqual(extractMarkdownLinks(md), [
-    { target: 'docs/AI-WORKFLOW-REFERENCE.md', line: 1 },
+    { target: 'docs/AI-WORKFLOW-REFERENCE.md', line: 1, anchor: 'delivery-map' },
     { target: 'scripts/lib/board.mjs', line: 2 },
-    { target: 'docs/img/flow.png', line: 3 },
+    { target: 'docs/img/flow.png', line: 3, anchor: 'fragment' },
   ]);
 });
 
@@ -87,7 +87,7 @@ test('extractMarkdownLinks: a reference-definition target is extracted and a dea
     { target: 'docs/X.md', line: 7 },
   ]);
 
-  const dead = checkMarkdownLinks('CLAUDE.md', md, (p) => p === 'docs/X.md' || p === 'GUIDE.md');
+  const dead = checkMarkdownLinks('CLAUDE.md', md, (p) => p === 'docs/X.md' || p === 'GUIDE.md', () => null);
   assert.deepEqual(dead, [
     { target: 'docs/GONE.md', resolved: 'docs/GONE.md', line: 2 },
     { target: 'references/missing.md', resolved: 'references/missing.md', line: 4 },
@@ -104,12 +104,12 @@ test('extractMarkdownLinks: an angle-bracket destination is unwrapped before str
 
   assert.deepEqual(extractMarkdownLinks(md), [
     { target: 'docs/guide.md', line: 1 },
-    { target: 'docs/guide.md', line: 2 },
+    { target: 'docs/guide.md', line: 2, anchor: 'top' },
     { target: 'references/missing.md', line: 4 },
   ]);
 
   assert.deepEqual(
-    checkMarkdownLinks('CLAUDE.md', md, (p) => p === 'docs/guide.md'),
+    checkMarkdownLinks('CLAUDE.md', md, (p) => p === 'docs/guide.md', () => null),
     [{ target: 'references/missing.md', resolved: 'references/missing.md', line: 4 }],
   );
 });
@@ -142,14 +142,59 @@ test('checkMarkdownLinks: KEY mutation guard — a link whose resolved target ex
     'docs/archive/NOTE.md',
     md,
     (p) => p === 'docs/DESIGN.md' || p === 'docs/archive/TOUR.md',
+    () => null,
   );
   assert.deepEqual(dead, []);
 });
 
 test('checkMarkdownLinks: a target that escapes the repo root is dead', () => {
   const md = 'See [outside](../../elsewhere/notes.md).';
-  const dead = checkMarkdownLinks('docs/DESIGN.md', md, () => true);
+  const dead = checkMarkdownLinks('docs/DESIGN.md', md, () => true, () => null);
   assert.deepEqual(dead, [{ target: '../../elsewhere/notes.md', resolved: null, line: 1 }]);
+});
+
+test('checkMarkdownLinks: an anchor naming no heading below the title of its Markdown target is reported', () => {
+  const target = [
+    '# Closeout',
+    '## 4. Plan',
+    "## The `resume` skill's [steps](x.md)",
+    '### Same',
+    '### Same',
+    '## Custom heading {#my-id}',
+    '~~~',
+    '## Fenced',
+    '~~~',
+  ].join('\n');
+  const source = [
+    '[a](T.md#closeout)', // H1 is the page title: no anchor
+    '[b](T.md#missing)', // no such heading
+    '[c](T.md#4-plan)', // punctuation dropped, space becomes a hyphen: fine
+    '[d](T.md#the-resume-skills-steps)', // link reduced to its text, backticks and apostrophe dropped: fine
+    '[e](T.md#same)', // first repeat keeps the bare slug: fine
+    '[f](T.md#same-1)', // second repeat takes -1: fine
+    '[g](T.md#same-2)', // no third repeat
+    '[h](T.md#my-id)', // explicit {#id}: fine
+    '[i](T.md#custom-heading)', // the explicit id replaces the slug
+    '[j](T.md#fenced)', // a fenced line is not a heading
+    '[k](../scripts/a.mjs#L10)', // non-.md target is not anchor-checked
+    '[l](GONE.md#x)', // dead link: reported dead only
+    '[m](T.md#)', // empty fragment is not checked
+    '[n](U.md#any)', // unreadable target (null) is skipped
+  ].join('\n');
+  const found = checkMarkdownLinks(
+    'docs/S.md',
+    source,
+    (p) => p !== 'docs/GONE.md',
+    (p) => (p === 'docs/T.md' ? target : p === 'docs/U.md' ? null : ''),
+  );
+  assert.deepEqual(found, [
+    { target: 'T.md', resolved: 'docs/T.md', line: 1, anchor: 'closeout' },
+    { target: 'T.md', resolved: 'docs/T.md', line: 2, anchor: 'missing' },
+    { target: 'T.md', resolved: 'docs/T.md', line: 7, anchor: 'same-2' },
+    { target: 'T.md', resolved: 'docs/T.md', line: 9, anchor: 'custom-heading' },
+    { target: 'T.md', resolved: 'docs/T.md', line: 10, anchor: 'fenced' },
+    { target: 'GONE.md', resolved: 'docs/GONE.md', line: 12 },
+  ]);
 });
 
 test('repo-pass: the delivered documentation verdict has zero findings across all four blocking scans', () => {
@@ -183,7 +228,86 @@ test('documentation verdict reports a dead relative Markdown link naming file an
   assert.deepEqual(verdict(), { errors: [], advisories: [] });
 });
 
-test('documentation verdict exempts only the omitted workflow guides', () => {
+test('documentation verdict reports a broken Markdown anchor naming file, target and anchor', () => {
+  const contents = { 'docs/A.md': '[x](B.md#gone)\n[y](B.md#kept)\n', 'docs/B.md': '# B\n\n## Kept\n' };
+  assert.deepEqual(docLintVerdict({
+    files: Object.keys(contents), read: (rel) => contents[rel], settings: readSettingsHeader(), allowEmpty: true,
+  }), {
+    errors: ['docs/A.md:1 — broken Markdown anchor: `B.md#gone` names no heading below the title in docs/B.md'],
+    advisories: [],
+  });
+});
+
+test('documentation verdict never reads an anchored link target that exists only for a left-out runtime', () => {
+  const contents = {
+    '.agents/factory-settings.json': '{"version":1,"runtimes":["codex"],"seats":{}}\n',
+    'docs/A.md': '[x](../.claude/skills/x/SKILL.md#step)\n',
+  };
+  const read = (rel) => {
+    assert.ok(Object.hasOwn(contents, rel), `unexpected read: ${rel}`);
+    return contents[rel];
+  };
+  assert.deepEqual(docLintVerdict({
+    files: Object.keys(contents),
+    read,
+    settings: readSettingsHeader(contents['.agents/factory-settings.json'], '.agents/factory-settings.json'),
+    allowEmpty: true,
+  }), { errors: [], advisories: [] });
+});
+
+test('checkMarkdownLinks: a fence closes only on a marker-only line and a backtick fence holds no backtick in its info string', () => {
+  const target = ['~~~text', '~~~yaml', '## Inside', '~~~', '## After', '```foo``` is inline code', '## Later'].join('\n');
+  const source = ['[a](T.md#inside)', '[b](T.md#after)', '[c](T.md#later)'].join('\n');
+  assert.deepEqual(
+    checkMarkdownLinks('docs/S.md', source, () => true, (p) => (p === 'docs/T.md' ? target : null)),
+    [{ target: 'T.md', resolved: 'docs/T.md', line: 1, anchor: 'inside' }],
+  );
+});
+
+test('checkMarkdownLinks: a repeated heading skips a suffix an earlier heading already holds', () => {
+  const target = ['## Setup', '## Setup-1', '## Setup'].join('\n');
+  const source = ['[a](T.md#setup)', '[b](T.md#setup-1)', '[c](T.md#setup-2)', '[d](T.md#setup-3)'].join('\n');
+  assert.deepEqual(
+    checkMarkdownLinks('docs/S.md', source, () => true, (p) => (p === 'docs/T.md' ? target : null)),
+    [{ target: 'T.md', resolved: 'docs/T.md', line: 4, anchor: 'setup-3' }],
+  );
+});
+
+test('checkMarkdownLinks: a percent-encoded fragment matches its decoded heading anchor', () => {
+  const target = '## Café';
+  const source = ['[a](T.md#caf%C3%A9)', '[b](T.md#café)', '[c](T.md#caf%C3%A8)', '[d](T.md#%E0%A4%A)'].join('\n');
+  assert.deepEqual(
+    checkMarkdownLinks('docs/S.md', source, () => true, (p) => (p === 'docs/T.md' ? target : null)),
+    [
+      { target: 'T.md', resolved: 'docs/T.md', line: 3, anchor: 'caf%C3%A8' },
+      { target: 'T.md', resolved: 'docs/T.md', line: 4, anchor: '%E0%A4%A' },
+    ],
+  );
+});
+
+test('checkMarkdownLinks: a target with Windows line endings gives the same anchors', () => {
+  const target = '# T\r\n## Custom heading {#my-id}\r\n## Plain\r\n';
+  const source = ['[a](T.md#my-id)', '[b](T.md#plain)', '[c](T.md#custom-heading)'].join('\n');
+  assert.deepEqual(
+    checkMarkdownLinks('docs/S.md', source, () => true, (p) => (p === 'docs/T.md' ? target : null)),
+    [{ target: 'T.md', resolved: 'docs/T.md', line: 3, anchor: 'custom-heading' }],
+  );
+});
+
+test('documentation verdict never reads an anchored link target that is not a tracked file', () => {
+  const contents = {
+    'docs/A.md': '[x](../node_modules/pkg/README.md#usage)\n[y](sub.md#x)\n',
+    'docs/sub.md/file.txt': 'x\n',
+  };
+  const read = (rel) => {
+    assert.ok(rel === 'docs/A.md', `unexpected read: ${rel}`);
+    return contents[rel];
+  };
+  assert.deepEqual(docLintVerdict({ files: Object.keys(contents), read, settings: readSettingsHeader(), allowEmpty: true }),
+    { errors: [], advisories: [] });
+});
+
+test('ANTI-REGRESSION: retired guide links fail documentation validation even with legacy opt-out', () => {
   const guides = [
     'docs/AI-WORKFLOW.md',
     'docs/AI-WORKFLOW-board.md',
@@ -208,7 +332,7 @@ test('documentation verdict exempts only the omitted workflow guides', () => {
     },
     allowEmpty: true,
   });
-  assert.deepEqual(verdict(false), { errors: errors.slice(guides.length), advisories: [] });
+  assert.deepEqual(verdict(false), { errors, advisories: [] });
   assert.deepEqual(verdict(undefined), { errors, advisories: [] });
   assert.deepEqual(verdict(true), { errors, advisories: [] });
 });

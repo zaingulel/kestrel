@@ -26,17 +26,6 @@ function refusePreApproved(why) {
   refuse(`a pre-approved run session ${why}`);
 }
 
-// Only a pre-approved session needs the tracker, so only it loads the board configuration.
-async function preApprovedOptions(start, appJob, boundCard, codexHerdr) {
-  if (start === undefined) return null;
-  try {
-    const { TRACKER } = /** @type {{ TRACKER?: string }} */ (await import("../../scripts/lib/board-config.mjs"));
-    return { start, tracker: TRACKER ?? "github", appJob, boundCard, codexHerdr };
-  } catch {
-    return refusePreApproved("publishes nothing: the board configuration could not be loaded to name this repository's tracker");
-  }
-}
-
 let raw = "";
 process.stdin.on("data", (d) => (raw += d));
 process.stdin.on("end", async () => {
@@ -89,7 +78,7 @@ process.stdin.on("end", async () => {
     }
   }
   const reason = blockReason(cmd, checkout, {
-    preApproved: await preApprovedOptions(codexHerdr?.runStart ?? preApprovedStart, appJob, boundCard, codexHerdr),
+    preApproved: (codexHerdr?.runStart ?? preApprovedStart) === undefined ? null : { appJob, boundCard, codexHerdr },
     appRun: Boolean(connection?.kind || codexHerdr),
     runUnavailable,
     herdrTerminal: Boolean(herdr?.terminal),

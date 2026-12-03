@@ -294,9 +294,13 @@ function withComments(card, ...comments) {
   return JSON.stringify(reply);
 }
 
-// Answers this card's reads and writes, each with its reply or by throwing the error given; every
-// other call is recorded and fails. The card read answers `card` until a claim is posted, then
-// `after`; `post` and `after` may be functions of the posted body.
+// The configured board's identity, which the claim fake answers by default.
+const CONFIGURED_IDENTITY = { owner: BOARD_OWNER, ownerType: BOARD_OWNER_TYPE, project: BOARD_PROJECT_NUMBER, repository: BOARD_REPOSITORY };
+
+// Answers this card's reads and writes on the board `identity` names, each with its reply or by
+// throwing the error given; every other call is recorded and fails. The card read answers `card`
+// until a claim is posted, then `after`; `post` and `after` may be functions of the posted body.
+// `statusField` and `boardItem` are that board's replies to the two reads the move makes.
 function boardExec({
   card = cardReply(),
   board = boardReply(),
@@ -304,6 +308,9 @@ function boardExec({
   assign = `https://github.com/${REPO}/issues/${ISSUE}\n`,
   post = (body) => commentCreated(body),
   after = (body) => withComments(card, ownClaim(body)),
+  identity = CONFIGURED_IDENTITY,
+  statusField = STATUS_FIELD_REPLY,
+  boardItem = BOARD_ITEM_REPLY,
 }) {
   const calls = [];
   let posted = null;
@@ -315,12 +322,13 @@ function boardExec({
   const exec = (args) => {
     calls.push(args);
     const text = args.join(' ');
-    const names = (word) => new RegExp(`(^|[^\\w-])${word}([^\\w-]|$)`).test(text);
-    const thisCard = names(String(ISSUE)) && names(BOARD_OWNER) && names(BOARD_REPOSITORY);
+    // GitHub logins and repository names ignore letter case.
+    const names = (word) => new RegExp(`(^|[^\\w-])${word}([^\\w-]|$)`, 'i').test(text);
+    const thisCard = names(String(ISSUE)) && names(identity.owner) && names(identity.repository);
     const graphql = args[0] === 'api' && args[1] === 'graphql' && !isWrite(args);
     if (args[0] === 'issue' && args[1] === 'view' && thisCard) return posted === null ? answer(card) : answer(after, posted);
-    if (graphql && text.includes(`projectV2(number:${BOARD_PROJECT_NUMBER})`) && names(BOARD_OWNER)) return STATUS_FIELD_REPLY;
-    if (graphql && thisCard && text.includes('isArchived')) return BOARD_ITEM_REPLY;
+    if (graphql && text.includes(`projectV2(number:${identity.project})`) && names(identity.owner)) return statusField;
+    if (graphql && thisCard && text.includes('isArchived')) return boardItem;
     if (graphql && thisCard && text.includes('projectItems')) return answer(board);
     if (args[0] === 'project' && args[1] === 'item-edit') return answer(move);
     if (args[0] === 'issue' && args[1] === 'edit' && thisCard) return answer(assign);
@@ -793,6 +801,106 @@ test('board-claim as a process: --runtime "Codex " exits 1 and makes no gh call'
   assert.deepEqual(calls, []);
 });
 
+// ── --project: the claim on a listed project's board ───────────────────────
+// A home is a git repository whose `.agents/home-projects.json` lists one real clone with origin
+// `Listed-Owner/listed-repo` on board `listed-owner` project 7, with no `coordinated` mark. GitHub logins ignore letter
+// case, so the list's repository owner, its board owner and the board read's login `LISTED-OWNER` differ only by it. Repeated from
+// board-move.test.mjs's `enrolledHome`, whose home is a toolkit copy its command runs from as a process.
+const gitEnvironment = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
+function git(args) {
+  const result = spawnSync('git', args, { encoding: 'utf8', env: gitEnvironment });
+  assert.equal(result.status, 0, result.stderr);
+}
+const LISTED = { owner: 'listed-owner', ownerType: 'user', project: 7, repository: 'listed-repo' };
+const LISTED_REPO = `Listed-Owner/${LISTED.repository}`;
+const LISTED_LOGIN = LISTED.owner.toUpperCase();
+/** @param {(clone: string) => string} listText the list file's text, given the clone's path */
+function listedHome(listText) {
+  const folder = mkdtempSync(join(scratch, 'home-'));
+  const source = join(folder, 'source');
+  const clone = join(folder, 'listed');
+  const home = join(folder, 'home');
+  git(['init', '-q', source]);
+  git(['clone', '-q', source, clone]);
+  git(['-C', clone, 'remote', 'set-url', 'origin', `https://github.com/${LISTED_REPO}.git`]);
+  git(['init', '-q', home]);
+  mkdirSync(join(home, '.agents'));
+  writeFileSync(join(home, '.agents', 'home-projects.json'), listText(clone));
+  return home;
+}
+const goodHome = listedHome((clone) => JSON.stringify({
+  projects: [{ name: 'listed', path: clone, repository: LISTED_REPO, board: { tracker: 'github', owner: LISTED.owner, project: LISTED.project } }],
+}));
+const malformedHome = listedHome(() => '{"projects": [');
+
+// The listed board's replies to the move's two reads, with hand-written project and item IDs that are not the
+// configured board's.
+const LISTED_STATUS_FIELD = JSON.stringify({ data: { user: { projectV2: { ...JSON.parse(STATUS_FIELD_REPLY).data[BOARD_OWNER_TYPE].projectV2, id: 'PVT_listed' } } } });
+const LISTED_BOARD_ITEM = JSON.stringify({ data: { repository: { issue: { id: 'I_kwDOlisted616', projectItems: { totalCount: 1, nodes: [
+  { id: 'PVTI_listed616', isArchived: false, project: { number: LISTED.project, owner: { login: LISTED_LOGIN } }, value: { name: 'Ready' } },
+] } } } } });
+// The intake's first line as board.mjs prints it for the entry: its board owner, then its repository's name.
+const LISTED_BOARD_LINE = `Board ${LISTED.owner}/${LISTED.repository} project ${LISTED.project} — Backlog/Ready: 2 of 2 item(s)`;
+
+// The claim from the home at `home`: card 616 is free both on the listed board and on the configured one, so a call
+// the claim fake answers on the configured board succeeds, and only the recorded calls show which board was claimed
+// on. The home's read of the listed board owner's account type answers User.
+function claimFromHome(home, project) {
+  const listed = boardExec({ board: boardReply({ nodes: [boardNode(LISTED_LOGIN, LISTED.project, 'Ready')] }), identity: LISTED, statusField: LISTED_STATUS_FIELD, boardItem: LISTED_BOARD_ITEM });
+  const configured = boardExec({});
+  const calls = [];
+  const exec = (args) => {
+    calls.push(args);
+    if (isDeepStrictEqual(args, ['api', `users/${LISTED.owner}`, '--jq', '.type'])) return 'User\n';
+    const text = args.join(' ');
+    return (text.toLowerCase().includes(LISTED.owner) || text.includes('PVT_listed') ? listed : configured).exec(args);
+  };
+  const sink = outputSink();
+  const args = [String(ISSUE), '--project', project, '--intake', intakeFile({ board: LISTED_BOARD_LINE }), '--runtime', 'Codex'];
+  // The command resolves the home from its working directory, so the case runs there with no git variable set.
+  const cwd = process.cwd();
+  const saved = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.startsWith('GIT_')));
+  for (const name of Object.keys(saved)) delete process.env[name];
+  process.chdir(home);
+  let status;
+  try {
+    status = main(args, { ghExec: exec, output: sink, tracker: 'github', hostname: 'omarchy', now: CLOCK });
+  } finally {
+    process.chdir(cwd);
+    Object.assign(process.env, saved);
+  }
+  return { status, calls, stdout: sink.stdout, stderr: sink.stderr };
+}
+
+test("board-claim: --project claims the card on the listed project's board and repository, never the home's", () => {
+  const { status, calls, stdout, stderr } = claimFromHome(goodHome, 'listed');
+  assert.equal(status, 0, `${stdout}${stderr}`);
+  assert.match(stdout, outcomeLine('Free'));
+  assert.deepEqual(calls.filter(isWrite), [
+    ['project', 'item-edit', '--id', 'PVTI_listed616', '--project-id', 'PVT_listed', '--field-id', 'PVTSSF_status', '--single-select-option-id', 'opt-inprogress'],
+    ['issue', 'edit', String(ISSUE), '--repo', LISTED_REPO, '--add-assignee', '@me'],
+    ['api', '-X', 'POST', `repos/${LISTED_REPO}/issues/${ISSUE}/comments`, '-f', `body=${claimBody('Codex')}`],
+  ]);
+  assert.deepEqual(calls.at(-1), ['issue', 'view', String(ISSUE), '--repo', LISTED_REPO, '--json', 'state,assignees,comments']);
+  const configured = new RegExp(`(^|[^\\w-])(${BOARD_OWNER}|${BOARD_REPOSITORY})([^\\w-]|$)|projectV2\\(number:${BOARD_PROJECT_NUMBER}\\)|PVT_board|PVTI_card616`);
+  for (const call of calls) assert.doesNotMatch(call.join(' '), configured, JSON.stringify(call));
+});
+
+test('board-claim: --project with a malformed home list or an unlisted name is refused before any GitHub call', () => {
+  /** @type {[string, string, RegExp][]} */
+  const refused = [
+    [malformedHome, 'listed', /home-projects\.json: the list is not JSON/],
+    [goodHome, 'unlisted', /home-projects\.json: no project is named "unlisted"/],
+  ];
+  for (const [home, project, cause] of refused) {
+    const { status, calls, stdout, stderr } = claimFromHome(home, project);
+    assert.notEqual(status, 0, project);
+    assert.match(stderr, cause, `${project}: ${stderr}`);
+    assert.equal(stdout, '', project);
+    assert.deepEqual(calls, [], project);
+  }
+});
+
 // observeClaims: one observation of card 829, claimed on this machine `here` at CLAIMED, made at NOW. Each test builds
 // its own integration checkout folder; `hc` answers as Herdr does (a listing with no labels, filtered by the labels
 // asked for, and each record by `hc get`), the git runner answers as spawnSync does with `git worktree list
@@ -821,8 +929,9 @@ const jobRecord = (address, cwd, foreground) => ({
 const receiptLine = (started, label, outcome, completed) =>
   `- ${started} | ${label} | \`["node","--test"]\` | ${outcome} | completed=${completed} | elapsedMs=1000.5 | rerunReason=\`null\` | temp=empty | scope=root | head=${'a'.repeat(40)} tree=dirty diff=0123456789abcdef`;
 
+/** @typedef {{ number: number, body: string, comments?: string[], commentCount?: number, commentsUnavailable?: string | null, unavailable?: string }} ObservedDetail */
 /**
- * @param {{ claim?: string, worktree?: boolean, secondTree?: boolean, detail?: Record<string, any>,
+ * @param {{ claim?: string, worktree?: boolean, secondTree?: boolean, detail?: ObservedDetail,
  *   hcReply?: (args: string[]) => Promise<{ code: number, stdout: string, stderr: string }>,
  *   readDir?: (path: string) => string[], stat?: (path: string) => { isFile(): boolean, mtime: Date } }} [options]
  */
@@ -830,8 +939,8 @@ function observing({ claim = `Claim: ${HERE}, Codex, ${CLAIMED}`, worktree = fal
   const root = mkdtempSync(join(observeScratch, 'checkout-'));
   const tree = join(root, 'job-829');
   const calls = { hc: /** @type {string[][]} */ ([]), files: /** @type {string[][]} */ ([]) };
-  const terminals = /** @type {Record<string, any>[]} */ ([]);
-  const records = /** @type {Record<string, any>} */ ({});
+  const terminals = /** @type {object[]} */ ([]);
+  const records = /** @type {Record<string, object>} */ ({});
   const listing = [
     `worktree ${root}`, `HEAD ${'a'.repeat(40)}`, 'branch refs/heads/main', '',
     ...(worktree ? [`worktree ${tree}`, `HEAD ${'b'.repeat(40)}`, `branch refs/heads/job/${OBSERVED_CARD}`, ''] : []),
@@ -901,7 +1010,35 @@ test('new behaviour: observeClaims reports hc missing from the machine as unavai
 
 test('new behaviour: observeClaims reports an hc ls reply that is not JSON as unavailable with its cause', async () => {
   const world = observing({ hcReply: async () => ({ code: 0, stdout: 'not json', stderr: '' }) });
-  assert.deepEqual(await world.run(), checked({ unavailable: 'hc ls could not list the job terminals: exit 0' }, CLAIMED_AT, 'no job worktree here'));
+  assert.deepEqual(await world.run(), checked({ unavailable: 'hc ls could not list the job terminals: unreadable reply' }, CLAIMED_AT, 'no job worktree here'));
+});
+
+test('new behaviour: observeClaims reports an hc ls listing whose terminals are not records with an address as unavailable', async () => {
+  for (const terminals of [[{ address: '', state: 'live' }], [{ address: '   ', state: 'live' }], [{ state: 'live' }], [null]]) {
+    const world = observing({ hcReply: async () => ({ code: 0, stdout: JSON.stringify({ hidden_finished: 0, machines: [], terminals }), stderr: '' }) });
+    assert.deepEqual(await world.run(),
+      checked({ unavailable: 'hc ls could not list the job terminals: unreadable reply' }, CLAIMED_AT, 'no job worktree here'), JSON.stringify(terminals));
+  }
+});
+
+test('new behaviour: observeClaims judges every listed job terminal: an unreadable one hides neither a running one nor its own unknown', async () => {
+  const unreadableRunning = observing();
+  unreadableRunning.terminals.push(jobTerminal('t5', unreadableRunning.root), jobTerminal('t6', unreadableRunning.root));
+  unreadableRunning.records.t6 = jobRecord('t6', unreadableRunning.root, 'claude');
+  assert.deepEqual(await unreadableRunning.run(), checked({ running: 't6' }, CLAIMED_AT, 'no job worktree here'));
+
+  const unreadableAfterShell = observing();
+  unreadableAfterShell.terminals.push(jobTerminal('t5', unreadableAfterShell.root), jobTerminal('t6', unreadableAfterShell.root));
+  unreadableAfterShell.records.t5 = jobRecord('t5', unreadableAfterShell.root, 'bash');
+  assert.deepEqual(await unreadableAfterShell.run(),
+    checked({ unavailable: 'hc get t6 could not tell whether it is running and its status: no terminal t6' }, CLAIMED_AT, 'no job worktree here'));
+
+  const noFolder = observing();
+  const { cwd, ...listed } = jobTerminal('t5', noFolder.root);
+  noFolder.terminals.push(listed, jobTerminal('t6', noFolder.root));
+  noFolder.records.t5 = jobRecord('t5', cwd, 'claude');
+  noFolder.records.t6 = jobRecord('t6', noFolder.root, 'claude');
+  assert.deepEqual(await noFolder.run(), checked({ running: 't6' }, CLAIMED_AT, 'no job worktree here'));
 });
 
 for (const [kind, claim, cause] of [
@@ -1019,11 +1156,27 @@ test('new behaviour: observeClaims reports a live local job terminal that hc ls 
   assert.deepEqual(await world.run(), checked({ unavailable: 'hc ls gave job terminal t5 no launch folder' }, CLAIMED_AT, 'no job worktree here'));
 });
 
-test('new behaviour: observeClaims reports running null where hc ls lists the job terminal live but its hc get record has finished', async () => {
-  const world = observing();
-  world.terminals.push(jobTerminal('t5', world.root));
-  world.records.t5 = { ...jobRecord('t5', world.root, 'claude'), state: 'finished' };
-  assert.deepEqual(await world.run(), checked({ running: null }, CLAIMED_AT, 'no job worktree here'));
+test('new behaviour: observeClaims judges a job terminal hc ls lists live by its hc get record\'s own state: finished is running null, missing or unknown is unavailable', async () => {
+  const finished = observing();
+  finished.terminals.push(jobTerminal('t5', finished.root));
+  finished.records.t5 = { ...jobRecord('t5', finished.root, 'claude'), state: 'finished' };
+  assert.deepEqual(await finished.run(), checked({ running: null }, CLAIMED_AT, 'no job worktree here'));
+
+  const missing = observing();
+  missing.terminals.push(jobTerminal('t5', missing.root));
+  const { state, ...stateless } = jobRecord('t5', missing.root, 'claude');
+  missing.records.t5 = stateless;
+  assert.deepEqual(await missing.run(),
+    checked({ unavailable: 'hc get t5 could not tell whether it is running and its status: unreadable reply' }, CLAIMED_AT, 'no job worktree here'));
+
+  for (const state of ['', 'starting']) {
+    const unknown = observing();
+    unknown.terminals.push(jobTerminal('t5', unknown.root));
+    unknown.records.t5 = { ...jobRecord('t5', unknown.root, 'claude'), state };
+    assert.deepEqual(await unknown.run(),
+      checked({ unavailable: 'hc get t5 could not tell whether it is running and its status: unreadable reply' }, CLAIMED_AT, 'no job worktree here'),
+      `hc get state ${JSON.stringify(state)} is not Herdr's live or finished`);
+  }
 });
 
 test('new behaviour: observeClaims reports an hc get reply for another terminal as unavailable', async () => {
@@ -1064,4 +1217,47 @@ test('new behaviour: observeClaims finds a claim time in the written form that i
 test('new behaviour: observeClaims reads a claim whose first line ends with a carriage return alone as the plain claim', async () => {
   const world = observing({ claim: `Claim: ${HERE}, Codex, ${CLAIMED}\rnote` });
   assert.deepEqual(await world.run(), checked({ running: null }, CLAIMED_AT, 'no job worktree here'));
+});
+
+test('a Herdr command that runs out of time rejects as a timeout naming the command, never as an empty reply', async () => {
+  const { herdrCommand, readRecord } = claimModule;
+  const overrun = join(scratch, 'hc-overrun.mjs');
+  writeFileSync(overrun, 'setTimeout(() => {}, 30_000);\n');
+  const answering = join(scratch, 'hc-answering.mjs');
+  writeFileSync(answering, 'console.log(JSON.stringify({ terminal: { id: "w1:t1" } }));\n');
+  const settle = (promise) => promise.then((value) => ['resolved', JSON.stringify(value)], (error) => ['rejected', error.message]);
+
+  const overrunning = await settle(herdrCommand(process.execPath, 200)([overrun, 'get', 'w1:t1', '--json']));
+  // A blocked process fires the limit late, after the child has already answered.
+  const blocked = await new Promise((resolve) => setImmediate(() => {
+    const read = settle(readRecord((args) => herdrCommand(process.execPath, 100)([answering, ...args]), 'w1:t1', 'verify the delivery job', (record) => record));
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+    resolve(read);
+  }));
+
+  assert.deepEqual([overrunning, blocked], [
+    ['rejected', `${process.execPath} ${overrun} get w1:t1 --json timed out after 200 ms`],
+    ['rejected', `${process.execPath} ${answering} get w1:t1 --json timed out after 100 ms`],
+  ]);
+});
+
+test('a Herdr command that answers within its limit resolves its own exit code and output', async () => {
+  const standIn = join(scratch, 'hc-exit-three.mjs');
+  writeFileSync(standIn, "process.stdout.write('out');\nprocess.stderr.write('err');\nprocess.exitCode = 3;\n");
+
+  assert.deepEqual(await claimModule.herdrCommand(process.execPath, 5_000)([standIn]), { code: 3, stdout: 'out', stderr: 'err' });
+});
+
+test('a Herdr command that answers within its limit leaves no timer behind', () => {
+  const answering = join(scratch, 'hc-answering-quietly.mjs');
+  writeFileSync(answering, "console.log('{}');\n");
+  const probe = [
+    'const { herdrCommand } = await import(process.argv[1]);',
+    'await herdrCommand(process.execPath, 60_000)([process.argv[2]]);',
+    "console.log(process.getActiveResourcesInfo().filter((name) => name === 'Timeout').length);",
+  ].join('\n');
+
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e', probe, `file://${toolkit.script('lib/board-claim.mjs')}`, answering], { encoding: 'utf8' });
+
+  assert.equal(run.stdout.trim(), '0', run.stderr);
 });

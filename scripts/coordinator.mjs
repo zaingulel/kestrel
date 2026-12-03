@@ -1,19 +1,24 @@
 #!/usr/bin/env node
 // coordinator.mjs: the tools of a project's coordinator, run from the repository root.
 //
-//   node scripts/coordinator.mjs open --login <GitHub login> [--runtime <claude|codex>]
-//   node scripts/coordinator.mjs open --runtime <claude|codex>
-//   node scripts/coordinator.mjs cards --login <GitHub login>
-//   node scripts/coordinator.mjs unfinished --login <GitHub login>
-//   node scripts/coordinator.mjs start <card> --login <GitHub login> [--runtime <claude|codex>] [--model <model> --effort <effort>]
-//   node scripts/coordinator.mjs follow-main <local-oid> <fetched-oid>
+//   node scripts/coordinator.mjs open --login <GitHub login> [--runtime <claude|codex|antigravity>]
+//   node scripts/coordinator.mjs open --runtime <claude|codex|antigravity>
+//   node scripts/coordinator.mjs cards [--project <name>] --login <GitHub login>
+//   node scripts/coordinator.mjs unfinished [--project <name>] --login <GitHub login>
+//   node scripts/coordinator.mjs start [--project <name>] <card> --login <GitHub login> [--runtime <claude|codex>] [--model <model> --effort <effort>]
+//   node scripts/coordinator.mjs follow-main [--project <name>] <local-oid> <fetched-oid>
 //   node scripts/coordinator.mjs bind-job
-//   node scripts/coordinator.mjs forward
+//   node scripts/coordinator.mjs forward [--project <name>]
 //   node scripts/coordinator.mjs forward-watch --coordinator <address> --space <space id>
-//   node scripts/coordinator.mjs launch --runtime claude --login <GitHub login> --model <model> --effort <effort>
+//   node scripts/coordinator.mjs launch --runtime <claude|antigravity> --login <GitHub login> --model <model> --effort <effort>
 //   node scripts/coordinator.mjs launch --runtime codex --login <GitHub login>
 //   node scripts/coordinator.mjs launch-job [NAME=value...] <program> [argument...]
 //   node scripts/coordinator.mjs wake
+//
+// `--project <name>`, run from a home, acts for its enrolled project `name`, resolved from `.agents/home-projects.json` in the
+// home's integration checkout (localHomeProject, scripts/lib/home-project.mjs), with no GitHub read beyond the board identity
+// `cards`, `unfinished` and `start` read: on that project's clone, board and space, under the home's own Coordinator, with
+// the home's copy of this command. `start` then refuses while the project's own space runs a Coordinator, and refuses a Codex job.
 //
 // `wake` types one fixed line into the project's live coordinator through `hc send`, with no tracker request. `open`
 // opens the coordinator as a Coordinator tab in the project's Herdr space. The Herdr chooser's login-less route uses the
@@ -21,9 +26,10 @@
 // `unfinished` prints each job whose card has a local branch job/N, a job worktree or an open draft pull request,
 // one `#N <verdict>: <detail>` line in card order: running, held, elsewhere, stopped or continue. `start` starts card <card>'s job as a
 // kept runtime session running the resume skill, in its own tab `job <card>`, as an hc child of the terminal it runs in.
-// A fresh job uses the requested runtime, else its named model's runtime, else the live Coordinator's runtime, and
-// runs on a named model and effort, else Claude on fetched main's coordinator model and effort and Codex on its own
-// settings. An existing session or live stopped job keeps its runtime and its recorded model and effort. Codex requires
+// A fresh job uses the requested runtime, else its named model's runtime, else the live Coordinator's runtime, except under
+// an Antigravity Coordinator, where it runs Claude Code, or Codex where Claude Code is not installed. It runs on a named
+// model and effort, else Claude on fetched main's coordinator model and effort (opus at medium where that coordinator is
+// Antigravity) and Codex on its own settings. An existing session or live stopped job keeps its runtime and its recorded model and effort. Codex requires
 // verified native hooks and a versioned mise install.
 // `start` refuses a card whose job session
 // still runs, an unfinished job whose verdict is not continue or stopped, and one that would take more running places than the
@@ -63,16 +69,21 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { configuredTracker } from './lib/board-markdown.mjs';
 import { gitEnvironment, MANIFEST_PATH, readManifest } from './lib/factory-sync.mjs';
 import { isGitHubLogin, readGitHubLogin, runGh } from './lib/gh-exec.mjs';
+import { coordinatedHomeProjects, localHomeProject } from './lib/home-project.mjs';
+import { defaultRunner } from './lib/merge-evidence.mjs';
+import { gitExecutable } from './lib/posix-shell.mjs';
 import { codexBindingPath, ENVIRONMENT_WORD, followMain, forwardNotes, FULL_COMMIT, herdrCommand, launchCoordinator, launchJob, listCards, listUnfinished, openCoordinator, readCodexBinding, readLiveCodexBinding, requireVersionedCodex, startForwarder, startJob, wakeCoordinator } from './lib/coordinator.mjs';
 import { capLock, readCap } from './lib/cap-lock.mjs';
 import { isCanonicalLeadFolder } from './lib/pre-approved-run.mjs';
-import { EFFORT_LEVELS, LOCAL_HERDR_TERMINAL, MODEL_NAME, readJobChoice, RUNTIMES } from './lib/runtimes.mjs';
+import { COORDINATOR_RUNTIMES, EFFORT_LEVELS, LOCAL_HERDR_TERMINAL, MODEL_NAME, readJobChoice, RUNTIMES } from './lib/runtimes.mjs';
 import { repositoryRoot } from './pre-approved-run.mjs';
 
-const USAGE = 'usage: node scripts/coordinator.mjs open --login <GitHub login> [--runtime <claude|codex>] | open --runtime <claude|codex> | cards --login <GitHub login> | unfinished --login <GitHub login> | start <card> --login <GitHub login> [--runtime <claude|codex>] [--model <model> --effort <effort>] | follow-main <local-oid> <fetched-oid> (0 advanced/current, 1 unavailable/unauthorized, 2 invalid usage, 7 verified hold) | bind-job | forward | forward-watch --coordinator <address> --space <space id> | launch --runtime claude --login <GitHub login> --model <model> --effort <effort> | launch --runtime codex --login <GitHub login> | launch-job [NAME=value...] <program> [argument...] | wake';
+const USAGE = 'usage: node scripts/coordinator.mjs open --login <GitHub login> [--runtime <claude|codex|antigravity>] | open --runtime <claude|codex|antigravity> | cards [--project <name>] --login <GitHub login> | unfinished [--project <name>] --login <GitHub login> | start [--project <name>] <card> --login <GitHub login> [--runtime <claude|codex>] [--model <model> --effort <effort>] | follow-main [--project <name>] <local-oid> <fetched-oid> (0 advanced/current, 1 unavailable/unauthorized, 2 invalid usage, 7 verified hold) | bind-job | forward [--project <name>] | forward-watch --coordinator <address> --space <space id> | launch --runtime <claude|antigravity> --login <GitHub login> --model <model> --effort <effort> | launch --runtime codex --login <GitHub login> | launch-job [NAME=value...] <program> [argument...] | wake';
 const LOGIN = /^[A-Za-z0-9-]{1,39}$/;
 const CARD = /^[1-9]\d*$/;
 const SPACE = /^[A-Za-z0-9_-]+$/;
+// The subcommands a home runs for an enrolled project, which take `--project <name>` straight after the subcommand.
+const PROJECT_COMMANDS = ['start', 'cards', 'unfinished', 'forward', 'follow-main'];
 const CODEX_HOOK_CONFIG = '.codex/hooks.json';
 const CODEX_GIT_GUARD = '.codex/hooks/block-unsafe-git.mjs';
 const CODEX_QUESTION_HOOK = '.codex/hooks/owner-menu.mjs';
@@ -278,10 +289,22 @@ function herdrLines(args, print) {
   };
 }
 
+// The command, its operands and the enrolled project it names, or undefined for any other shape.
+/** @returns {(NonNullable<ReturnType<typeof parseOperands>> & { project?: string }) | undefined} */
+function parse(args) {
+  const [command, ...words] = args;
+  if (PROJECT_COMMANDS.includes(command) && words[0] === '--project') {
+    const project = words[1];
+    if (typeof project !== 'string' || project === '' || project.startsWith('-')) return undefined;
+    const options = parseOperands(command, words.slice(2));
+    return options && { ...options, project };
+  }
+  return parseOperands(command, words);
+}
+
 // The command and its operands, or undefined for any other shape.
 /** @returns {{ command: 'start', card: number, login: string, runtimeOverride?: 'claude' | 'codex', choice?: { model: string, effort: string } } | { command: 'follow-main', localOid: string, fetchedOid: string } | { command: 'launch-job', words: string[] } | { command: 'wake' } | { command: 'bind-job' } | { command: 'forward' } | { command: 'forward-watch', coordinator: string, space: string } | { command: 'launch', runtime: string, login: string, model?: string, effort?: string } | { command: 'open', login?: string, runtimeOverride?: string } | { command: 'cards', login: string } | { command: 'unfinished', login: string } | undefined} */
-function parse(args) {
-  const [command, ...rest] = args;
+function parseOperands(command, rest) {
   if (command === 'follow-main' && rest.length === 2 && rest.every((oid) => FULL_COMMIT.test(oid))) {
     return { command, localOid: rest[0], fetchedOid: rest[1] };
   }
@@ -294,7 +317,7 @@ function parse(args) {
   if (command === 'launch-job' && rest.some((word) => !ENVIRONMENT_WORD.test(word))) return { command, words: rest };
   if (command === 'launch' && rest[0] === '--runtime' && rest[2] === '--login' && isGitHubLogin(rest[3])) {
     if (rest[1] === 'codex' && rest.length === 4) return { command, runtime: rest[1], login: rest[3] };
-    if (rest[1] === 'claude' && rest.length === 8 && rest[4] === '--model' && MODEL_NAME.test(rest[5]) && rest[6] === '--effort'
+    if (rest[1] !== 'codex' && COORDINATOR_RUNTIMES.includes(rest[1]) && rest.length === 8 && rest[4] === '--model' && MODEL_NAME.test(rest[5]) && rest[6] === '--effort'
       && EFFORT_LEVELS.includes(rest[7])) {
       return { command, runtime: rest[1], login: rest[3], model: rest[5], effort: rest[7] };
     }
@@ -312,10 +335,10 @@ function parse(args) {
   if ((command === 'open' || command === 'cards' || command === 'unfinished') && rest.length === 2 && rest[0] === '--login' && LOGIN.test(rest[1])) {
     return { command, login: rest[1] };
   }
-  if (command === 'open' && rest.length === 4 && rest[0] === '--login' && LOGIN.test(rest[1]) && rest[2] === '--runtime' && RUNTIMES.includes(rest[3])) {
+  if (command === 'open' && rest.length === 4 && rest[0] === '--login' && LOGIN.test(rest[1]) && rest[2] === '--runtime' && COORDINATOR_RUNTIMES.includes(rest[3])) {
     return { command, login: rest[1], runtimeOverride: rest[3] };
   }
-  if (command === 'open' && rest.length === 2 && rest[0] === '--runtime' && RUNTIMES.includes(rest[1])) {
+  if (command === 'open' && rest.length === 2 && rest[0] === '--runtime' && COORDINATOR_RUNTIMES.includes(rest[1])) {
     return { command, runtimeOverride: rest[1] };
   }
   return undefined;
@@ -352,14 +375,20 @@ async function main(args) {
     if (options.command === 'forward-watch') return await forwardNotes({ hc: herdrCommand('hc'), events: (eventArgs) => herdrLines(eventArgs, print), coordinator: options.coordinator, space: options.space, print });
     const chooser = options.command === 'open' && options.login === undefined;
     const repository = repositoryRoot();
-    const root = chooser || options.command === 'follow-main' ? realpathSync(repository) : repository;
+    const canonical = chooser || options.command === 'follow-main';
+    const coordinatorRoot = canonical ? realpathSync(repository) : repository;
+    // A home acts for its enrolled project on that project's clone and board, from the home's own Coordinator, so the project
+    // comes from the list in the checkout that Coordinator is verified in. Its board is read only by the tracker tools.
+    const project = options.project === undefined ? undefined
+      : localHomeProject({ home: coordinatorRoot, name: options.project, git: defaultRunner(gitExecutable(), 'git.exe', { env: gitEnvironment() }) });
+    const root = project === undefined ? coordinatorRoot : canonical ? realpathSync(project.root) : project.root;
     if (chooser && root !== realpathSync(process.cwd())) {
       throw new Error('open with the signed-in GitHub login from the repository root');
     }
     process.chdir(root);
     const herdrApp = herdrCommand('herdr-app');
     if (options.command === 'wake') return await wakeCoordinator({ root, herdrApp, hc: herdrCommand('hc'), print });
-    if (options.command === 'forward') return await startForwarder({ root, herdrApp, hc: herdrCommand('hc'), parent: process.env.HC_TERMINAL_ID, print });
+    if (options.command === 'forward') return await startForwarder({ root, coordinatorRoot, herdrApp, hc: herdrCommand('hc'), parent: process.env.HC_TERMINAL_ID, print });
     const git = (gitArgs) => execFileSync('git', gitArgs, { cwd: root,
       env: options.command === 'follow-main' ? { ...gitEnvironment(), GIT_NO_REPLACE_OBJECTS: '1' } : gitEnvironment(),
       encoding: 'utf8', stdio: 'pipe', timeout: 60_000, maxBuffer: 64 * 1024 * 1024 });
@@ -370,8 +399,8 @@ async function main(args) {
       return await capLock(state, work);
     };
     if (options.command === 'follow-main') {
-      return await followMain({ ...options, root, herdrApp, hc: herdrCommand('hc'), parent: process.env.HC_TERMINAL_ID,
-        capLock: lockCap, git, print });
+      return await followMain({ ...options, root, coordinatorRoot, herdrApp, hc: herdrCommand('hc'), parent: process.env.HC_TERMINAL_ID,
+        capLock: lockCap, git, print, ...(options.project === undefined && { enrolledProjects: () => coordinatedHomeProjects(coordinatorRoot) }) });
     }
     if (options.command === 'open') {
       if (chooser && configuredTracker() !== 'github') throw new Error('opening from the Herdr chooser requires a GitHub tracker');
@@ -380,7 +409,7 @@ async function main(args) {
       return await openCoordinator({ root, login, runtimeOverride: options.runtimeOverride, git, herdrApp, hc: herdrCommand('hc'),
         capLock: lockCap, print });
     }
-    const tracker = { rawGh: runGh, print };
+    const tracker = { rawGh: runGh, print, readBoard: project?.readBoard };
     if (options.command === 'cards') return await listCards(tracker);
     if (options.command === 'unfinished') return await listUnfinished({ root, herdrApp, hc: herdrCommand('hc'), git, hostname: hostname(), ...tracker });
     // What `{session}.jsonl` is in Claude's project folders: 'link' where any is a symbolic link, else 'file' where any is a
@@ -408,7 +437,7 @@ async function main(args) {
       }
       return kind;
     };
-    return await startJob({ root, card: options.card, login: options.login, runtimeOverride: options.runtimeOverride, jobChoice, herdrApp, hc: herdrCommand('hc'), parent: process.env.HC_TERMINAL_ID, hostname: hostname(), transcript, newSessionId: randomUUID,
+    return await startJob({ root, coordinatorRoot, card: options.card, login: options.login, runtimeOverride: options.runtimeOverride, jobChoice, herdrApp, hc: herdrCommand('hc'), parent: process.env.HC_TERMINAL_ID, hostname: hostname(), transcript, newSessionId: randomUUID,
       now: Date.now, cap: () => readCap(join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'fabraik', 'lead.json')),
       capLock: lockCap, git, checkCodexHooks, readCodexBinding: observeCodexBinding, readCodexClaimHistory, ...tracker });
   } catch (error) {

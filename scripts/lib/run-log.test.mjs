@@ -8,13 +8,16 @@
 // As the shim does, a CLI under the global prefix npm-prefix.js prints wins; always use the CLI beside the shim and the prefix subtest goes red.
 // Each run gets its own temporary folder, removed afterwards and counted in the receipt's temp= field. The run-folder
 // cases point the parent temporary folder at a fresh folder no other process writes, so an entry there is the run's own.
+// A plain `node --test` run also records its totals and each test that did not pass in tests=; a failure's code and
+// first message line go only to the reasons line after the receipt, and an outcome report that fails any check reads unread.
 // Most subtests call `main` in-process; command-line cases keep Git off PATH unless the claim needs real repository state. Receipt applicability and fingerprint cases use real Git to observe commits, status and file content.
 
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn as spawnChild, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, realpathSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, realpathSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -23,7 +26,9 @@ import { main, parseReceipt } from '../run-log.mjs';
 import { withoutHostNpm } from './posix-shell.mjs';
 
 const SCRIPT = resolve(dirname(fileURLToPath(import.meta.url)), '../run-log.mjs');
-const TEST_ENV = { ...process.env };
+// A host that picks its own reporter, as the installed-copy suite does, would turn off the reporter these tests prove;
+// Windows reads any spelling of NODE_OPTIONS, so every spelling goes.
+const TEST_ENV = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== 'NODE_OPTIONS'));
 delete TEST_ENV.RUN_LOG_RERUN_REASON;
 delete TEST_ENV.RUN_LOG_TEMP;
 const NO_POSIX_SIGNALS = process.platform === 'win32' && 'POSIX signals and /bin/sh do not exist on Windows; a killed child exits 1 there';
@@ -197,7 +202,7 @@ function logLines(repo, file = 'job_42.md') {
 
 // Every stored receipt must retain complete timing, including unsuccessful child outcomes.
 function receiptFields(line) {
-  const match = line.match(/^- ([^ ]+) \| (.*?) \| `([^`]*)` \| (.*?) \| completed=([^ ]+) \| elapsedMs=(\d+(?:\.\d+)?) \| rerunReason=`([^`]*)` \| (?:temp=(\S+) \| )?(?:scope=(?:root|unknown) \| )?(head=.* tree=.*)$/);
+  const match = line.match(/^- ([^ ]+) \| (.*?) \| `([^`]*)` \| (.*?) \| completed=([^ ]+) \| elapsedMs=(\d+(?:\.\d+)?) \| rerunReason=`([^`]*)` \| (?:temp=(\S+) \| )?(?:tests=(?:unread|`[^`]*`) \| )?(?:scope=(?:root|unknown) \| )?(head=.* tree=.*)$/);
   assert.ok(match, line);
   const [, started, label, argv, outcome, completed, elapsedMs, reason, temp, state] = match;
   for (const timestamp of [started, completed]) {
@@ -1377,4 +1382,770 @@ else {
     assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
     assert.deepEqual(JSON.parse(r.stdout.split('\n').find((line) => line.startsWith('{')) ?? ''), { cache, disable: null });
   });
+});
+
+// A test:pass or test:fail event in Node's v26.13.1 shape; a test body's event carries entryFile.
+/** @param {string} type @param {unknown} name @param {{ nesting?: number, file?: string, error?: Error, skip?: boolean | string, todo?: boolean | string }} [options] */
+function testEvent(type, name, { nesting = 0, file = '/repo/a.test.mjs', error, ...flags } = {}) {
+  const details = { duration_ms: 1, type: 'test', ...(error ? { error } : {}) };
+  return { type, data: { name, nesting, testNumber: 1, details, line: 1, column: 1, file, entryFile: file, ...flags } };
+}
+
+// A failure as the runner reports it: ERR_TEST_FAILURE carrying the test's own error, or its reason text, as the cause.
+/** @param {string} failureType @param {string | Error} cause @param {object} [extra] */
+function testFailure(failureType, cause, extra = {}) {
+  return Object.assign(new Error(typeof cause === 'string' ? cause : cause.message), { code: 'ERR_TEST_FAILURE', failureType, cause, ...extra });
+}
+
+// The reporter imported with `?report=<path>`, so a reporter that writes its own report finds its path in its own URL.
+async function reporterFor(path) {
+  return Reflect.get(await import(`../run-log.mjs?report=${encodeURIComponent(path)}`), 'default');
+}
+
+// What the reporter produces for `events`, fed to it as the runner does, as an async stream: the one line it wrote to its
+// report file when it wrote one, else every chunk it yielded.
+async function reported(events) {
+  const dir = mkdtempSync(join(realpathSync(tmpdir()), 'run-log-report-'));
+  try {
+    const report = join(dir, 'report.json');
+    const chunks = [];
+    for await (const chunk of (await reporterFor(report))((async function* () { yield* events; })())) chunks.push(chunk);
+    return existsSync(report) ? [readFileSync(report, 'utf8')] : chunks;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// True when `value` is `target` or holds it at any depth.
+function holds(value, target) {
+  if (value === target) return true;
+  if (value === null || typeof value !== 'object') return false;
+  return Object.values(value).some((inner) => holds(inner, target));
+}
+
+// The report path run-log gave a spawned `node --test` (the run folder's own report, the folder being the spawned
+// environment's TMPDIR), or null when it instrumented nothing.
+function reportDestination(args, options) {
+  return args[0]?.startsWith('--test-reporter=spec') ? join(options.env.TMPDIR, 'run-log-tests.json') : null;
+}
+
+// An outcome report as run-log's reporter writes it: one JSON line.
+function writeReport(path, summary) {
+  writeFileSync(path, `${JSON.stringify(summary)}\n`);
+}
+
+const PASSING_REPORT = { pass: 3, skip: 0, todo: 0, cancelled: 0, fail: 0, nested: 0, notPassed: [] };
+const INSTRUMENTED = [process.execPath, '--test', 'x.test.mjs'];
+
+// Runs `command` through `main` in `dir`. When run-log gives the child a report destination, the child calls
+// `plant(report, runFolder)` before returning `result`. Returns main's result, the calls, the log's lines and its receipt.
+/** @param {string} dir @param {string[]} command @param {{ plant?: (report: string, runFolder: string) => void, result?: { status: number | null, signal?: string }, env?: NodeJS.ProcessEnv, git?: SpawnStub }} [options] */
+function outcomesRun(dir, command, { plant = () => {}, result = { status: 1 }, env = withoutHostNpm(TEST_ENV), git = notFound } = {}) {
+  const fake = fakeSpawn({
+    git,
+    child: (file, args, options) => {
+      const report = reportDestination(args, options);
+      if (report) plant(report, dirname(report));
+      return result;
+    },
+  });
+  const r = runMain(dir, ['outcomes', '--', ...command], { spawnSync: fake.spawnSync, env });
+  const lines = readFileSync(join(dir, '.claude', 'worklog', 'detached.md'), 'utf8').trimEnd().split('\n');
+  return { ...r, calls: fake.calls, lines, receipt: lines.findLast((line) => line.startsWith('- ')) ?? '' };
+}
+
+// The tests= field of a receipt line as written and decoded; fails when the line has none.
+function testsField(line) {
+  const match = / \| tests=(unread|`([^`]*)`) \| scope=/.exec(line);
+  assert.ok(match, `the receipt has no tests= field: ${line}`);
+  return match[2] === undefined ? { text: 'unread', value: 'unread' } : { text: match[2], value: JSON.parse(decodeURIComponent(match[2])) };
+}
+
+// The complete backticked tests= value for `object`: percent-encoded JSON with `" , : [ ]` left readable.
+const encoded = (object) => '`' + encodeURIComponent(JSON.stringify(object)).replace(/%(22|2C|3A|5B|5D)/g, (m) => decodeURIComponent(m)) + '`';
+
+// Thirty failing rows whose four-column summary fits 8192 bytes as JSON but whose encoded field does not.
+const THIRTY_ROWS = { pass: 0, skip: 0, todo: 0, cancelled: 0, fail: 30, nested: 0, notPassed: Array.from({ length: 30 }, (_, index) => ['x.test.mjs', `failing ${index}${' '.repeat(100)}`, 0, 'fail', 'ERR_ASSERTION', 'fails']) };
+const fourColumns = (report) => ({ ...report, notPassed: report.notPassed.map((row) => row.slice(0, 4)) });
+
+// The tests value parseReceipt decodes, read by name so that a parser without it fails an assertion, not the type check.
+function parsedTests(line) {
+  return Reflect.get(parseReceipt(line) ?? {}, 'tests');
+}
+
+const REASONS = /^ {2}reasons: `([^`]*)`$/;
+
+function outcomeOf(receipt) {
+  return /^- \S+ \| outcomes \| `[^`]*` \| (.+?) \| completed=/.exec(receipt)?.[1];
+}
+
+// The child's result reaches main's return and the receipt unchanged.
+function assertKept(r, result, name) {
+  const expected = result.status === null ?
+    { exitCode: undefined, signal: result.signal, outcome: `killed by ${result.signal}` } :
+    { exitCode: result.status, signal: undefined, outcome: `exit ${result.status}` };
+  assert.deepEqual({ exitCode: r.exitCode, signal: r.signal, outcome: outcomeOf(r.receipt) }, expected, name);
+}
+
+// Why a link of `kind` ('hard', 'file' or 'junction') cannot be made in `dir`, or null when it can. Only a missing
+// link privilege (EPERM) skips a case; any other failure is the test's own.
+function linkRefused(dir, kind) {
+  const target = join(dir, `probe-${kind}-target`);
+  if (kind === 'junction') mkdirSync(target);
+  else writeFileSync(target, '');
+  try {
+    if (kind === 'hard') linkSync(target, join(dir, `probe-${kind}`));
+    else symlinkSync(target, join(dir, `probe-${kind}`), kind);
+    return null;
+  } catch (error) {
+    if (/** @type {NodeJS.ErrnoException} */ (error).code !== 'EPERM') throw error;
+    return `creating a ${kind} link needs a privilege this machine lacks (EPERM)`;
+  }
+}
+
+// Runs `fn` while `fs[method]` is replaced by `implementation`, which gets the original first. syncBuiltinESMExports
+// carries the replacement to the named imports run-log took from node:fs.
+function withFsMock(t, method, implementation, fn) {
+  const original = fs[method];
+  const mocked = t.mock.method(fs, method, (...args) => implementation(original, ...args));
+  syncBuiltinESMExports();
+  try {
+    return fn();
+  } finally {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  }
+}
+
+const at = (path, target) => typeof path === 'string' && resolve(path) === target;
+
+test('the run-log reporter sums test events into one outcome report and never throws', async (t) => {
+  const runLog = await import('../run-log.mjs');
+  // Read by name, so a missing export fails this assertion rather than the type check.
+  const testOutcomes = Reflect.get(runLog, 'default');
+  assert.equal(typeof testOutcomes, 'function', 'run-log.mjs exports no default reporter');
+  const file = '/repo/a.test.mjs';
+  const unloadedFile = '/repo/sub/b.test.mjs';
+  const assertion = testFailure('testCodeFailure', Object.assign(new Error('Expected values to be strictly equal:\n\n1 !== 2\n'), { code: 'ERR_ASSERTION' }));
+  const line = (counts, notPassed = []) => `${JSON.stringify({ pass: 0, skip: 0, todo: 0, cancelled: 0, fail: 0, nested: 0, ...counts, notPassed })}\n`;
+  /** @type {[string, object[], string][]} */
+  const cases = [
+    ['an assertion failure, with its test:complete twin', [{ type: 'test:complete', data: testEvent('test:fail', 'compares', { error: assertion }).data }, testEvent('test:fail', 'compares', { error: assertion })],
+      line({ fail: 1 }, [[file, 'compares', 0, 'fail', 'ERR_ASSERTION', 'Expected values to be strictly equal:']])],
+    ['a pass among other events', [{ type: 'test:start', data: { name: 'passes', nesting: 0, file } }, { type: 'test:diagnostic', data: { message: 'tests 1', nesting: 0 } }, testEvent('test:pass', 'passes')],
+      line({ pass: 1 })],
+    ['a skip', [testEvent('test:pass', 'skipped', { skip: true })], line({ skip: 1 }, [[file, 'skipped', 0, 'skip', '', '']])],
+    ['a todo', [testEvent('test:pass', 'later', { todo: true })], line({ todo: 1 }, [[file, 'later', 0, 'todo', '', '']])],
+    ['a test its parent cancelled', [testEvent('test:fail', 'child', { nesting: 1, error: testFailure('cancelledByParent', 'test did not finish before its parent and was cancelled') })],
+      line({ cancelled: 1, nested: 1 }, [[file, 'child', 1, 'cancelled', 'ERR_TEST_FAILURE', 'test did not finish before its parent and was cancelled']])],
+    ['a nested pass and a nested failure', [
+      testEvent('test:pass', 'nested passes', { nesting: 1 }),
+      testEvent('test:fail', 'nested fails', { nesting: 1, error: testFailure('testCodeFailure', Object.assign(new Error('nested on purpose'), { code: 'ERR_ASSERTION' })) }),
+    ], line({ pass: 1, fail: 1, nested: 2 }, [[file, 'nested fails', 1, 'fail', 'ERR_ASSERTION', 'nested on purpose']])],
+    // A file that fails to load is reported under its own path, with its own exitCode and no entryFile.
+    ['a file that failed to load', [{ type: 'test:fail', data: {
+      name: unloadedFile, nesting: 0, testNumber: 2, line: 1, column: 1, file: unloadedFile,
+      details: { duration_ms: 1, type: 'test', error: testFailure('testCodeFailure', 'test failed', { exitCode: 1, signal: null }) },
+    } }], line({ fail: 1 }, [[unloadedFile, unloadedFile, 0, 'unloaded', 'ERR_TEST_FAILURE', 'test failed']])],
+    ['a body failure named as its file whose cause carries an exit code', [testEvent('test:fail', file, { error: testFailure('testCodeFailure', Object.assign(new Error('with exit'), { exitCode: 3 })) })],
+      line({ fail: 1 }, [[file, file, 0, 'fail', 'ERR_TEST_FAILURE', 'with exit']])],
+    ['a long message', [testEvent('test:fail', 'long', { error: testFailure('testCodeFailure', Object.assign(new Error(`${'m'.repeat(200)}\nsecond line`), { code: 'ERR_ASSERTION' })) })],
+      line({ fail: 1 }, [[file, 'long', 0, 'fail', 'ERR_ASSERTION', `${'m'.repeat(160)}...`]])],
+    ['a test that timed out', [testEvent('test:fail', 'slow', { error: testFailure('testTimeoutFailure', 'test timed out after 10ms') })],
+      line({ cancelled: 1 }, [[file, 'slow', 0, 'cancelled', 'ERR_TEST_FAILURE', 'test timed out after 10ms']])],
+    ['a test that was aborted', [testEvent('test:fail', 'stopped', { error: testFailure('testAborted', 'The operation was aborted') })],
+      line({ cancelled: 1 }, [[file, 'stopped', 0, 'cancelled', 'ERR_TEST_FAILURE', 'The operation was aborted']])],
+    ['a skip with an empty reason', [testEvent('test:pass', 'quiet skip', { skip: '' })], line({ skip: 1 }, [[file, 'quiet skip', 0, 'skip', '', '']])],
+    ['a failing todo with an empty reason', [testEvent('test:fail', 'quiet todo', { todo: '', error: assertion })],
+      line({ todo: 1 }, [[file, 'quiet todo', 0, 'todo', 'ERR_ASSERTION', 'Expected values to be strictly equal:']])],
+  ];
+  for (const [name, events, expected] of cases) assert.deepEqual(await reported(events), [expected], name);
+
+  // A report path that is a directory: the write fails, and the reporter still completes, yields nothing and leaves it empty.
+  const directory = mkdtempSync(join(realpathSync(tmpdir()), 'run-log-report-dir-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  let drained;
+  await assert.doesNotReject(async () => {
+    drained = [];
+    for await (const chunk of (await reporterFor(directory))((async function* () { yield testEvent('test:pass', 'passes'); })())) drained.push(chunk);
+  }, 'a report path that is a directory: the reporter completes');
+  assert.deepEqual([drained, readdirSync(directory)], [[], []], 'nothing yielded and the directory left empty');
+
+  // A report path that already holds a regular file: the reporter never overwrites it and yields nothing.
+  const occupied = join(directory, 'occupied.json');
+  writeFileSync(occupied, 'occupied\n');
+  const yielded = [];
+  await assert.doesNotReject(async () => {
+    for await (const chunk of (await reporterFor(occupied))((async function* () { yield testEvent('test:pass', 'passes'); })())) yielded.push(chunk);
+  }, 'an occupied report path: the reporter completes');
+  assert.deepEqual([yielded, readFileSync(occupied, 'utf8')], [[], 'occupied\n'], 'nothing yielded and the existing file left unchanged');
+
+  // 130000 copies of one control character and one euro sign: 520000 raw bytes, within the raw check, but the control
+  // character serialises to six characters, so the row is 910000 characters and 1170000 UTF-8 bytes, past the budget.
+  const serialisedPast = '\u0001€'.repeat(130000);
+  assert.deepEqual([Buffer.byteLength(serialisedPast), JSON.stringify(serialisedPast).length - 2, Buffer.byteLength(JSON.stringify(serialisedPast)) - 2], [520000, 910000, 1170000]);
+  /** @type {[string, object][]} */
+  const broken = [
+    ['a details getter that throws', { type: 'test:fail', data: { name: 'throws', nesting: 0, file, get details() { throw new Error('hostile event'); } } }],
+    ['null data', { type: 'test:fail', data: null }],
+    ['a numeric name', testEvent('test:fail', 42, { error: assertion })],
+    ['a passing event with a numeric name', testEvent('test:pass', 42)],
+    ['a row whose serialised bytes pass the budget', testEvent('test:pass', serialisedPast, { skip: true })],
+  ];
+  // Each broken report is final: a valid failure after it is drained, not recorded.
+  for (const [name, event] of broken) {
+    let out;
+    await assert.doesNotReject(async () => {
+      out = await reported([event, testEvent('test:fail', 'after', { error: assertion })]);
+    }, `${name}: the reporter completes`);
+    assert.deepEqual(out, ['{"broken":true}\n'], name);
+  }
+
+  // 400000 euro signs: 1200000 UTF-8 bytes past the budget in only 400000 characters; the row is never serialised.
+  const rawPast = '€'.repeat(400000);
+  assert.equal(Buffer.byteLength(rawPast), 1200000);
+  const stringify = t.mock.method(JSON, 'stringify');
+  let chunks;
+  try {
+    chunks = await reported([testEvent('test:pass', rawPast, { skip: true })]);
+  } finally {
+    stringify.mock.restore();
+  }
+  assert.deepEqual(chunks, ['{"broken":true}\n'], 'a row whose raw bytes pass the budget');
+  assert.equal(stringify.mock.calls.some(({ arguments: [value] }) => holds(value, rawPast)), false, 'the oversized row must never reach JSON.stringify');
+});
+
+test('a plain node --test run records its totals and every test that did not pass', (t) => {
+  const dir = freshDir(t, 'run-log-');
+  const parent = freshDir(t, 'run-log-parent-');
+  spawnSync('git', ['init', '-q', '-b', 'job/42'], { cwd: dir });
+  writeFileSync(join(dir, '.gitignore'), '.claude/worklog/\n');
+  writeFileSync(join(dir, 'a.test.mjs'), [
+    "import { describe, test } from 'node:test';",
+    "import assert from 'node:assert/strict';",
+    "test('passes', () => {});",
+    "test('fails', () => { assert.fail('fails on purpose'); });",
+    "test('skipped', { skip: true }, () => {});",
+    "describe('suite', () => { test('nested fails', () => { assert.fail('nested on purpose'); }); });",
+    '',
+  ].join('\n'));
+  mkdirSync(join(dir, 'sub'));
+  writeFileSync(join(dir, 'sub', 'b.test.mjs'), "import { missing } from './missing.mjs';\nconsole.log(missing);\n");
+  // The outer runner marks its test processes with NODE_TEST_CONTEXT; the run under test must be a plain one.
+  /** @type {NodeJS.ProcessEnv} */
+  const env = { ...TEST_ENV, TMPDIR: parent, TMP: parent, TEMP: parent, RUN_LOG_TEMP: 'strict' };
+  delete env.NODE_TEST_CONTEXT;
+  const r = run(dir, ['test outcomes', '--', process.execPath, '--test', 'a.test.mjs', 'sub/b.test.mjs'], { env });
+  assert.equal(r.status, 1, `${r.stdout}${r.stderr}`);
+  const lines = readFileSync(join(dir, '.claude', 'worklog', 'job_42.md'), 'utf8').trimEnd().split('\n');
+  assert.equal(/ \| temp=(\S+) \| /.exec(lines[0])?.[1], process.platform === 'linux' ? 'empty' : 'empty-unchecked', `${r.stdout}${r.stderr}`);
+  const { text, value } = testsField(lines[0]);
+  assert.equal(typeof value, 'object', `the run's outcomes must be read: ${r.stderr}`);
+  const { notPassed, ...counts } = value;
+  assert.deepEqual(counts, { pass: 1, skip: 1, todo: 0, cancelled: 0, fail: 4, nested: 1 });
+  const rows = [
+    ['a.test.mjs', 'fails', 0, 'fail'],
+    ['a.test.mjs', 'suite', 0, 'fail'],
+    ['a.test.mjs', 'nested fails', 1, 'fail'],
+    ['a.test.mjs', 'skipped', 0, 'skip'],
+    ['sub/b.test.mjs', 'sub/b.test.mjs', 0, 'unloaded'],
+  ];
+  const asSet = (list) => list.map((row) => JSON.stringify(row)).sort();
+  assert.deepEqual(asSet(notPassed), asSet(rows));
+  assert.ok(text.includes('nested%20fails'), text);
+  assert.ok(text.includes('"notPassed":[['), `the field keeps its readable punctuation: ${text}`);
+  assert.equal(text.includes('\\'), false, `the field holds no backslash: ${text}`);
+  assert.doesNotMatch(text, /\s/);
+  assert.equal(lines.length, 2, 'the receipt and its reasons line');
+  const reasons = REASONS.exec(lines[1] ?? '');
+  assert.ok(reasons, `the receipt must be followed by its reasons line: ${lines[1]}`);
+  const pairs = JSON.parse(reasons[1]);
+  assert.equal(pairs.length, notPassed.length, 'one reason per row, in row order');
+  assert.deepEqual(pairs[notPassed.findIndex(([, name]) => name === 'fails')], ['ERR_ASSERTION', 'fails on purpose']);
+  assert.deepEqual(parsedTests(lines[0]), value);
+  assert.deepEqual(readdirSync(parent), [], 'the run folder must be gone');
+
+  // A report path that a test turned into a directory: the run is unread and keeps its exit result.
+  writeFileSync(join(dir, 'p.test.mjs'), [
+    "import { test } from 'node:test';",
+    "import { mkdirSync, rmSync } from 'node:fs';",
+    "import { tmpdir } from 'node:os';",
+    "import { join } from 'node:path';",
+    "test('replaces the report', () => {",
+    "  const report = join(tmpdir(), 'run-log-tests.json');",
+    '  rmSync(report, { force: true });',
+    '  mkdirSync(report);',
+    '});',
+    '',
+  ].join('\n'));
+  /** @type {NodeJS.ProcessEnv} */
+  const plainEnv = { ...TEST_ENV, TMPDIR: parent, TMP: parent, TEMP: parent };
+  delete plainEnv.NODE_TEST_CONTEXT;
+  const replacedRun = run(dir, ['directory report', '--', process.execPath, '--test', 'p.test.mjs'], { env: plainEnv });
+  const replacedReceipt = readFileSync(join(dir, '.claude', 'worklog', 'job_42.md'), 'utf8').trimEnd().split('\n').findLast((entry) => entry.startsWith('- ')) ?? '';
+  assert.deepEqual([replacedRun.status, / \| (exit \d+) \| /.exec(replacedReceipt)?.[1], testsField(replacedReceipt).text], [0, 'exit 0', 'unread'], `${replacedRun.stdout}${replacedRun.stderr}`);
+  assert.equal(replacedRun.stderr.split('\n').filter((entry) => entry.startsWith('run-log: test outcomes unread:')).length, 1, replacedRun.stderr);
+
+  // A report replaced after run-log verified it is no longer that report, so strict mode counts it as a leftover.
+  withDir((caseDir) => {
+    let folder;
+    let swapped = false;
+    const replaced = withFsMock(t, 'readdirSync', (original, path, ...rest) => {
+      if (!swapped && folder && at(path, folder)) {
+        swapped = true;
+        writeReport(join(folder, 'replacement.json'), PASSING_REPORT);
+        renameSync(join(folder, 'replacement.json'), join(folder, 'run-log-tests.json'));
+      }
+      return Reflect.apply(original, fs, [path, ...rest]);
+    }, () => outcomesRun(caseDir, INSTRUMENTED, {
+      result: { status: 0 },
+      env: { ...withoutHostNpm(TEST_ENV), RUN_LOG_TEMP: 'strict' },
+      plant: (report, runFolder) => {
+        writeReport(report, PASSING_REPORT);
+        folder = resolve(runFolder);
+      },
+    }));
+    assert.equal(replaced.exitCode, 1, replaced.stderr);
+    assert.match(replaced.stderr, /run-log-tests\.json/);
+    assert.equal(outcomeOf(replaced.receipt), 'exit 1');
+    assert.ok(swapped, "the mock must reach run-log's listing of the run folder");
+  });
+});
+
+test('a run whose outcomes cannot be read records them as unread and keeps its exit result', (t) => {
+  withDir((dir) => {
+    let count = 0;
+    const caseDir = () => {
+      const made = join(dir, `case-${count++}`);
+      mkdirSync(made);
+      return made;
+    };
+    const plantValid = (report) => writeReport(report, PASSING_REPORT);
+
+    for (const [command, extra] of /** @type {[string[], NodeJS.ProcessEnv?][]} */ ([
+      [['npm', 'run', 'lint']],
+      [['node', '--test', '--test-reporter=tap', 'x.test.mjs']],
+      [['node', '--test', 'x.test.mjs'], { NODE_OPTIONS: '--test-reporter=tap' }],
+      [['node', '-e', 'process.exit(1)']],
+      [['deno', '--test', 'x.test.mjs']],
+      [['node', '--test', '--test_reporter=tap', 'x.test.mjs']],
+      [['node', '--test', 'x.test.mjs'], { NODE_OPTIONS: '--test_reporter=tap' }],
+      [['node', '--test', '--test-isolation=none', 'x.test.mjs']],
+      [['node', '--test', '--experimental-test-isolation=none', 'x.test.mjs']],
+      [['node', '--test', '--test-isolation', 'none', 'x.test.mjs']],
+      [['node', '--test', 'x.test.mjs'], { NODE_OPTIONS: '"--test-reporter=tap"' }],
+      [['node', '--test', 'x.test.mjs'], { NODE_OPTIONS: '"--test-isolation=none"' }],
+      // An empty quoted pair adds no token, so the option and its value stay adjacent.
+      [['node', '--test', 'x.test.mjs'], { NODE_OPTIONS: '--test-isolation "" none' }],
+    ])) {
+      const name = `${command.join(' ')}${extra ? ` with NODE_OPTIONS ${extra.NODE_OPTIONS}` : ''}`;
+      const r = outcomesRun(caseDir(), command, { plant: plantValid, ...(extra && { env: { ...withoutHostNpm(TEST_ENV), ...extra } }) });
+      assert.deepEqual(started(r.calls), [[command[0], command.slice(1)]], `${name} must be spawned exactly as written`);
+      assertKept(r, { status: 1 }, name);
+      assert.equal(testsField(r.receipt).text, 'unread', name);
+      assert.equal(r.stderr, '', name);
+    }
+
+    const alternateDir = caseDir();
+    // Not normalised: only the basename rule recognises this spelling of a path to Node.
+    const alternate = `${alternateDir}/bin/./${process.platform === 'win32' ? 'node.exe' : 'node'}`;
+    assert.notEqual(alternate, process.execPath);
+    // The title filter merely names the isolation option: it is an ordinary argument, so the command is instrumented.
+    const filtered = [process.execPath, '--test', '--test-name-pattern=--test-isolation=none', 'x.test.mjs'];
+    // A quoted option value holding the isolation option's spelling is one NODE_OPTIONS token, not that option.
+    const quotedPattern = { NODE_OPTIONS: '--test-name-pattern="a --test-isolation=none b"' };
+    // Only a literal space ends a NODE_OPTIONS token: tabs stay inside one, so this is a single pattern value.
+    const tabbedPattern = { NODE_OPTIONS: '--test-name-pattern=alpha\t"--test-isolation=none"\tbeta' };
+    for (const [command, where, extra] of /** @type {[string[], string, NodeJS.ProcessEnv?][]} */ ([[INSTRUMENTED, caseDir()], [[alternate, '--test', 'x.test.mjs'], alternateDir], [filtered, caseDir()], [INSTRUMENTED, caseDir(), quotedPattern], [INSTRUMENTED, caseDir(), tabbedPattern]])) {
+      const r = outcomesRun(where, command, { plant: plantValid, ...(extra && { env: { ...withoutHostNpm(TEST_ENV), ...extra } }) });
+      const [call] = r.calls.filter(({ file }) => file !== 'git');
+      const folder = /** @type {{ env: NodeJS.ProcessEnv }} */ (call.options).env.TMPDIR ?? '';
+      assert.deepEqual([call.file, call.args], [command[0], [
+        '--test-reporter=spec',
+        '--test-reporter-destination=stdout',
+        `--test-reporter=${pathToFileURL(SCRIPT).href}?report=${encodeURIComponent(join(folder, 'run-log-tests.json'))}`,
+        '--test-reporter-destination=stdout',
+        ...command.slice(1),
+      ]], `${command[0]} must be instrumented`);
+      assertKept(r, { status: 1 }, command[0]);
+      assert.deepEqual(testsField(r.receipt).value, PASSING_REPORT, command[0]);
+      assert.equal(r.stderr, '', command[0]);
+    }
+
+    assert.ok(Buffer.byteLength(`\`${JSON.stringify(fourColumns(THIRTY_ROWS))}\``) <= 8192, 'the thirty rows as backticked JSON must fit 8192 bytes');
+    assert.ok(Buffer.byteLength(encoded(fourColumns(THIRTY_ROWS))) > 8192, 'the thirty rows must encode past 8192 bytes');
+    /** @type {{ name: string, cause: string, link?: string, setup?: (d: string) => void, plant?: (report: string, folder: string, d: string) => void, result?: { status: number | null, signal?: string }, mock?: 'report' | 'folder', check?: (d: string, r: { stderr: string, lines: string[] }) => void }[]} */
+    const unread = [
+      { name: 'no report', cause: 'the report could not be read (ENOENT)' },
+      { name: 'a killed run', cause: 'the command ended without an exit code', plant: plantValid, result: { status: null, signal: 'SIGKILL' } },
+      { name: 'a report that is not JSON', cause: 'the report is not JSON', plant: (report) => writeFileSync(report, 'not json\n') },
+      { name: 'a broken report', cause: 'the reporter could not summarise the run', plant: (report) => writeFileSync(report, '{"broken":true}\n') },
+      { name: 'a report of null', cause: 'the outcomes are not an object', plant: (report) => writeReport(report, null) },
+      { name: 'a report whose skip count disagrees with its rows', cause: 'an outcome count disagrees with its rows', plant: (report) => writeReport(report, { ...PASSING_REPORT, notPassed: [['x.test.mjs', 'skipped', 0, 'skip', '', '']] }) },
+      { name: 'a symbolic link at the report path', cause: 'the report is not a single-link regular file', link: 'file', setup: (d) => writeReport(join(d, 'outside.json'), PASSING_REPORT),
+        plant: (report, _folder, d) => symlinkSync(join(d, 'outside.json'), report, 'file') },
+      { name: 'a report with a second hard link', cause: 'the report is not a single-link regular file', link: 'hard', plant: (report, _folder, d) => {
+        plantValid(report);
+        linkSync(report, join(d, 'second-link.json'));
+      } },
+      { name: 'a run folder whose inode now holds a non-directory', cause: 'the run folder was replaced', mock: 'folder' },
+      { name: 'a run folder replaced by a different real directory', cause: 'the run folder was replaced', plant: (report, folder) => {
+        renameSync(folder, `${folder}.moved`);
+        t.after(() => rmSync(`${folder}.moved`, { recursive: true, force: true }));
+        mkdirSync(folder);
+        plantValid(report);
+      } },
+      { name: 'a run folder replaced by a directory link', cause: 'the run folder was replaced', link: 'junction', setup: (d) => {
+        mkdirSync(join(d, 'outside'));
+        writeReport(join(d, 'outside', 'run-log-tests.json'), PASSING_REPORT);
+      }, plant: (_report, folder, d) => {
+        renameSync(folder, `${folder}.moved`);
+        t.after(() => rmSync(`${folder}.moved`, { recursive: true, force: true }));
+        symlinkSync(join(d, 'outside'), folder, 'junction');
+      }, check: (d) => assert.equal(readFileSync(join(d, 'outside', 'run-log-tests.json'), 'utf8'), `${JSON.stringify(PASSING_REPORT)}\n`, 'the sentinel report must survive') },
+      { name: 'a report swapped just before it is opened', cause: 'the report changed as it was opened', mock: 'report' },
+      { name: 'a report past the size limit', cause: 'the report is over 1048576 bytes', plant: (report) => {
+        writeFileSync(report, '');
+        truncateSync(report, 1048577);
+      }, check: (_d, r) => assert.match(r.stderr, /1048576 bytes/) },
+      { name: 'thirty failing rows whose field passes 8192 bytes', cause: 'the recorded outcomes are over 8192 bytes', plant: (report) => writeReport(report, THIRTY_ROWS),
+        check: (_d, r) => assert.equal(r.lines.some((line) => REASONS.test(line)), false, 'an unread field has no reasons line') },
+    ];
+    const refused = { file: linkRefused(dir, 'file'), hard: linkRefused(dir, 'hard'), junction: linkRefused(dir, 'junction') };
+    for (const { name, cause, link, setup, plant = () => {}, result = { status: 1 }, mock, check } of unread) {
+      if (link && refused[link]) {
+        t.diagnostic(`skipped ${name}: ${refused[link]}`);
+        continue;
+      }
+      const d = caseDir();
+      setup?.(d);
+      let target;
+      let swapped = false;
+      let runCase;
+      if (mock === 'report') {
+        runCase = () => withFsMock(t, 'openSync', (original, path, ...rest) => {
+          if (!swapped && target && at(path, target)) {
+            swapped = true;
+            writeReport(join(dirname(target), 'other.json'), { ...PASSING_REPORT, pass: 7 });
+            renameSync(join(dirname(target), 'other.json'), target);
+          }
+          return Reflect.apply(original, fs, [path, ...rest]);
+        }, () => outcomesRun(d, INSTRUMENTED, { plant: (report) => {
+          plantValid(report);
+          target = resolve(report);
+        } }));
+      } else if (mock === 'folder') {
+        runCase = () => withFsMock(t, 'lstatSync', (original, path, ...rest) => {
+          const stats = Reflect.apply(original, fs, [path, ...rest]);
+          if (swapped || !target || !at(path, target)) return stats;
+          swapped = true;
+          return Object.assign(stats, { isDirectory: () => false });
+        }, () => outcomesRun(d, INSTRUMENTED, { plant: (report, folder) => {
+          plantValid(report);
+          target = resolve(folder);
+        } }));
+      } else {
+        runCase = () => outcomesRun(d, INSTRUMENTED, { plant: (report, folder) => plant(report, folder, d), result });
+      }
+      let r;
+      assert.doesNotThrow(() => {
+        r = runCase();
+      }, `${name}: run-log returns`);
+      if (mock === 'report') assert.ok(swapped, "the mock must reach run-log's open of the report");
+      if (mock === 'folder') assert.ok(swapped, "the mock must reach run-log's lookup of the run folder");
+      assertKept(r, result, name);
+      assert.equal(testsField(r.receipt).text, 'unread', name);
+      assert.equal(r.stderr, `run-log: test outcomes unread: ${cause}\n`, name);
+      check?.(d, r);
+    }
+  });
+});
+
+test('a failure message reaches only the local reasons line', (t) => {
+  withDir((dir) => {
+    const token = 'lin_api_SYNTHETIC0000';
+    const message = `token ${token} {{STOP_CONDITION}}`;
+    const title = 'Re-prove your own test {{STOP_CONDITION}} \ud800';
+    let count = 0;
+    const checkout = () => {
+      const root = join(dir, `repo-${count}`);
+      const outside = join(dir, `outside-${count++}`);
+      const worklog = join(root, '.claude', 'worklog');
+      mkdirSync(worklog, { recursive: true });
+      mkdirSync(outside);
+      return { root, outside, worklog, moved: join(root, '.claude', 'worklog-moved'), log: join(worklog, 'detached.md') };
+    };
+    const failing = (root) => ({ ...PASSING_REPORT, pass: 0, fail: 1, notPassed: [[join(root, 'x.test.mjs'), title, 0, 'fail', token, message]] });
+    // Git answers that the log is ignored, as it is in a checkout; a case replaces `git` or `env`.
+    /** @type {SpawnStub} */
+    const ignored = (file, args) => (args[0] === 'check-ignore' ? { status: 0, stdout: `${args.at(-1)}\n` } : notFound());
+    /** @param {string} root @param {{ git?: SpawnStub, env?: NodeJS.ProcessEnv }} [options] */
+    const failingRun = (root, { git = ignored, env } = {}) => outcomesRun(root, INSTRUMENTED, { git, ...(env && { env }), plant: (report) => writeReport(report, failing(root)) });
+
+    const plain = checkout();
+    const r = failingRun(plain.root);
+    const field = testsField(r.receipt);
+    assert.deepEqual(field.value.notPassed, [['x.test.mjs', title, 0, 'fail']], 'JSON.parse(decodeURIComponent(field)) gives the title back');
+    for (const [where, text] of [['the receipt', r.receipt], ['output.log', r.stdout], ['output.error', r.stderr]]) {
+      assert.equal(text.includes(token), false, `${where} must not hold the failure message`);
+      assert.equal(text.includes('{{'), false, `${where} must not hold a template slot`);
+    }
+    assert.equal(r.stdout, `${r.receipt}\n`, 'output.log prints the receipt only');
+    assert.equal(r.lines.length, 2, 'the receipt and its reasons line');
+    const reasons = REASONS.exec(r.lines[1] ?? '');
+    assert.ok(reasons, `the receipt must be followed by its reasons line: ${r.lines[1]}`);
+    assert.deepEqual(JSON.parse(reasons[1]), [[token, message]]);
+
+    // The reasons line is one append that must write every byte, and only where Git says the log is ignored and untracked.
+    const GATE = 'run-log: reasons line not written (the log is not a Git-ignored file)\n';
+    let prefix;
+    let reached = 0;
+    const shortThen = (after) => (original, fd, data, ...rest) => {
+      if (prefix === undefined && String(data).includes('reasons:')) {
+        reached++;
+        const offset = typeof rest[0] === 'number' ? rest[0] : 0;
+        if (typeof data === 'string') {
+          prefix = data.slice(0, 10);
+          Reflect.apply(original, fs, [fd, prefix]);
+        } else {
+          prefix = data.subarray(offset, offset + 10).toString();
+          Reflect.apply(original, fs, [fd, data, offset, 10]);
+        }
+        return 10;
+      }
+      return prefix === undefined ? Reflect.apply(original, fs, [fd, data, ...rest]) : after(original, fd, data, ...rest);
+    };
+    const observe = (c, result) => ({ stderr: result.stderr, stdout: result.stdout, log: readFileSync(c.log, 'utf8') });
+    const shortCheckout = checkout();
+    const shortWrite = observe(shortCheckout, withFsMock(t, 'writeSync', shortThen((original, fd, data, ...rest) => Reflect.apply(original, fs, [fd, data, ...rest])), () => failingRun(shortCheckout.root)));
+    prefix = undefined;
+    const errorCheckout = checkout();
+    const prefixThenError = observe(errorCheckout, withFsMock(t, 'writeSync', shortThen(() => { throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' }); }), () => failingRun(errorCheckout.root)));
+    const errorPrefix = prefix;
+    // A close of the log's own descriptor that fails with EIO once, after the descriptor really closes.
+    const closeFailsOnce = (c, fn) => {
+      let logFd;
+      let failed = 0;
+      const result = withFsMock(t, 'openSync', (original, path, ...rest) => {
+        const fd = Reflect.apply(original, fs, [path, ...rest]);
+        if (at(path, c.log)) logFd = fd;
+        return fd;
+      }, () => withFsMock(t, 'closeSync', (original, fd, ...rest) => {
+        Reflect.apply(original, fs, [fd, ...rest]);
+        if (failed || fd !== logFd) return;
+        failed++;
+        throw Object.assign(new Error('input/output error'), { code: 'EIO' });
+      }, fn));
+      assert.equal(failed, 1, "the mock must reach run-log's close of the log's descriptor");
+      return result;
+    };
+    prefix = undefined;
+    const closeCheckout = checkout();
+    const prefixThenClose = observe(closeCheckout, closeFailsOnce(closeCheckout, () => withFsMock(t, 'writeSync', shortThen(() => { throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' }); }), () => failingRun(closeCheckout.root))));
+    const closePrefix = prefix;
+    const wholeCheckout = checkout();
+    const wholeThenClose = observe(wholeCheckout, closeFailsOnce(wholeCheckout, () => failingRun(wholeCheckout.root)));
+    const noGitCheckout = checkout();
+    const noGit = observe(noGitCheckout, failingRun(noGitCheckout.root, { git: notFound }));
+    const trackedCheckout = checkout();
+    spawnSync('git', ['init', '-q'], { cwd: trackedCheckout.root });
+    writeFileSync(join(trackedCheckout.root, '.gitignore'), '.claude/worklog/\n');
+    writeFileSync(trackedCheckout.log, '');
+    const forced = spawnSync('git', ['add', '-f', '.claude/worklog/detached.md'], { cwd: trackedCheckout.root, encoding: 'utf8' });
+    assert.equal(forced.status, 0, forced.stderr);
+    const indexKeys = [];
+    const tracked = observe(trackedCheckout, failingRun(trackedCheckout.root, {
+      git: (file, args, options) => {
+        if (args[0] !== 'check-ignore') return notFound();
+        indexKeys.push(...Object.keys(/** @type {{ env?: NodeJS.ProcessEnv }} */ (options).env ?? {}).filter((key) => key.toUpperCase() === 'GIT_INDEX_FILE'));
+        return spawnSync('git', args, { ...options, cwd: trackedCheckout.root });
+      },
+      env: { ...withoutHostNpm(TEST_ENV), GIT_INDEX_FILE: join(trackedCheckout.root, 'alternate-index'), git_Index_File: join(trackedCheckout.root, 'alternate-index') },
+    }));
+    assert.deepEqual(indexKeys, [], 'no spelling of the Git index variable may reach the ignore check');
+    // Windows names environment variables case-insensitively, so any spelling of the Git index variable reaches Git.
+    const spelledCheckout = checkout();
+    const spelled = process.platform === 'win32' ? [(() => {
+      spawnSync('git', ['init', '-q'], { cwd: spelledCheckout.root });
+      writeFileSync(join(spelledCheckout.root, '.gitignore'), '.claude/worklog/\n');
+      writeFileSync(spelledCheckout.log, '');
+      const added = spawnSync('git', ['add', '-f', '.claude/worklog/detached.md'], { cwd: spelledCheckout.root, encoding: 'utf8' });
+      assert.equal(added.status, 0, added.stderr);
+      return observe(spelledCheckout, failingRun(spelledCheckout.root, {
+        git: (file, args, options) => (args[0] === 'check-ignore' ? spawnSync('git', args, { ...options, cwd: spelledCheckout.root }) : notFound()),
+        env: { ...withoutHostNpm(TEST_ENV), git_Index_File: join(spelledCheckout.root, 'alternate-index') },
+      }));
+    })()] : [];
+    assert.equal(reached, 3, "the mock must reach run-log's append of the reasons line");
+    const receiptOf = (observed) => observed.log.split('\n')[0];
+    const alone = (observed) => ({ stderr: GATE, stdout: `${receiptOf(observed)}\n`, log: `${receiptOf(observed)}\n` });
+    assert.deepEqual([shortWrite, prefixThenError, prefixThenClose, wholeThenClose, noGit, tracked, ...spelled], [
+      { stderr: '', stdout: `${receiptOf(shortWrite)}\n`, log: `${receiptOf(shortWrite)}\n${r.lines[1]}\n` },
+      { stderr: 'run-log: could not write receipt (ENOSPC)\n', stdout: '', log: errorPrefix },
+      { stderr: 'run-log: could not write receipt (ENOSPC)\n', stdout: '', log: closePrefix },
+      { stderr: 'run-log: could not write receipt (EIO)\n', stdout: '', log: `${receiptOf(wholeThenClose)}\n${r.lines[1]}\n` },
+      alone(noGit),
+      alone(tracked),
+      ...spelled.map((observed) => alone(observed)),
+    ], 'a short write is finished, a failure after a partial write is not papered over, a close failure hides neither a partial write nor a failed write, and the reasons line needs Git to confirm an ignored, untracked log');
+
+    const swapToLink = (c) => {
+      renameSync(c.worklog, c.moved);
+      symlinkSync(c.outside, c.worklog, 'junction');
+    };
+    const refused = { file: linkRefused(dir, 'file'), hard: linkRefused(dir, 'hard'), junction: linkRefused(dir, 'junction') };
+    const unsafe = [
+      { name: 'a worklog folder swapped for a link at its first lookup', link: 'junction', stderr: (c) => `${c.worklog} is not a real directory`, run: (c) => {
+        let swapped = false;
+        const exclusive = [];
+        const result = withFsMock(t, 'lstatSync', (original, path, ...rest) => {
+          if (!swapped && at(path, c.worklog)) {
+            swapped = true;
+            swapToLink(c);
+          }
+          return Reflect.apply(original, fs, [path, ...rest]);
+        }, () => withFsMock(t, 'openSync', (original, path, flags, ...rest) => {
+          if (at(path, c.log) && typeof flags === 'number' && (flags & fs.constants.O_EXCL) !== 0) exclusive.push(flags);
+          return Reflect.apply(original, fs, [path, flags, ...rest]);
+        }, () => failingRun(c.root)));
+        assert.ok(swapped, "the mock must reach run-log's lookup of the worklog folder");
+        assert.deepEqual(exclusive, [], `${c.log} must not be opened for exclusive creation through the swapped folder`);
+        return result;
+      } },
+      { name: 'a worklog folder swapped for a link as the absent log opens', link: 'junction', stderr: (c) => `${c.worklog} is not a real directory`, run: (c) => {
+        let swapped = false;
+        const result = withFsMock(t, 'openSync', (original, path, ...rest) => {
+          if (!swapped && at(path, c.log)) {
+            swapped = true;
+            swapToLink(c);
+          }
+          return Reflect.apply(original, fs, [path, ...rest]);
+        }, () => failingRun(c.root));
+        assert.ok(swapped, "the mock must reach run-log's open of the log");
+        return result;
+      } },
+      { name: 'a worklog folder replaced by a new real folder as the absent log opens', stderr: (c) => `${c.worklog} was replaced`, run: (c) => {
+        let swapped = false;
+        const result = withFsMock(t, 'openSync', (original, path, ...rest) => {
+          if (!swapped && at(path, c.log)) {
+            swapped = true;
+            renameSync(c.worklog, c.moved);
+            mkdirSync(c.worklog);
+          }
+          return Reflect.apply(original, fs, [path, ...rest]);
+        }, () => failingRun(c.root));
+        assert.ok(swapped, "the mock must reach run-log's open of the log");
+        return result;
+      } },
+      // Windows refuses to move a folder that holds an open file, so there the move cannot happen.
+      { name: 'a .claude folder moved away behind a link to it after the log opens', link: 'junction', windows: false, stderr: (c) => `${join(c.root, '.claude')} is not a real directory`, run: (c) => {
+        let swapped = false;
+        const result = withFsMock(t, 'openSync', (original, path, ...rest) => {
+          const fd = Reflect.apply(original, fs, [path, ...rest]);
+          if (!swapped && at(path, c.log)) {
+            swapped = true;
+            renameSync(join(c.root, '.claude'), join(c.outside, 'claude'));
+            symlinkSync(join(c.outside, 'claude'), join(c.root, '.claude'), 'junction');
+          }
+          return fd;
+        }, () => failingRun(c.root));
+        assert.ok(swapped, "the mock must reach run-log's open of the log");
+        return result;
+      } },
+      { name: 'a log created as the absent log opens', stderr: () => 'EEXIST', run: (c) => {
+        let swapped = false;
+        const result = withFsMock(t, 'openSync', (original, path, ...rest) => {
+          if (!swapped && at(path, c.log)) {
+            swapped = true;
+            writeFileSync(c.log, '');
+          }
+          return Reflect.apply(original, fs, [path, ...rest]);
+        }, () => failingRun(c.root));
+        assert.ok(swapped, "the mock must reach run-log's open of the log");
+        return result;
+      } },
+      { name: 'a log hard-linked to an outside file', link: 'hard', stderr: (c) => `${c.log} is not a single-link regular file`, run: (c) => {
+        writeFileSync(join(c.outside, 'target.md'), '');
+        linkSync(join(c.outside, 'target.md'), c.log);
+        return failingRun(c.root);
+      } },
+      { name: 'a log that is a symbolic link to an outside file', link: 'file', stderr: (c) => `${c.log} is not a single-link regular file`, run: (c) => {
+        writeFileSync(join(c.outside, 'target.md'), '');
+        symlinkSync(join(c.outside, 'target.md'), c.log, 'file');
+        return failingRun(c.root);
+      } },
+    ];
+    for (const { name, link, windows = true, stderr, run: runCase } of unsafe) {
+      if (link && refused[link]) {
+        t.diagnostic(`skipped ${name}: ${refused[link]}`);
+        continue;
+      }
+      if (!windows && process.platform === 'win32') {
+        t.diagnostic(`skipped ${name}: Windows refuses to move a folder that holds an open file`);
+        continue;
+      }
+      const c = checkout();
+      const kept = runCase(c);
+      assert.equal(testsField(kept.receipt).value.fail, 1, `${name}: the receipt keeps its field`);
+      assert.deepEqual(kept.lines, [kept.receipt], `${name}: the log must hold the receipt alone`);
+      assert.equal(existsSync(join(c.moved, 'detached.md')), false, `${name}: the original worklog folder must gain no log`);
+      assert.equal(kept.stderr, `run-log: reasons line not written (${stderr(c)})\n`, name);
+      assert.equal(kept.stdout, `${kept.receipt}\n`, name);
+    }
+    assert.match(field.text, /^[A-Za-z0-9\-_.!~*'()":,[\]%]*$/, 'the field holds no whitespace and no backslash');
+  });
+});
+
+test('parseReceipt reads receipts with and without a tests field and refuses a malformed one', () => {
+  const head = 'a'.repeat(40);
+  const line = (tests) => `- 2026-11-22T10:00:00.000Z | focused | \`["node","--test","a.test.mjs"]\` | exit 1 | completed=2026-11-22T10:00:01.000Z | elapsedMs=12 | rerunReason=\`null\` | temp=empty | ${tests === undefined ? '' : `tests=${tests} | `}scope=root | head=${head} tree=clean diff=none`;
+  assert.equal(parsedTests(line(undefined)), null, 'a receipt without the field reads tests: null');
+  assert.equal(parsedTests(line('unread')), 'unread');
+  const valid = {
+    pass: 2, skip: 1, todo: 1, cancelled: 1, fail: 2, nested: 2,
+    notPassed: [
+      ['a.test.mjs', 'skipped', 0, 'skip'],
+      ['a.test.mjs', 'later {braced} \\title', 0, 'todo'],
+      ['a.test.mjs', 'child', 1, 'cancelled'],
+      ['a.test.mjs', 'nested fails', 1, 'fail'],
+      ['b.test.mjs', 'b.test.mjs', 0, 'unloaded'],
+    ],
+  };
+  const validField = encoded(valid);
+  assert.deepEqual(parsedTests(line(validField)), valid);
+  assert.deepEqual(parseReceipt(line(encoded(valid)))?.command, ['node', '--test', 'a.test.mjs']);
+
+  const withFirstRow = (row) => ({ ...valid, notPassed: [row, ...valid.notPassed.slice(1)] });
+  const summary = (counts, notPassed) => ({ pass: 0, skip: 0, todo: 0, cancelled: 0, fail: 0, nested: 0, ...counts, notPassed });
+  const refused = [
+    ['bad JSON', '`{"pass":1`'],
+    ['an unquoted field', 'garbage'],
+    ['a field that is not an object', encoded([])],
+    ['a missing key', encoded(Object.fromEntries(Object.entries(valid).filter(([key]) => key !== 'nested')))],
+    ['an extra key', encoded({ ...valid, extra: 0 })],
+    ['a negative count', encoded({ ...valid, pass: -1 })],
+    ['a fractional count', encoded({ ...valid, pass: 1.5 })],
+    ['an unsafe count', encoded({ ...valid, pass: 2 ** 53 })],
+    ['a count that is a string', encoded({ ...valid, pass: '2' })],
+    ['a row of three columns', encoded(withFirstRow(['a.test.mjs', 'skipped', 0]))],
+    ["a row in the report's six-column form", encoded(withFirstRow(['a.test.mjs', 'skipped', 0, 'skip', '', '']))],
+    ['a row whose file is not a string', encoded(withFirstRow([7, 'skipped', 0, 'skip']))],
+    ['a row whose name is not a string', encoded(withFirstRow(['a.test.mjs', 7, 0, 'skip']))],
+    ['a row with negative nesting', encoded(withFirstRow(['a.test.mjs', 'skipped', -1, 'skip']))],
+    ['a row with fractional nesting', encoded(withFirstRow(['a.test.mjs', 'skipped', 0.5, 'skip']))],
+    ['a row with an unknown outcome', encoded({ ...valid, notPassed: [...valid.notPassed, ['a.test.mjs', 'passes', 0, 'pass']] })],
+    ['skip 0 with a skip row', encoded({ ...valid, skip: 0 })],
+    ['todo 2 with one todo row', encoded({ ...valid, todo: 2 })],
+    ['cancelled 0 with a cancelled row', encoded({ ...valid, cancelled: 0 })],
+    ['fail not counting the unloaded row', encoded({ ...valid, fail: 1 })],
+    ['nested 0 with a nesting-1 fail row', encoded(summary({ fail: 1, nested: 0 }, [['a.test.mjs', 'nested fails', 1, 'fail']]))],
+    ['two top-level fail rows with pass 0 and nested 1', encoded(summary({ fail: 2, nested: 1 }, [['a.test.mjs', 'one', 0, 'fail'], ['a.test.mjs', 'two', 0, 'fail']]))],
+    ['an unloaded row nested above 0', encoded(summary({ fail: 1, nested: 1 }, [['b.test.mjs', 'b.test.mjs', 1, 'unloaded']]))],
+    ['a raw space in place of %20', validField.replace('%20', ' ')],
+    ['a raw backslash in place of %5C', validField.replace('%5C', '\\')],
+    ['a raw brace in place of %7B', validField.replace('%7B', '{')],
+    ['a malformed escape in place of %20', validField.replace('%20', '%E0%A4')],
+    ['the thirty-row field past 8192 bytes', encoded(fourColumns(THIRTY_ROWS))],
+  ];
+  for (const [name, tests] of refused) assert.equal(parseReceipt(line(tests)), null, name);
 });

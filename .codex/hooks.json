@@ -32,6 +32,18 @@
         ]
       }
     ],
+    "PostToolUse": [
+      {
+        "matcher": "^(collaborationspawn_agent|collaborationfollowup_task|collaborationsend_message)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$(dirname \"$(git rev-parse --path-format=absolute --git-common-dir)\")/.codex/hooks/record-factory-dispatch.mjs\"",
+            "commandWindows": "$r = Split-Path -Parent (git rev-parse --path-format=absolute --git-common-dir); if (-not $r) { $r = '.' }; $h = \"$r/.codex/hooks/record-factory-dispatch.mjs\"; $LASTEXITCODE = 1; node $h; exit $LASTEXITCODE"
+          }
+        ]
+      }
+    ],
     "SubagentStart": [
       {
         "hooks": [

@@ -13,13 +13,16 @@
 // ender, a fake clock and a temporary record folder; its five wire cases run it in Node over that fake gh, and read
 // the real process table (`ps`, or PowerShell on Windows), one of them recovering from a crashed run with the real
 // process ender. One more wire case stops the command with SIGTERM.
+// One case runs `main` with its default GitHub read over a fake gh named in this process's `BOARD_TOOLKIT_GH`, beside a
+// real `herdrCommand` record read over a stand-in `hc`, so a held GitHub read is shown to leave that record read free.
 //
 // Recurring cost: no subprocess for in-memory scenarios, and one temporary record folder per in-memory route case; CLI
 // wire proofs start Node for the command and each faked gh call, with no network, and the pull-request form's also
 // start the fake extension child and read the process table. The three draft wire cases initialize Git repositories.
 // The six event-route wire cases each start Node, the fake gh and its extension child, and read the process table; the
 // recovery case starts Node twice. The pinned cleanup case initializes one Git repository with a worktree, writes its
-// commit's snapshot, and starts the command twice from that snapshot.
+// commit's snapshot, and starts the command twice from that snapshot. The held-read case starts Node about five times,
+// once for the stand-in `hc` and once for each faked gh call, in one to two seconds.
 // Removal condition: retire with scripts/merge-watch.mjs, and the draft-wait tests with its `--draft` mode.
 
 import { spawn, spawnSync } from 'node:child_process';
@@ -31,6 +34,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
+// The file's own `readRecord` reads a route record, so the Herdr record read takes another name here.
+import { herdrCommand, readRecord as readHerdrRecord } from './board-claim.mjs';
 import { installFakeGh } from './fake-gh.mjs';
 import { presentRuntimes } from './runtimes.mjs';
 import { repairWorkflowSnapshot, workflowStore } from './workflow-pin.mjs';
@@ -762,6 +767,107 @@ test('the watch exits 0 only on MERGED', async () => {
   assert.equal(pending.status, 0, 'MERGED must end the wait even while a required check is pending');
   assert.equal(pending.reads, 1);
   assert.equal(pending.last, 'merged');
+});
+
+// new behaviour: the watch's default GitHub read leaves the process free, so a Herdr record read with a time limit, made
+// while a GitHub read is held past that limit, gets its reply, and the watch still makes today's reads in today's order.
+test("a GitHub read held past the Herdr time limit blocks neither the delivery's record read nor the watch", async (t) => {
+  const scratch = mkdtempSync(join(tmpdir(), 'merge-watch-held-read-'));
+  const calls = join(scratch, 'calls');
+  const release = join(scratch, 'release');
+  const standIn = join(scratch, 'hc.cjs');
+  const RECORD = { address: 'w1:t1', state: 'live' };
+  writeFileSync(standIn, `process.stdout.write(${JSON.stringify(JSON.stringify(RECORD))});\n`);
+  // The base-branch read waits for the release file, or 8 seconds, twice the Herdr limit below.
+  const fake = installFakeGh('merge-watch-held-read-gh-', `
+const fs = require('node:fs');
+const key = process.argv.slice(2).join(' ');
+fs.appendFileSync(${JSON.stringify(calls)}, key + '\\n');
+const replies = {
+  'api repos/{owner}/{repo}/branches/main': ${JSON.stringify(JSON.stringify({ protected: false }))},
+  'api --paginate --slurp repos/{owner}/{repo}/rules/branches/main': '[[]]',
+  'pr view 7 --json state,mergeStateStatus,headRefOid,autoMergeRequest': ${JSON.stringify(view('MERGED', 'CLEAN')[1])},
+};
+if (key === 'pr view 7 --json baseRefName') {
+  const until = Date.now() + 8000;
+  while (!fs.existsSync(${JSON.stringify(release)}) && Date.now() < until) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  process.stdout.write('{"baseRefName":"main"}');
+} else if (key in replies) {
+  process.stdout.write(replies[key]);
+} else {
+  process.stderr.write('fake gh: unexpected call: ' + key);
+  process.exit(99);
+}
+`);
+  const previous = process.env.BOARD_TOOLKIT_GH;
+  process.env.BOARD_TOOLKIT_GH = fake.env().BOARD_TOOLKIT_GH;
+  t.after(() => {
+    if (previous === undefined) delete process.env.BOARD_TOOLKIT_GH;
+    else process.env.BOARD_TOOLKIT_GH = previous;
+    fake.cleanup();
+    rmSync(scratch, { recursive: true, force: true });
+  });
+  const hc = (commandArgs) => herdrCommand(process.execPath, 4_000)([standIn, ...commandArgs]);
+  const lines = [];
+  const output = { log: (line) => lines.push(line), error: (line) => lines.push(line) };
+  const openRoute = async () => ({ nextWake: async () => ({ wake: 'ended', reason: ROUTE_ENDED }), close: async () => {} });
+
+  // Both start in one continuation of the check phase, as the held delivery's probe and its watch run side by side.
+  await new Promise((resolve) => setImmediate(resolve));
+  const probe = readHerdrRecord(hc, 'w1:t1', 'verify the delivery job', (record) => record)
+    .then((record) => ({ record }), (error) => ({ error: error instanceof Error ? error.message : String(error) }));
+  const watched = main(['7'], { output, openRoute, now: () => START_CLOCK });
+  const settled = await probe;
+  writeFileSync(release, '');
+  const status = await watched;
+
+  assert.deepEqual(settled, { record: RECORD }, 'the record read gets its reply while the GitHub read is held');
+  assert.deepEqual([status, lines.at(-1)], [0, 'merged'], lines.join('\n'));
+  assert.deepEqual(readFileSync(calls, 'utf8').split('\n').filter(Boolean), [
+    'pr view 7 --json baseRefName',
+    'api repos/{owner}/{repo}/branches/main',
+    'api --paginate --slurp repos/{owner}/{repo}/rules/branches/main',
+    'pr view 7 --json state,mergeStateStatus,headRefOid,autoMergeRequest',
+  ]);
+});
+
+// new behaviour: a stop that comes while a GitHub read is in flight ends the watch with its reason, and the read's reply
+// leads to no further read.
+test('a watch stopped during a GitHub read makes no further read', async () => {
+  const scenario = createScenario([MERGED]);
+  const calls = [];
+  const reading = Promise.withResolvers();
+  const released = Promise.withResolvers();
+  const closed = Promise.withResolvers();
+  const stop = Promise.withResolvers();
+  const ghExec = async (args) => {
+    calls.push(args.join(' '));
+    if (callKind(args) === 'base') {
+      reading.resolve(undefined);
+      await released.promise;
+    }
+    const [code, body] = scenarioReply(args, scenario);
+    if (code === 0) return body + '\n';
+    throw Object.assign(new Error(body), { status: code, stdout: '', stderr: body + '\n' });
+  };
+  const lines = [];
+  const output = { log: (line) => lines.push(line), error: (line) => lines.push(line) };
+  const openRoute = async () => ({
+    nextWake: async () => ({ wake: 'ended', reason: ROUTE_ENDED }),
+    close: async () => { closed.resolve(undefined); },
+  });
+
+  const watched = main(['7'], { ghExec, output, openRoute, now: () => START_CLOCK, untilSignal: () => stop.promise });
+  await reading.promise;
+  stop.resolve('SIGTERM');
+  released.resolve(undefined);
+  await closed.promise;
+  const status = await watched;
+  // Let the released read's continuation run, so any read it would make is recorded.
+  await delay(0);
+
+  assert.deepEqual([status, lines.at(-1)], [1, 'stopped by SIGTERM'], lines.join('\n'));
+  assert.deepEqual(calls, ['pr view 7 --json baseRefName']);
 });
 
 const NO_RUN_REASON = `no test run has started for ${HEAD} within 10 minutes: mark the pull request as a draft, mark it ready again, then merge it again, since returning to draft cancels any queued merge`;

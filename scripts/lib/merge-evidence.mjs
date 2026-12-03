@@ -1,11 +1,10 @@
-// Merge-on-evidence policy for a run session's own open, claimed card and origin repository. The board reads
-// heldReasons for its wait listing. For readiness and pull request merges, the guard checks the saved review
-// and published pull request evidence against the card's wait policy. A direct push to main checks the saved
-// review against the applicable wait policy.
+// Merge-on-evidence policy for a run session's card and origin repository. The board reads heldReasons for its wait
+// listing. The guard's publishCheck keeps a run session's publish in its own checkout and origin, its push on its own
+// branch, and its ready and merge off a card carrying show-me-first; a Herdr job also readies, merges and pushes main
+// only at the head its review named.
 // Git and GitHub reads are injected at the command boundary and default to a 15 s timeout per read.
 
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -30,11 +29,8 @@ export const saysNoVisualChange = (body) => {
 const UPLOADED_IMAGE_ALT = /!\[([^\]\n]*)\]\(https:\/\/github\.com\/user-attachments\/[^\s()]+\)/g;
 
 const REFUSAL = 'a pre-approved run session ';
-const RUN_START = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
 // One GraphQL reply carries up to 100 comment bodies; Node's 1 MiB default would refuse a valid read.
 const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
-// Bounds how many screenshots a saved review may hash: one full object ID each, after the write-up's.
-const MAX_REVIEW_HASH_BYTES = 16 * 1024;
 const STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 // The issue selection the card read asks for. Comments come oldest first; comments and labels each stop at 100, so a
@@ -68,27 +64,20 @@ const PINNED_PULL_QUERY = `query($owner: String!, $name: String!, $number: Int!)
 const CODE_DIRECTORY = dirname(fileURLToPath(import.meta.url));
 const SETTING_UNAVAILABLE = 'pre-approved run setting unavailable on fetched main; fetch origin and verify .agents/factory-settings.json on main';
 const CHECKOUT_BEHIND = `pre-approved run setting unreadable by the checkout at ${dirname(dirname(CODE_DIRECTORY))}, which is older than fetched main; bring that checkout up to date with fetched main, then retry`;
-const pinBehind = (root) => `pre-approved run setting unreadable by this job's workflow version at ${root}, which is older than fetched main and does not know that setting; this job cannot publish: withdraw it and start a fresh job from current main`;
-
-/** @typedef {{ commit: string, root: string }} WorkflowPin */
 
 // The refusal where the running code's validator refused fetched main's settings at `oid`: the behind message when
 // that code is strictly behind oid, with no commit of its own and at least one that only oid reaches, and otherwise
-// the unavailable one. The running code is the job's verified workflow version `workflowPin` where the guard passes
-// one, and otherwise HEAD of the checkout holding this module, since the guard runs the code of the root checkout from
-// a job worktree. A failed read or any other reply, a missing object, a directory outside a repository and unrelated
-// history included, is not behind, and its text is dropped.
-function settingsRefusal(git, oid, workflowPin) {
-  const range = workflowPin ? ['rev-list', '--left-right', '--count', `${workflowPin.commit}...${oid}`]
-    : ['-C', CODE_DIRECTORY, 'rev-list', '--left-right', '--count', `HEAD...${oid}`];
+// the unavailable one. The running code is HEAD of the checkout holding this module, since a job worktree runs the
+// code of the root checkout. A failed read or any other reply, a missing object, a directory outside a repository and
+// unrelated history included, is not behind, and its text is dropped.
+function settingsRefusal(git, oid) {
   let behind;
   try {
-    behind = /^0\t[1-9]\d*$/.test(git(range).trim());
+    behind = /^0\t[1-9]\d*$/.test(git(['-C', CODE_DIRECTORY, 'rev-list', '--left-right', '--count', `HEAD...${oid}`]).trim());
   } catch {
     behind = false;
   }
-  if (!behind) return SETTING_UNAVAILABLE;
-  return workflowPin ? pinBehind(workflowPin.root) : CHECKOUT_BEHIND;
+  return behind ? CHECKOUT_BEHIND : SETTING_UNAVAILABLE;
 }
 
 // A commit or object name as git prints it: 40 lowercase hex characters, or 64 in a SHA-256 repository.
@@ -97,10 +86,9 @@ const COMMIT = new RegExp(`^${COMMIT_TEXT}$`);
 
 // Pin one local fetched-main object so a ref moving between reads cannot mix settings versions, and give the settings
 // header of its settings file (readSettingsHeader's result), where the file or a key is absent as the header defaults
-// it. With `herdr`, the same settings must also turn the Herdr add-on on. `workflowPin` is the job's verified workflow
-// version where the guard runs from one.
-/** @param {{ git: (args: string[]) => string, herdr?: boolean, workflowPin?: WorkflowPin }} options */
-export function readFetchedSettings({ git, herdr = false, workflowPin }) {
+// it. With `herdr`, the same settings must also turn the Herdr add-on on.
+/** @param {{ git: (args: string[]) => string, herdr?: boolean }} options */
+export function readFetchedSettings({ git, herdr = false }) {
   let oid;
   let text;
   try {
@@ -120,7 +108,7 @@ export function readFetchedSettings({ git, herdr = false, workflowPin }) {
     header = readSettingsHeader(text, '.agents/factory-settings.json');
   } catch {
     // Refusals can carry untrusted settings values; code older than fetched main refuses settings it does not know.
-    throw new Error(settingsRefusal(git, oid, workflowPin));
+    throw new Error(settingsRefusal(git, oid));
   }
   if (herdr && !header.herdr) throw Object.assign(new Error('Herdr add-on off on fetched main; herdr must be true in .agents/factory-settings.json on main'), { code: 'HERDR_OFF' });
   return { ...header, oid };
@@ -151,8 +139,6 @@ function evidenceLevel(settings) {
   return settings;
 }
 
-export const trackerLine = (tracker) => `a run needs GitHub issues; this repository's tracker is ${tracker}`;
-
 // The runner throws on its first call when lookup found no executable. A permissive read can retain bytes for later validation.
 /** @type {(file: string | null, name: string, options: { cwd?: string, env?: NodeJS.ProcessEnv, strictUtf8?: boolean }) => (args: string[], captureBytes?: (bytes: Buffer) => void) => string} */
 export function defaultRunner(file, name, { cwd, env, strictUtf8 = false }) {
@@ -178,8 +164,11 @@ const isObject = (value) => typeof value === 'object' && value !== null && !Arra
 const UNNAMED_RULE_TYPES = new Set(['workflows', 'code_scanning']);
 const BUCKETS = new Set(['pass', 'fail', 'pending', 'skipping', 'cancel']);
 
-export function readRequiredSet(baseRefName, ghExec) {
-  const branch = JSON.parse(ghExec(['api', `repos/{owner}/{repo}/branches/${baseRefName}`]));
+const branchArgs = (baseRefName) => ['api', `repos/{owner}/{repo}/branches/${baseRefName}`];
+const rulesArgs = (baseRefName) => ['api', '--paginate', '--slurp', `repos/{owner}/{repo}/rules/branches/${baseRefName}`];
+
+function classicRequired(branchReply) {
+  const branch = JSON.parse(branchReply);
   if (!isObject(branch) || (!isObject(branch.protection) && !(branch.protection === undefined && branch.protected === false))) {
     throw new Error(`unreadable required status checks: branch protection ${JSON.stringify(branch?.protection ?? null)}`);
   }
@@ -188,7 +177,11 @@ export function readRequiredSet(baseRefName, ghExec) {
   if (!Array.isArray(classic) || !classic.every((name) => isText(name) && name !== '')) {
     throw new Error(`unreadable required set: classic required_status_checks ${JSON.stringify(classicChecks)}`);
   }
-  const pages = JSON.parse(ghExec(['api', '--paginate', '--slurp', `repos/{owner}/{repo}/rules/branches/${baseRefName}`]));
+  return classic;
+}
+
+function ruledRequired(rulesReply) {
+  const pages = JSON.parse(rulesReply);
   if (!Array.isArray(pages) || pages.length === 0 || !pages.every(Array.isArray)) {
     throw new Error(`unreadable required set: rules ${JSON.stringify(pages)}`);
   }
@@ -205,7 +198,13 @@ export function readRequiredSet(baseRefName, ghExec) {
       ruled.push({ unnamed: rule.type });
     }
   }
-  return { classic, ruled };
+  return ruled;
+}
+
+// The base branch's required checks, classic then ruled, each read awaited.
+export async function awaitRequiredSet(baseRefName, read) {
+  const classic = classicRequired(await read(branchArgs(baseRefName)));
+  return { classic, ruled: ruledRequired(await read(rulesArgs(baseRefName))) };
 }
 
 export const requiredCheckArgs = (pr) => ['pr', 'checks', pr, '--required', '--json', 'name,bucket,link'];
@@ -340,18 +339,6 @@ function cardMarked(card, issue) {
 export const cardIneligibility = (issue) => {
   if (issue.state !== 'OPEN') return 'the card is closed';
   return issue.title.startsWith('Proposed: ') ? 'the card is still a proposal' : '';
-};
-
-// Mirrors isClaim in board.mjs, which the guard must not load because it loads the board configuration.
-const isClaim = (comment) => comment.trimStart().startsWith('Claim:');
-
-// Why a run did not claim its card, or '' when its acting account made the newest claim at or after its start.
-const claimLapse = (card, login, newest, start) => {
-  if (!newest) return `card ${card} has no Claim comment`;
-  const author = newest.author?.login ?? 'a deleted account';
-  if (author !== login) return `the newest claim on card ${card} was made by ${author}, not ${login}`;
-  if (!(Date.parse(newest.createdAt) >= Date.parse(start))) return `the newest claim on card ${card} was made at ${newest.createdAt}, not at or after this run's start at ${start}`;
-  return '';
 };
 
 // Text that quotes error output or a command, such as a job's reason, may carry a credential, so each credential shape in it becomes `[redacted]`: GitHub's token prefixes,
@@ -748,7 +735,7 @@ function pullReviewHolds(saved, { body: published, bytes }, number, { level, mar
 
 // The bytes of `file`, refused unless it is a regular file with one link, opened without following a link, no larger
 // than MAX_OUTPUT_BYTES and unchanged while it is read; a throw names the file and why.
-export function boundedBytes(file) {
+function boundedBytes(file) {
   const descriptor = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
     const entry = fstatSync(descriptor);
@@ -766,27 +753,18 @@ export function boundedBytes(file) {
   }
 }
 
-// Hash the bytes already captured for the review, without asking Git to reopen the saved files.
-/** @param {SignOffFallback} [signOffFallback] */
-function deliveryReview(card, cwd, head, git, objects, signOffFallback) {
-  const format = git(['rev-parse', '--show-object-format']).trim();
-  if (format !== 'sha1' && format !== 'sha256') throw new Error('unreadable Git object format for the native delivery version');
-  const width = format === 'sha1' ? 40 : 64;
-  if (!objects.every((id) => isText(id) && COMMIT.test(id) && id.length === width)) {
-    throw new Error('native delivery version has a missing or unreadable full Git object ID');
+// The commit the saved write-up of card `card` at `head`, in the review folder below `cwd`, names as the one its review
+// covered, or undefined where it names no single one; a throw names the folder where it holds no readable write-up.
+function savedReviewedCommit(card, cwd, head) {
+  const folder = reviewFolder(card, head);
+  const bodyFile = join(cwd, folder, 'body.md');
+  let bytes;
+  try {
+    bytes = boundedBytes(bodyFile);
+  } catch (error) {
+    throw new Error(`${folder} holds no readable saved write-up (${/** @type {Error} */ (error).message})`);
   }
-  const folder = join(cwd, reviewFolder(card, head));
-  if (realpathSync.native(folder) !== folder || !lstatSync(folder).isDirectory()) {
-    throw new Error(`${folder} is not a physical saved review directory`);
-  }
-  const bodyFile = join(folder, 'body.md');
-  const writeUp = decodeReviewText(boundedBytes(bodyFile), `saved write-up ${bodyFile}`);
-  const screenshots = screenshotNames(readdirSync(folder));
-  if (width + screenshots.length * (width + 1) > MAX_REVIEW_HASH_BYTES) throw new Error('saved review holds more screenshots than its size limit allows');
-  const blob = (bytes) => createHash(format).update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
-  const hashes = screenshots.map((name) => blob(boundedBytes(join(folder, name))));
-  if (realpathSync.native(folder) !== folder) throw new Error(`${folder} changed during saved review capture`);
-  return { ...assessReviewBody(writeUp, screenshots, SAVED_WRITE_UP, { signOffFallback }), screenshots, hashes };
+  return reviewedCommit(readable(decodeReviewText(bytes, `saved write-up ${bodyFile}`)), SAVED_WRITE_UP);
 }
 
 // The version deliver.md's squash showed, read in the session checkout by `git` with replacement refs disabled, as the
@@ -901,84 +879,80 @@ function readPinnedPull(number, origin, exec) {
   return pull;
 }
 
-function requiredChecksLapse(number, baseRefName, exec) {
-  try {
-    const { classic, ruled } = readRequiredSet(baseRefName, exec);
-    if (ruled.some((entry) => typeof entry !== 'string')) return 'a ruleset does not name every required check';
-    const { checks, unreported } = parseRequiredReports(exec(requiredCheckArgs(number)), new Set([...classic, ...ruled]));
-    if (checks.some(({ link }) => !isText(link))) return 'required checks returned an unreadable link';
-    if (unreported.length) return `required checks have not reported: ${unreported.join(', ')}`;
-    const unresolved = checks.find(({ bucket }) => bucket !== 'pass' && bucket !== 'skipping');
-    if (unresolved) return `required check ${unresolved.name} is ${unresolved.bucket}`;
-    return '';
-  } catch (error) {
-    return `could not verify required checks: ${/** @type {Error} */ (error).message}`;
-  }
-}
-
 /** @typedef {{ worktree: string, card: number, repositoryId: string, runStart: string }} CodexDeliveryBinding */
 /** @typedef {{ env?: NodeJS.ProcessEnv, exec?, git?, platform?: NodeJS.Platform, exists?: typeof existsSync, executable?: (path: string) => boolean, listHooks?: (folder: string) => { name: string, file: boolean, executable?: boolean }[] }} PublicationObservations */
-/** @typedef {PublicationObservations & { start, tracker, boundCard?, coordinated?: boolean, appJob?, codexHerdr?: CodexDeliveryBinding, pinnedMerge?: { head: string, number: string }, pinnedSource?: string, workflowPin?: WorkflowPin, cwd }} PublicationOptions */
+/** @typedef {PublicationObservations & { boundCard?, coordinated?: boolean, appJob?, codexHerdr?: CodexDeliveryBinding, pinnedPull?: { number: string, head?: string }, pinnedSource?: string, cwd }} PublicationOptions */
 
-// The guard refuses readiness, merge or a direct push to main while the applicable wait reasons hold.
-// Withdrawal to draft need not satisfy the publication policy.
+// The guard keeps a run session's publish in its own checkout and origin and its push on its own branch, and refuses a
+// ready, a merge or a direct push to main while the card carries show-me-first; a Herdr job's ready, merge and direct
+// push also need the head its review named. `cwd` is the directory the publish runs in, and an injected `git` receives
+// it as its second argument. Withdrawal to draft need not satisfy the publication policy.
 /** @type {(kind, segment, options: PublicationOptions) => string} */
 export function publishCheck(kind, segment, options) {
   return publicationDecision(kind, segment, options);
 }
 
 /** @param {string} kind @param {string} segment @param {PublicationOptions} options @returns {string} */
-function publicationDecision(kind, segment, { start, tracker, boundCard, coordinated = false, appJob, codexHerdr, pinnedMerge, pinnedSource, workflowPin,
+function publicationDecision(kind, segment, { boundCard, coordinated = false, appJob, codexHerdr, pinnedPull, pinnedSource,
   env = process.env, exec, git, platform = process.platform, exists = existsSync, executable = isExecutable, listHooks = readHooks, cwd }) {
   const refuse = (why) => `${REFUSAL}${why}`;
-  if (tracker !== 'github') return refuse(`publishes nothing: ${trackerLine(tracker)}`);
   const named = ['GH_REPO', 'GH_HOST'].find((name) => env[name] !== undefined);
   if (named) return refuse(`publishes nothing with ${named} set: gh would act on what it names, not on origin`);
-  if (!RUN_START.test(start) || Number.isNaN(Date.parse(start))) {
-    return refuse(`publishes nothing: its mark ${JSON.stringify(start)} is not a run start written YYYY-MM-DDTHH:MM:SSZ`);
-  }
   try {
     const lookup = { platform, env, exists };
-    const gitEnv = coordinated || codexHerdr ? { ...env, GIT_NO_REPLACE_OBJECTS: '1' } : env;
+    const herdr = coordinated || !!codexHerdr;
+    const gitEnv = herdr ? { ...env, GIT_NO_REPLACE_OBJECTS: '1' } : env;
     const gitPath = git ? null : gitExecutable(lookup);
-    const gitAt = (at) => git ?? defaultRunner(gitPath, 'git.exe', { cwd: at, env: gitEnv });
-    let readCwd = cwd;
+    const runners = {
+      git: git ? (args) => git(args, cwd) : defaultRunner(gitPath, 'git.exe', { cwd, env: gitEnv }),
+      exec: exec ?? defaultRunner(ghExecutable(lookup), 'gh.exe', { cwd, env, strictUtf8: !!codexHerdr }),
+    };
     if (codexHerdr) {
       try {
-        const top = gitAt(cwd)(['rev-parse', '--show-toplevel']).replace(/\r?\n$/, '');
+        const top = runners.git(['rev-parse', '--show-toplevel']).replace(/\r?\n$/, '');
         if (realpathSync.native(top) !== codexHerdr.worktree) return refuse('publishes only from its bound worktree');
-        readCwd = codexHerdr.worktree;
       } catch {
         return refuse('could not verify its bound worktree');
       }
     }
-    const runners = {
-      git: gitAt(readCwd),
-      exec: exec ?? defaultRunner(ghExecutable(lookup), 'gh.exe', { cwd: readCwd, env, strictUtf8: !!codexHerdr }),
-    };
-    const head = runners.git(appJob ? ['symbolic-ref', '--quiet', 'HEAD'] : ['symbolic-ref', '--quiet', '--short', 'HEAD']).trim();
-    if (appJob && head !== `refs/heads/job/${appJob.card}`) return refuse('publishes only its bound card');
-    const card = appJob ? String(appJob.card) : /^job\/([1-9]\d*)$/.exec(head)?.[1];
-    if (!card) return refuse(`publishes only from a job branch, and HEAD is ${JSON.stringify(head)}`);
-    if ((boundCard !== undefined && card !== boundCard) || (codexHerdr && card !== String(codexHerdr.card))) {
-      return refuse('publishes only its bound card');
+    // An unbound draft needs no card, so only gh judges where it opens.
+    let card = '';
+    if (kind !== 'create' || boundCard !== undefined || appJob || codexHerdr) {
+      const head = runners.git(appJob ? ['symbolic-ref', '--quiet', 'HEAD'] : ['symbolic-ref', '--quiet', '--short', 'HEAD']).trim();
+      if (appJob && head !== `refs/heads/job/${appJob.card}`) return refuse('publishes only its bound card');
+      card = appJob ? String(appJob.card) : /^job\/([1-9]\d*)$/.exec(head)?.[1] ?? '';
+      if (!card) return refuse(`publishes only from a job branch, and HEAD is ${JSON.stringify(head)}`);
+      if ((boundCard !== undefined && card !== boundCard) || (codexHerdr && card !== String(codexHerdr.card))) {
+        return refuse('publishes only its bound card');
+      }
     }
-    if (codexHerdr && start !== codexHerdr.runStart) return refuse('publishes only during its bound run');
-    const undo = (kind === 'ready' || kind === 'merge') && /(?:^|\s)--undo(?:\s|$)/.test(segment);
-    const herdrMark = coordinated || !!codexHerdr;
-    // A Herdr job, Claude Code's coordinated one or Codex's bound one, keeps its exact pull request checks wherever it
-    // runs, but its wait policy and direct push to main follow fetched main's Herdr setting, so it reads that before
-    // judging its push form; any other session reads the settings below, after its own checks. Taking its own pull
-    // request back to draft reads no setting.
-    let settings = herdrMark && !undo ? readFetchedSettings({ git: runners.git, workflowPin }) : undefined;
-    const herdr = herdrMark && settings?.herdr === true;
-    const pushes = [`git push -u origin job/${card}`, `git push --force-with-lease origin job/${card}`];
-    const legacyDirect = !codexHerdr && herdr;
-    const direct = kind === 'push' && (codexHerdr ? herdr && pinnedSource !== undefined : legacyDirect && segment === 'git push origin HEAD:main');
-    if (kind === 'push' && !direct && !pushes.includes(segment)) {
-      const mainForm = codexHerdr && herdr ? ' or main as `git push --no-follow-tags origin <squash>^{object}:refs/heads/main`'
-        : legacyDirect ? ' or main as `git push origin HEAD:main`' : '';
-      return refuse(`pushes only its own branch, as ${pushes.join(' or ')}${mainForm}`);
+    // A Herdr job's direct push to main is its mark's one form; any other push lands only on its own branch of origin.
+    const direct = kind === 'push' && (codexHerdr ? pinnedSource !== undefined : coordinated && segment === 'git push origin HEAD:main');
+    if (kind === 'push' && !direct) {
+      const words = segment.split(/\s+/);
+      const args = words.slice(words.indexOf('push') + 1);
+      const [remote, ...refspecs] = args.filter((word) => !word.startsWith('-'));
+      if (refspecs.some((refspec) => refspec.startsWith('+'))) {
+        return refuse('pushes no forced refspec: a leading + overwrites the branch like --force (use --force-with-lease)');
+      }
+      const own = [`job/${card}`, `refs/heads/job/${card}`];
+      const mainForm = codexHerdr ? ' or main as `git push --no-follow-tags origin <squash>^{object}:refs/heads/main`'
+        : coordinated ? ' or main as `git push origin HEAD:main`' : '';
+      const elsewhere = refuse(`pushes only its own branch job/${card} to origin, naming ${own.join(', ')} or HEAD as the destination${mainForm}`);
+      // Without a colon a refspec names its source as the destination too; an empty source deletes the destination.
+      const lands = (refspec) => (refspec.includes(':') ? !refspec.startsWith(':') && own.includes(refspec.slice(refspec.lastIndexOf(':') + 1)) : refspec === 'HEAD' || own.includes(refspec));
+      if (args.some((word) => /^(?:--all|--mirror|--delete|-d|--prune|--tags|--follow-tags|--repo(?:=.*)?)$/.test(word)) || (remote !== undefined && remote !== 'origin')) return elsewhere;
+      if (!refspecs.every(lands)) return elsewhere;
+      if (refspecs.length === 0) {
+        // Git names the remote branch a push with no destination goes to, and exits 128 where none is set.
+        let target;
+        try {
+          target = runners.git(['rev-parse', '--abbrev-ref', '@{push}']).trim();
+        } catch (error) {
+          if (/** @type {{ status?: number | null }} */ (error).status !== 128) throw error;
+        }
+        if (target !== `origin/job/${card}`) return elsewhere;
+      }
     }
     if (appJob && !codexHerdr) {
       try {
@@ -992,8 +966,8 @@ function publicationDecision(kind, segment, { start, tracker, boundCard, coordin
     if (codexHerdr && origin.id !== codexHerdr.repositoryId) return refuse('publishes only in its bound origin repository');
     const acting = JSON.parse(runners.exec(['repo', 'view', '--json', 'id']));
     if (acting?.id !== origin.id) return refuse(`publishes only where gh acts on origin, ${origin.nameWithOwner}, and here it acts on ${JSON.stringify(acting?.id)}`);
-    // Git exits 1 with no output where these configuration keys are unset; any other failure refuses.
     if (kind === 'push') {
+      // Git exits 1 with no output where the key is unset; any other failure refuses.
       let refspecs = '';
       try {
         refspecs = runners.git(['config', '--get-all', 'remote.origin.push']).trim();
@@ -1002,131 +976,46 @@ function publicationDecision(kind, segment, { start, tracker, boundCard, coordin
       }
       if (refspecs) return refuse(`pushes nothing while remote.origin.push is set, since it can send the push to another branch: ${refspecs.split(/\r?\n/).join(', ')}`);
     }
-    if (kind === 'create') {
-      let mergeBase;
-      try {
-        mergeBase = runners.git(['config', '--get', `branch.job/${card}.gh-merge-base`]).trim();
-      } catch (error) {
-        if (/** @type {{ status?: number | null }} */ (error).status !== 1) throw error;
-      }
-      if (mergeBase !== undefined) return refuse(`opens a pull request only into the default branch, and branch.job/${card}.gh-merge-base is set: ${mergeBase}`);
-    }
-    let number;
-    let pr;
-    if (kind === 'ready' || kind === 'merge') {
-      const exact = herdrMark && !undo;
-      number = pinnedMerge?.number ?? /** @type {RegExpExecArray} */ (/\d+/.exec(segment))[0];
-      if (exact && (!Number.isSafeInteger(Number(number)) || Number(number) < 1)) {
-        return refuse('acts only on its own pull request with a positive safe decimal number');
-      }
-      pr = exact ? readPinnedPull(number, origin, runners.exec)
-        : JSON.parse(runners.exec(['pr', 'view', number, '--json', 'state,headRefName,baseRefName,headRepository,isCrossRepository,headRefOid']));
-      if (pr?.state !== 'OPEN' || pr.headRefName !== `job/${card}` || pr.headRepository?.id !== origin.id || pr.isCrossRepository !== false) {
-        return refuse(`acts only on its own job pull request: #${number} is not open from job/${card} in ${origin.nameWithOwner}`);
-      }
-      if (pr.baseRefName !== origin.defaultBranch) {
-        return refuse(`acts only on its own job pull request into the default branch: #${number} targets ${pr.baseRefName}, not ${origin.defaultBranch}`);
-      }
-      // Taking its own pull request back to draft reads no setting, card or write-up, so work can always be
-      // withdrawn, whatever holds it.
-      if (undo) return '';
-      if (exact) {
-        if (pr.isDraft !== (kind === 'ready')) return refuse(`acts only on its own ${kind === 'ready' ? 'draft' : 'ready'} pull request: #${number} has a different draft state`);
-        if (!isText(pr.headRefOid) || !COMMIT.test(pr.headRefOid) || (pinnedMerge && pr.headRefOid !== pinnedMerge.head)) {
-          return refuse(`acts only on a pull request with a matching full head commit: #${number} has a different or unreadable head`);
-        }
-        if (!isText(pr.baseRefOid) || !COMMIT.test(pr.baseRefOid)) {
-          return refuse(`acts only on a pull request with a readable full base commit: #${number} has an unreadable base`);
-        }
-        if (pr.isInMergeQueue !== false || pr.isMergeQueueEnabled !== false) {
-          return refuse(`acts only on a pull request with no active or enabled merge queue: #${number} has a different or unreadable queue state`);
-        }
-        if (pr.autoMergeRequest !== null) return refuse(`acts only on a pull request with no auto-merge: #${number} has an active or unreadable auto-merge state`);
-      }
-    }
-    settings ??= readFetchedSettings({ git: runners.git, workflowPin });
-    const { waitForOwner: level, oid: settingsBase } = herdr ? settings : evidenceLevel(settings);
-    let read;
-    try {
-      read = readCard(card, { exec: runners.exec, repository: origin, complete: !!codexHerdr });
-    } catch (error) {
-      return refuse(`could not read card ${card}: ${/** @type {Error} */ (error).message}`);
-    }
-    const ineligible = cardIneligibility(read.issue);
-    if (ineligible) return refuse(`publishes nothing: ${ineligible}`);
-    const newest = read.issue.comments.nodes.findLast((comment) => isClaim(comment.body));
-    const unclaimed = claimLapse(card, read.login, newest, start);
-    if (unclaimed) return refuse(`publishes only a card its GitHub account claimed during this run, and ${unclaimed}, so the card waits for the owner's yes`);
-    if (kind === 'ready' || kind === 'merge') {
-      const marked = cardMarked(card, read.issue);
-      const policy = { level, marked, herdr };
-      const heldAction = `${kind === 'ready' ? 'marks ready' : 'merges'} nothing while a wait reason holds for HEAD`;
-      if (herdrMark) {
-        const localHead = runners.git(['rev-parse', 'HEAD']).trim();
-        if (pr.headRefOid !== localHead) throw new Error(`pull request #${number} head ${pr.headRefOid} does not match the checked HEAD ${localHead}`);
-        const shown = { head: localHead, base: pr.baseRefOid };
-        const signOffFallback = { greptile: settings.greptile, head: localHead };
-        const review = deliveryReview(card, readCwd, localHead, runners.git, [localHead, shown.base], signOffFallback);
-        const published = publishedBody(number, runners.exec);
-        const publishedSource = `the published body of pull request #${number}`;
-        decodeReviewText(published.body, publishedSource);
-        // The saved write-up and the published body each name the one commit their review covered, and it is HEAD.
-        const lapse = reviewLapse(SAVED_WRITE_UP, review.reviewed, localHead)
-          ?? reviewLapse(publishedSource, reviewedCommit(readable(published.body), publishedSource), localHead);
-        if (lapse) return refuse(lapse);
-        const holds = pullReviewHolds(review, published, number, policy, signOffFallback, () => review.hashes);
-        const savedHolds = withHolds(review.reasons, { ...policy, onScreen: review.onScreen });
-        if (holds.some((reason) => !savedHolds.includes(reason))) {
-          return refuse(`${heldAction}: ${holds.join(', ')}, and the published body adds a wait reason absent from the saved review`);
-        }
-        if (holds.length) return refuse(`${heldAction}: ${holds.join(', ')}`);
-      } else {
-        const held = heldReasons(card, cwd, runners, { number, headRefOid: pr.headRefOid }, { ...policy, greptile: settings.greptile });
-        if (held.length > 0) return refuse(`${heldAction}: ${held.join(', ')}`);
-      }
-      if (pinnedMerge) {
-        const lapse = requiredChecksLapse(number, pr.baseRefName, runners.exec);
-        if (lapse) return refuse(`merges only after all required checks pass or skip: ${lapse}`);
-      }
-    }
+    // Taking a pull request back to draft reads no card or write-up, so work can always be withdrawn, whatever holds it.
+    const undo = kind === 'ready' && /(?:^|\s)--undo(?:\s|$)/.test(segment);
+    if (kind === 'create' || (kind === 'push' && !direct) || undo) return '';
+    // The saved write-up sits at the worktree top, wherever in the worktree the publish runs.
+    const reviewBase = () => (codexHerdr ? codexHerdr.worktree : runners.git(['rev-parse', '--show-toplevel']).replace(/\r?\n$/, ''));
+    let heldAction = `${kind === 'ready' ? 'marks ready' : 'merges'} nothing while a wait reason holds for HEAD`;
     if (direct) {
       const shown = squashedVersion(runners.git);
       if ('why' in shown && shown.why !== undefined) return refuse(`pushes main only as the one commit deliver.md squashes from the version it showed: ${shown.why}`);
       if (pinnedSource !== undefined && (!('squash' in shown) || shown.squash !== pinnedSource)) {
         return refuse('pushes main only when the literal source object matches the checked-out squash');
       }
-      if (shown.base !== settingsBase) return refuse('pushes main only while the reviewed base matches the fetched main used for delivery policy');
       const ungated = gateLapse(runners.git, { platform, executable, listHooks });
       if (ungated !== undefined) return refuse(`pushes main only where the pre-push hook on the remote's main judges it: ${ungated}`);
-      const marked = cardMarked(card, read.issue);
-      const heldAction = `pushes nothing to main while a wait reason holds for ${shown.head}`;
-      const review = codexHerdr
-        ? deliveryReview(card, readCwd, shown.head, runners.git, [shown.head, shown.tree, shown.base, shown.squash])
-        : savedCard(card, cwd, shown.head);
       // The saved write-up of the version the squash was made from names that version as the one its review covered.
-      const lapse = herdr ? reviewLapse(SAVED_WRITE_UP, review.reviewed, shown.head) : undefined;
+      const lapse = reviewLapse(SAVED_WRITE_UP, savedReviewedCommit(card, reviewBase(), shown.head), shown.head);
       if (lapse) return refuse(lapse);
-      const holds = withHolds(review.reasons, { level, marked, herdr, onScreen: review.onScreen });
-      if (holds.length) return refuse(`${heldAction}: ${holds.join(', ')}`);
+      heldAction = `pushes nothing to main while a wait reason holds for ${shown.head}`;
+    } else if (herdr) {
+      const { number, head } = /** @type {NonNullable<typeof pinnedPull>} */ (pinnedPull);
+      const pr = readPinnedPull(number, origin, runners.exec);
+      if (!isText(pr.headRefOid) || !COMMIT.test(pr.headRefOid) || (head !== undefined && pr.headRefOid !== head)) {
+        return refuse(`acts only on a pull request with a matching full head commit: #${number} has a different or unreadable head`);
+      }
+      const localHead = runners.git(['rev-parse', 'HEAD']).trim();
+      if (pr.headRefOid !== localHead) throw new Error(`pull request #${number} head ${pr.headRefOid} does not match the checked HEAD ${localHead}`);
+      // The saved write-up and the published body each name the one commit their review covered, and it is HEAD.
+      const saved = savedReviewedCommit(card, reviewBase(), localHead);
+      const publishedSource = `the published body of pull request #${number}`;
+      const published = readable(decodeReviewText(publishedBody(number, runners.exec).body, publishedSource));
+      const lapse = reviewLapse(SAVED_WRITE_UP, saved, localHead) ?? reviewLapse(publishedSource, reviewedCommit(published, publishedSource), localHead);
+      if (lapse) return refuse(lapse);
     }
-    if (kind === 'push') {
-      // GitHub keeps a queued auto-merge after a push by someone with write access, so a commit pushed to a pull
-      // request that is ready or has its merge queued would merge without heldReasons judging it; a fork's pull request
-      // is skipped, since pushing this repository's branch cannot update its head; gh lists 30 by default, so a full
-      // reply may be cut short.
-      const open = JSON.parse(runners.exec(['pr', 'list', '--head', `job/${card}`, '--state', 'open', '--json', 'number,isDraft,autoMergeRequest,isCrossRepository', '--limit', '100']));
-      if (!Array.isArray(open) || !open.every((pull) => Number.isInteger(pull?.number) && typeof pull.isDraft === 'boolean' && pull.autoMergeRequest !== undefined && typeof pull.isCrossRepository === 'boolean')) {
-        throw new Error(`unreadable list of open pull requests from job/${card}`);
-      }
-      if (open.length >= 100) {
-        throw new Error(`unreadable list of open pull requests from job/${card}: a reply of 100 may be cut short`);
-      }
-      const live = open.find((pull) => !pull.isCrossRepository && (!pull.isDraft || pull.autoMergeRequest !== null))?.number;
-      if (live !== undefined) {
-        return refuse(`pushes nothing while pull request #${live} is ready or has a merge queued, since GitHub would merge the pushed commit unjudged: take it back to draft with \`gh pr ready ${live} --undo\` first, and where its merge stays queued the owner turns it off with \`gh pr merge --disable-auto ${live}\``);
-      }
+    let read;
+    try {
+      read = readCard(card, { exec: runners.exec, repository: origin, complete: !!codexHerdr });
+    } catch (error) {
+      return refuse(`could not read card ${card}: ${/** @type {Error} */ (error).message}`);
     }
-    return '';
+    return cardMarked(card, read.issue) ? refuse(`${heldAction}: ${SHOW_FIRST}`) : '';
   } catch (error) {
     return refuse(`publishes nothing: ${/** @type {Error} */ (error).message}`);
   }

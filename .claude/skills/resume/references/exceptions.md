@@ -3,22 +3,6 @@
 This file is part of the `resume` skill: a section number or quoted heading in it names a section of
 [its SKILL.md](../SKILL.md).
 
-## Before intake: the git guard is not running
-
-Tell the owner so
-before anything else, in plain words: this session's git guard is off, the turn-end check may be off with it, and
-the fix for this runtime. On Codex the owner has Codex trust the project, removes any `hooks = false` or
-`codex_hooks = false` under `[features]` in the Codex `config.toml`, then runs `/hooks` in the Codex command line
-at the repository root and trusts the repository's hooks. On Claude Code, which has no hook trust step, the owner
-starts the session at the repository root or a job worktree root with `disableAllHooks` turned on in no settings
-file or start option; `/hooks` there lists the hooks that session has configured. When the result itself reports
-that a hook failed to start, name that failure and its remedy in place of the fix above, such as restoring Node
-to the command path. Run the command again when the owner reports the fix done.
-
-**Codex on Windows.** Tell the owner both shell-command limits, which persist after hook trust. Codex emits no
-`PreToolUse` event for shell commands on Windows (openai/codex#24453). Its shell payload wraps the command in a
-`powershell.exe -Command` string the git guard does not read.
-
 ## 3. Start the job: the card is not free
 
 The claim command's exit 3 is **Not free** and its exit 2 is **Could not confirm**, both before any write. The facts

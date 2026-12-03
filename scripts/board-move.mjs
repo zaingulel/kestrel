@@ -11,7 +11,12 @@
 //   node scripts/board-move.mjs --top 754 Ready
 //   node scripts/board-move.mjs --batch 453:Done 454:"In review"
 //   node scripts/board-move.mjs --lane 12:"To Sebastiano" 13:none
+//   node scripts/board-move.mjs --project <name> [--top] 754 Ready
 //   node scripts/board-move.mjs --help
+//
+// --project <name>, on a home whose own tracker is GitHub, moves the card on the board of the home's enrolled project
+// <name>, resolved from the home's `.agents/home-projects.json` (homeProject, scripts/lib/home-project.mjs); the
+// parked lane is this repository's own, so --lane does not go with it.
 //
 // Closing an issue does NOT move its board card (the Project Status field is a
 // separate operation), so #272 sat closed in Backlog after a /handoff closed it
@@ -40,6 +45,7 @@ import { jiraExec } from './lib/jira-api.mjs';
 import { azureExec } from './lib/azure-api.mjs';
 import { moveJiraCards } from './lib/board-jira.mjs';
 import { moveAzureCards } from './lib/board-azure.mjs';
+import { workingHomeProject } from './lib/home-project.mjs';
 import { JIRA_IDENTIFIER, LINEAR_IDENTIFIER, cardRef, isAzureIdentifier } from './lib/tracker.mjs';
 
 export const BOARD_MOVE_USAGE =
@@ -47,6 +53,7 @@ export const BOARD_MOVE_USAGE =
   '       node scripts/board-move.mjs --top <issue#> <Status>   e.g. board-move.mjs --top 754 Ready\n' +
   '       node scripts/board-move.mjs --batch <issue#>:<Status> [...]   e.g. board-move.mjs --batch 453:Done 454:"In review"\n' +
   '       node scripts/board-move.mjs --lane <issue#>:<option|none> [...]   e.g. board-move.mjs --lane 12:none\n' +
+  '       node scripts/board-move.mjs --project <name> [--top] <issue#> <Status>   from a home, on the board of the project <name> the home lists\n' +
   '       node scripts/board-move.mjs --help   prints the modes, with no board read\n' +
   '       on a Linear or Jira board <issue#> is the issue ID   e.g. board-move.mjs ENG-12 Ready\n' +
   '       on an Azure board use AB-<positive int32>   e.g. board-move.mjs AB-299 Ready';
@@ -82,9 +89,10 @@ function reportLine({ issueNumber, statusName, skipped, cleared, checked, movedB
     : `board-move: ${cardRef(issueNumber)} → ${laneField}: ${statusName}`;
 }
 
-// Moves on the configured tracker. Markdown, Linear, Jira and Azure have no lane, so a lane given by hand is
-// refused (on markdown with PARKED_LANE = null, moveLanes refuses first).
-function moveAll(pairs, lane, executor, tracker, linearExecutor, jiraExecutor, azureExecutor) {
+// Moves on the configured tracker, on GitHub on `board` where a home names an enrolled project's. Markdown, Linear,
+// Jira and Azure have no lane, so a lane given by hand is refused (on markdown with PARKED_LANE = null, moveLanes
+// refuses first).
+function moveAll(pairs, lane, executor, tracker, linearExecutor, jiraExecutor, azureExecutor, board) {
   const markdown = tracker === 'markdown';
   if (lane) {
     if (tracker === 'azure') throw new Error('the Azure tracker has no parked lane');
@@ -96,7 +104,7 @@ function moveAll(pairs, lane, executor, tracker, linearExecutor, jiraExecutor, a
   if (tracker === 'linear') return moveLinearCards(pairs, linearExecutor);
   if (tracker === 'jira') return moveJiraCards(pairs, jiraExecutor);
   if (tracker === 'azure') return moveAzureCards(pairs, azureExecutor);
-  return markdown ? moveMarkdownCards(pairs, gitRunner(), executor) : moveCards(pairs, executor);
+  return markdown ? moveMarkdownCards(pairs, gitRunner(), executor) : moveCards(pairs, executor, 'Status', board);
 }
 
 // Wakes the coordinator once when a Status move to Ready is among `pairs`; a failed wake is an advisory and
@@ -120,8 +128,15 @@ export function main(args = process.argv.slice(2), dependencies = {}) {
     output.log(BOARD_MOVE_HELP);
     return 0;
   }
-  const lane = args[0] === '--lane';
-  const top = args[0] === '--top';
+  const project = args[0] === '--project' ? args[1] : null;
+  if (project !== null && (project === undefined || project === '' || project.startsWith('-'))) return usageError(output);
+  const modeArgs = project === null ? args : args.slice(2);
+  const lane = modeArgs[0] === '--lane';
+  const top = modeArgs[0] === '--top';
+  if (project !== null && lane) {
+    output.error("board-move: --project does not go with --lane, since the parked lane belongs to this repository's own board");
+    return 2;
+  }
   let tracker;
   try {
     tracker = configuredTracker();
@@ -133,8 +148,13 @@ export function main(args = process.argv.slice(2), dependencies = {}) {
     output.error(`board-move: --top needs the GitHub Projects tracker; this repository's tracker is ${tracker}`);
     return 1;
   }
+  if (project !== null && tracker !== 'github') {
+    output.error(`board-move: --project needs the GitHub Projects tracker; this repository's tracker is ${tracker}`);
+    return 1;
+  }
   let pairs;
-  if (args[0] === '--batch' || lane) {
+  // --project takes one card, so a --batch after it is no issue number and falls to the usage below.
+  if (project === null && (args[0] === '--batch' || lane)) {
     if (args.length < 2) return usageError(output);
     try {
       pairs = parseBatchArgs(args.slice(1), lane ? /** @type {{ field: string } | null} */ (PARKED_LANE)?.field ?? 'Lane' : 'Status', tracker);
@@ -143,7 +163,7 @@ export function main(args = process.argv.slice(2), dependencies = {}) {
       return 1;
     }
   } else {
-    const [issueRaw, ...statusParts] = top ? args.slice(1) : args;
+    const [issueRaw, ...statusParts] = top ? modeArgs.slice(1) : modeArgs;
     const keyed = tracker === 'linear' || tracker === 'jira' || tracker === 'azure';
     const identifier = tracker === 'jira' ? JIRA_IDENTIFIER : LINEAR_IDENTIFIER;
     const issueNumber = keyed ? issueRaw : Number(issueRaw);
@@ -152,9 +172,18 @@ export function main(args = process.argv.slice(2), dependencies = {}) {
     if (!validIssue || !statusName) return usageError(output);
     pairs = [{ issueNumber, statusName }];
   }
+  let board;
+  if (project !== null) {
+    try {
+      ({ board } = workingHomeProject(project, executor));
+    } catch (err) {
+      output.error(`board-move: ${/** @type {Error} */ (err).message}`);
+      return 1;
+    }
+  }
   let completed;
   try {
-    completed = moveAll(pairs, lane, executor, tracker, linearExecutor, jiraExecutor, azureExecutor);
+    completed = moveAll(pairs, lane, executor, tracker, linearExecutor, jiraExecutor, azureExecutor, board);
   } catch (err) {
     output.error(`board-move: ${/** @type {Error} */ (err).message}`);
     // A batch that failed part-way may have committed its Ready moves, so any requested Ready pair wakes.
@@ -165,7 +194,7 @@ export function main(args = process.argv.slice(2), dependencies = {}) {
   if (top) {
     const [{ issueNumber, statusName }] = completed;
     try {
-      placeCardAfter(issueNumber, null, executor);
+      placeCardAfter(issueNumber, null, executor, board);
     } catch (err) {
       output.error(`board-move: #${issueNumber} is at ${statusName}, but its place first in the board's order is not confirmed: ${/** @type {Error} */ (err).message}`);
       wakeAfterReady(completed, lane, wake, output);

@@ -68,6 +68,10 @@ independent cleanup or work selection.
    verified hold, exit 1 means unavailable evidence or an unauthorized caller, and exit 2 means invalid arguments.
    Use the command's reason and finish step 5.
 
+   A home coordinator updating the root of an enrolled project runs the home's
+   `node scripts/coordinator.mjs follow-main --project <name> <recorded-local-main> <recorded-origin-main>` from the
+   home root, the home's verified root being the verifier; every recheck above is unchanged.
+
    For the ordinary checked-out `main` update, follow
    [the separate guard and capability activation procedure](../../shared-files/SKILL.md#guard-and-capability-activation)
    when the commits carry a guard together with the capability it bounds.

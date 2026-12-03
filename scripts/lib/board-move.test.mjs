@@ -1,10 +1,12 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { installFakeGh } from './fake-gh.mjs';
-import { GITHUB_TEST_CONFIG, NEEDS_PARSER, copyToolkit, flagLiterals } from './board-toolkit-copy.mjs';
+import { GITHUB_TEST_CONFIG, MARKDOWN_TEST_CONFIG, NEEDS_PARSER, copyToolkit, flagLiterals } from './board-toolkit-copy.mjs';
 
 const toolkit = copyToolkit(GITHUB_TEST_CONFIG);
 after(() => toolkit.cleanup());
@@ -491,6 +493,7 @@ const USAGE_TEXT = 'usage: node scripts/board-move.mjs <issue#> <Status>   e.g. 
   '       node scripts/board-move.mjs --top <issue#> <Status>   e.g. board-move.mjs --top 754 Ready\n' +
   '       node scripts/board-move.mjs --batch <issue#>:<Status> [...]   e.g. board-move.mjs --batch 453:Done 454:"In review"\n' +
   '       node scripts/board-move.mjs --lane <issue#>:<option|none> [...]   e.g. board-move.mjs --lane 12:none\n' +
+  '       node scripts/board-move.mjs --project <name> [--top] <issue#> <Status>   from a home, on the board of the project <name> the home lists\n' +
   '       node scripts/board-move.mjs --help   prints the modes, with no board read\n' +
   '       on a Linear or Jira board <issue#> is the issue ID   e.g. board-move.mjs ENG-12 Ready\n' +
   '       on an Azure board use AB-<positive int32>   e.g. board-move.mjs AB-299 Ready';
@@ -643,4 +646,190 @@ test('board-move refuses incomplete issue-item replies with their cause and no w
     assert.doesNotMatch(sink.stderr, /is not on the board/);
     assert.equal(calls.some((args) => args[0] === 'project'), false);
   }
+});
+
+// A home moves an enrolled project's card on the board its project list names, whatever letter case GitHub spells the
+// item's owner login in. Every name differs
+// from the configured test board's, and the issue carries an item on each board, so only the item
+// edited shows which board the move resolved.
+test("board-move: a project move edits that project's board item, never the configured board's", () => {
+  const enrolled = { owner: 'enrolled-owner', ownerType: 'user', project: 7, repository: 'enrolled-repo' };
+  const statusField = structuredClone(STATUS_FIELD_JSON);
+  statusField.data.user.projectV2.id = 'PVT_enrolled_project';
+  const calls = [];
+  const exec = (args) => {
+    calls.push(args);
+    if (args[0] !== 'api') return '';
+    if (args[3].includes('projectV2(number:')) return JSON.stringify(statusField);
+    return JSON.stringify(issueItemReply([
+      { id: 'configured-item', isArchived: false, project: { number: BOARD_PROJECT_NUMBER, owner: { login: BOARD_OWNER } }, value: { name: 'Ready' } },
+      { id: 'enrolled-item', isArchived: false, project: { number: 7, owner: { login: 'Enrolled-Owner' } }, value: { name: 'Ready' } },
+    ]));
+  };
+
+  const completed = moveCards([{ issueNumber: 5, statusName: 'In progress' }], exec, 'Status', enrolled);
+
+  const [fieldQuery, itemQuery] = calls.filter((args) => args[0] === 'api').map((args) => args[3]);
+  assert.ok(fieldQuery.includes('user(login:"enrolled-owner") { projectV2(number:7)'), fieldQuery);
+  assert.ok(itemQuery.includes('repository(owner:"enrolled-owner", name:"enrolled-repo")'), itemQuery);
+  assert.deepEqual(calls.filter((args) => args[0] === 'project'), [[
+    'project', 'item-edit', '--id', 'enrolled-item', '--project-id', 'PVT_enrolled_project',
+    '--field-id', 'PVTSSF_status', '--single-select-option-id', 'opt-inprogress',
+  ]]);
+  assert.deepEqual(completed, [{ issueNumber: 5, statusName: 'In progress', skipped: false, cleared: false }]);
+});
+
+// ── the home's board-move on an enrolled project ────────────────────────────
+// A home is a toolkit copy that is its own git repository, whose `.agents/home-projects.json` enrols one real
+// clone with origin `enrolled-owner/enrolled-repo` on board `enrolled-owner` project 7. The command runs as its own
+// process from the home root against a fake `gh`, so only the recorded calls show which board it moved on.
+const gitVariables = () => Object.keys(process.env).filter((name) => name.startsWith('GIT_'));
+const gitEnvironment = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
+function git(args) {
+  const result = spawnSync('git', args, { encoding: 'utf8', env: gitEnvironment });
+  assert.equal(result.status, 0, result.stderr);
+}
+// Repeated in board.test.mjs, whose home answers the listing's calls through its own fake `gh`. `marking` is the
+// entry's enrolment, `{}` for a project the list names but the home does not coordinate.
+/** @param {{ coordinated?: boolean }} [marking] */
+function enrolledHome(configSource, marking = { coordinated: true }) {
+  const home = copyToolkit(configSource);
+  const projects = mkdtempSync(join(tmpdir(), 'enrolled-projects-'));
+  after(() => {
+    home.cleanup();
+    rmSync(projects, { recursive: true, force: true });
+  });
+  const source = join(projects, 'source');
+  const clone = join(projects, 'enrolled');
+  git(['init', '-q', source]);
+  git(['clone', '-q', source, clone]);
+  git(['-C', clone, 'remote', 'set-url', 'origin', 'https://github.com/enrolled-owner/enrolled-repo.git']);
+  git(['init', '-q', home.root]);
+  mkdirSync(join(home.root, '.agents'));
+  writeFileSync(join(home.root, '.agents', 'home-projects.json'), JSON.stringify({
+    projects: [{ name: 'enrolled', path: clone, repository: 'enrolled-owner/enrolled-repo', board: { tracker: 'github', owner: 'enrolled-owner', project: 7 }, ...marking }],
+  }));
+  return home;
+}
+const githubHome = enrolledHome(GITHUB_TEST_CONFIG);
+const markdownHome = enrolledHome(MARKDOWN_TEST_CONFIG);
+const listedHome = enrolledHome(GITHUB_TEST_CONFIG, {});
+
+// Answers the owner's account type, the Status field query, the issue's item probe, the item edit and the
+// position write; any other call fails loud. Issue 5 has an item on the configured board and one on the
+// enrolled board, both in Backlog, so only the item edited and placed shows which board a call resolved.
+const enrolledStatusField = structuredClone(STATUS_FIELD_JSON);
+enrolledStatusField.data[BOARD_OWNER_TYPE].projectV2.id = 'PVT_enrolled_project';
+const homeGh = installFakeGh('board-move-home-', `#!/usr/bin/env node
+const { appendFileSync } = require('node:fs');
+const args = process.argv.slice(2);
+appendFileSync(process.env.FAKE_GH_CALLS, JSON.stringify(args) + '\\n');
+const query = args[0] === 'api' && args[1] === 'graphql' ? args[3] : '';
+if (JSON.stringify(args) === JSON.stringify(['api', 'users/enrolled-owner', '--jq', '.type'])) process.stdout.write('User\\n');
+else if (query.includes('updateProjectV2ItemPosition')) process.stdout.write(JSON.stringify({ data: { updateProjectV2ItemPosition: { clientMutationId: null } } }));
+else if (query.includes('projectV2(number:')) process.stdout.write(process.env.FAKE_FIELD);
+else if (query.includes('issue(number:5)')) process.stdout.write(process.env.FAKE_ITEM);
+else if (args[0] === 'project' && args[1] === 'item-edit') process.stdout.write('');
+else {
+  process.stderr.write('unexpected gh invocation: ' + args.join(' '));
+  process.exitCode = 2;
+}
+`);
+after(() => homeGh.cleanup());
+
+function runMoveFromHome(home, args) {
+  const callsFile = homeGh.newCallsFile();
+  writeFileSync(callsFile, '');
+  const run = spawnSync(process.execPath, [home.script('board-move.mjs'), ...args], {
+    encoding: 'utf8',
+    timeout: 30_000,
+    cwd: home.root,
+    env: homeGh.env({
+      FAKE_FIELD: JSON.stringify(enrolledStatusField),
+      FAKE_ITEM: JSON.stringify(issueItemReply([
+        { id: 'configured-item', isArchived: false, project: { number: BOARD_PROJECT_NUMBER, owner: { login: BOARD_OWNER } }, value: { name: 'Backlog' } },
+        { id: 'enrolled-item', isArchived: false, project: { number: 7, owner: { login: 'enrolled-owner' } }, value: { name: 'Backlog' } },
+      ])),
+      FAKE_GH_CALLS: callsFile,
+    }, gitVariables()),
+  });
+  return { ...run, calls: readFileSync(callsFile, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) };
+}
+
+test("board-move: --project moves and places a card first in Ready on the enrolled project's board", () => {
+  const configured = new RegExp(`"${BOARD_OWNER}"|"${BOARD_REPOSITORY}"|projectV2\\(number:${BOARD_PROJECT_NUMBER}\\)`);
+  const cases = [
+    [['--project', 'enrolled', '5', 'In', 'progress'], 'opt-inprogress', 'board-move: #5 → In progress\n'],
+    [['--project', 'enrolled', '--top', '5', 'Ready'], 'opt-ready', "board-move: #5 → Ready\nboard-move: #5 first in the board's order\n"],
+  ];
+  for (const [args, option, stdout] of cases) {
+    const run = runMoveFromHome(githubHome, args);
+    const form = JSON.stringify(args);
+    assert.equal(run.status, 0, `${form}: ${run.stderr}`);
+    assert.equal(run.stdout, stdout, form);
+    assert.equal(run.stderr, '', form);
+    const queries = run.calls.filter((call) => call[0] === 'api' && call[1] === 'graphql').map((call) => call[3]);
+    for (const query of queries) assert.doesNotMatch(query, configured, form);
+    const fieldQueries = queries.filter((query) => query.includes('projectV2(number:'));
+    const itemProbes = queries.filter((query) => query.includes('issue(number:5)'));
+    assert.ok(fieldQueries.length > 0 && itemProbes.length > 0, form);
+    for (const query of fieldQueries) assert.ok(query.includes('user(login:"enrolled-owner") { projectV2(number:7)'), query);
+    for (const query of itemProbes) assert.ok(query.includes('repository(owner:"enrolled-owner", name:"enrolled-repo")'), query);
+    assert.deepEqual(run.calls.filter((call) => call[0] === 'project'), [[
+      'project', 'item-edit', '--id', 'enrolled-item', '--project-id', 'PVT_enrolled_project',
+      '--field-id', 'PVTSSF_status', '--single-select-option-id', option,
+    ]], form);
+    const positionWrites = run.calls.filter((call) => call[0] === 'api' && call[3].includes('updateProjectV2ItemPosition'));
+    if (args.includes('--top')) {
+      assert.deepEqual(positionWrites, [[
+        'api', 'graphql',
+        '-f', 'query=mutation($project: ID!, $item: ID!) { updateProjectV2ItemPosition(input: {projectId: $project, itemId: $item}) { clientMutationId } }',
+        '-f', 'project=PVT_enrolled_project',
+        '-f', 'item=enrolled-item',
+      ]], form);
+    } else {
+      assert.deepEqual(positionWrites, [], form);
+    }
+  }
+});
+
+// Each refusal comes before any `gh` call. Its cause is the text before any usage line, so a usage that merely
+// mentions both flags is no reason.
+test('board-move: --project is refused with --lane and on a home tracker other than GitHub', () => {
+  /** @type {[typeof githubHome, string[], RegExp[]][]} */
+  const refused = [
+    [githubHome, ['--project', 'enrolled', '--lane', '5:none'], [/--project/, /--lane/]],
+    [markdownHome, ['--project', 'enrolled', '5', 'Ready'], [/--project/, /GitHub/, /markdown/]],
+  ];
+  for (const [home, args, reasons] of refused) {
+    const run = runMoveFromHome(home, args);
+    const form = JSON.stringify(args);
+    assert.equal(typeof run.status, 'number', form);
+    assert.notEqual(run.status, 0, form);
+    const cause = run.stderr.split('usage:')[0];
+    for (const reason of reasons) assert.match(cause, reason, `${form}: ${run.stderr}`);
+    assert.deepEqual(run.calls, [], form);
+  }
+});
+
+// The board tools serve every project the owner's list names, enrolled or not, and only those: the named
+// anti-regression test of that reach. The listed entry has no `coordinated` mark, and its hand-written project and
+// item IDs differ from the configured board's item, so only the item edited shows which board the move resolved.
+test("board-move: --project moves a listed project's card that is not enrolled, and refuses a name the list does not hold", () => {
+  const configured = new RegExp(`"${BOARD_OWNER}"|"${BOARD_REPOSITORY}"|projectV2\\(number:${BOARD_PROJECT_NUMBER}\\)`);
+  const moved = runMoveFromHome(listedHome, ['--project', 'enrolled', '5', 'In', 'progress']);
+  assert.equal(moved.status, 0, moved.stderr);
+  assert.equal(moved.stdout, 'board-move: #5 → In progress\n');
+  assert.equal(moved.stderr, '');
+  for (const call of moved.calls.filter((args) => args[0] === 'api' && args[1] === 'graphql')) assert.doesNotMatch(call[3], configured);
+  assert.deepEqual(moved.calls.filter((call) => call[0] === 'project'), [[
+    'project', 'item-edit', '--id', 'enrolled-item', '--project-id', 'PVT_enrolled_project',
+    '--field-id', 'PVTSSF_status', '--single-select-option-id', 'opt-inprogress',
+  ]]);
+
+  const unlisted = runMoveFromHome(listedHome, ['--project', 'unlisted', '5', 'In', 'progress']);
+  assert.equal(typeof unlisted.status, 'number', unlisted.stderr);
+  assert.notEqual(unlisted.status, 0);
+  assert.match(unlisted.stderr, /no project is named "unlisted"/);
+  assert.deepEqual(unlisted.calls, []);
 });

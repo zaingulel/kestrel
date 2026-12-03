@@ -13,7 +13,18 @@
 //   node scripts/board.mjs --intake <folder>   # the intake summary on stdout, each card's text in <folder>, the outcome on stderr
 //   node scripts/board.mjs --waits <card>  # what holds the card's merge for the owner, from its saved write-up at HEAD and its marker on the board
 //   node scripts/board.mjs --waits <card> --herdr  # the same for a Herdr job, where only check, screenshot and the marker hold
+//   node scripts/board.mjs --project <name> [--all]   # from a home, the same listing on its listed project's board
+//   node scripts/board.mjs --project <name> --intake <folder>   # from a home, the intake of its listed project
+//   node scripts/board.mjs --waits <card> --project <name> --worktree <folder>   # from a home, the judgement of that project's job worktree <folder>
 //   node scripts/board.mjs --help          # these modes on stdout, exit 0, no board read
+//
+// --project <name> goes with a listing, --closeout, --intake or --waits, on a home whose own tracker is GitHub: it
+// resolves the project from the home's `.agents/home-projects.json` (localHomeProject, scripts/lib/home-project.mjs), the
+// home being the working directory's checkout, and reads that project's board in place of the configured one. Under
+// --intake each card's details are read from the project's repository and its local claims from its clone's
+// worktrees. Under --waits the fetched settings, HEAD and saved write-up are those of --worktree <folder>, which must
+// be a worktree `git worktree list` registers for the project's clone; any other folder is refused, with exit 1,
+// before any GitHub call.
 //
 // Fail-loud: a provider error or malformed data exits non-zero. On GitHub a zero-item
 // read also exits non-zero — a broken board read never prints an empty "nothing to pick"
@@ -46,7 +57,8 @@
 // and the held reasons in WAIT_REASONS order, then at the level always the line EVERY_CARD_WAITS, joined by `; `.
 // With --herdr it judges in withHolds' Herdr mode, as the guard does for a Herdr job: only check, screenshot and the
 // marker hold, and the level adds nothing.
-// Exit 0: a completed judgement. 1: a rejected argument. 2: the level, the write-up or the board is unreadable, or the
+// Exit 0: a completed judgement. 1: a rejected argument, a --project the home cannot resolve or a --worktree it does
+// not register. 2: the level, the write-up or the board is unreadable, or the
 // board does not hold the card, named on stderr as `unreadable <card>: <cause>`.
 //
 // #461: reads the board via the lean GraphQL page query (scripts/lib/board.mjs), not
@@ -74,6 +86,7 @@ import { azureExec } from './lib/azure-api.mjs';
 import * as boardConfig from './lib/board-config.mjs';
 import { BOARD_OWNER, BOARD_PROJECT_NUMBER, BOARD_REPOSITORY, PICKABLE_STATUSES } from './lib/board-config.mjs';
 import { CARDS_DIR, configuredTracker } from './lib/board-markdown.mjs';
+import { localHomeProject, registeredWorktree, workingHome } from './lib/home-project.mjs';
 import {
   BOARD_HELP,
   INTAKE_EXIT,
@@ -94,16 +107,16 @@ import { linearTeamKey } from './lib/board-linear.mjs';
 import { isFailedEmptyRead, readBoard, readDetails } from './lib/board-read.mjs';
 import { intakeCards, intakeOutcome, scanBoard, scanOutcome } from './lib/board-rules.mjs';
 
-const boardName = (tracker) => {
+const boardName = (tracker, board) => {
   if (tracker === 'markdown') return `markdown ${CARDS_DIR}`;
   if (tracker === 'linear') return `linear team ${linearTeamKey()}`;
   if (tracker === 'jira') return `jira project ${/** @type {typeof boardConfig & { JIRA_CONFIG: { project: string, site: string } }} */ (boardConfig).JIRA_CONFIG.project} at ${/** @type {typeof boardConfig & { JIRA_CONFIG: { project: string, site: string } }} */ (boardConfig).JIRA_CONFIG.site}`;
   if (tracker === 'azure') return `azure project ${/** @type {typeof boardConfig & { AZURE_CONFIG: { project: string, organization: string } }} */ (boardConfig).AZURE_CONFIG.project} at ${/** @type {typeof boardConfig & { AZURE_CONFIG: { project: string, organization: string } }} */ (boardConfig).AZURE_CONFIG.organization}`;
-  return `${BOARD_OWNER}/${BOARD_REPOSITORY} project ${BOARD_PROJECT_NUMBER}`;
+  return board ? `${board.owner}/${board.repository} project ${board.project}` : `${BOARD_OWNER}/${BOARD_REPOSITORY} project ${BOARD_PROJECT_NUMBER}`;
 };
 
-const headerLine = (label, selected, items, tracker) =>
-  `Board ${boardName(tracker)} — ${label}: ${selected.length} of ${items.length} item(s)`;
+const headerLine = (label, selected, items, tracker, board) =>
+  `Board ${boardName(tracker, board)} — ${label}: ${selected.length} of ${items.length} item(s)`;
 
 // Each read card's full text goes to its file in the directory; a card whose file name is unsafe
 // or whose write fails turns UNAVAILABLE, so the summary and the exit code both say so.
@@ -131,25 +144,34 @@ function writeCardFiles(cardFiles, details, directory, writeFile) {
 const startTogether = (start, requests) => Promise.all(requests.map((request) => start(request)));
 
 // The board's raw items, and a markdown install's cards and claims, on `tracker`: on GitHub the item listing and the
-// open issue walk are started together first, as every board read here opens.
-async function readItems(tracker, { executor, linear, jira, azure, start, onOmission, pause, now }) {
+// open issue walk are started together first, as every board read here opens, on the enrolled project's `board`
+// identity where one is given and on the configured board otherwise.
+async function readItems(tracker, { executor, linear, jira, azure, start, onOmission, pause, now, board }) {
   const budget = retryBudget(now);
   let opening;
   if (tracker === 'github') {
-    const requests = boardOpeningRequests();
+    const requests = boardOpeningRequests(board);
     const [listing, openIssues] = await startTogether(start, [requests.listing, requests.openIssues]);
     opening = { listing, openIssues };
   }
-  return readBoard(tracker, { executor, linear, jira, azure, onOmission, opening, pause, budget });
+  return readBoard(tracker, { executor, linear, jira, azure, onOmission, opening, pause, budget, board });
 }
 
-// The judgement the guard makes of a card's saved write-up at HEAD in the working directory and of its marker on the
-// board, as one line. A level, write-up or board that cannot be read, or a card the board does not hold, is an error,
-// never a clear answer. The write-up and the setting are read first, so a card with none reads no board.
-async function waitsLine(card, herdr, tracker, boardReads) {
-  const git = defaultRunner(gitExecutable(), 'git.exe', {});
+// A listed project's board is read with this repository's columns and routing field, which only a GitHub
+// configuration holds. The project of the working directory's home, checked with no GitHub read; its `readBoard(gh)`
+// makes the board identity's one read.
+function listedProject(name, tracker) {
+  if (tracker !== 'github') throw new Error(`--project needs the GitHub Projects tracker; this repository's tracker is ${tracker}`);
+  return localHomeProject({ home: workingHome(), name, enrolledOnly: false });
+}
+
+// The judgement the guard makes of a card's saved write-up at HEAD in `checkout` and of its marker on the board, as
+// one line. A level, write-up or board that cannot be read, or a card the board does not hold, is an error, never a
+// clear answer. The write-up and the setting are read first, so a card with none reads no board.
+async function waitsLine(card, herdr, tracker, boardReads, checkout) {
+  const git = defaultRunner(gitExecutable(), 'git.exe', { cwd: checkout });
   const { waitForOwner: level, greptile } = readFetchedSettings({ git });
-  const judge = (marked) => heldReasons(card, process.cwd(), { git }, undefined, { level, marked, herdr, greptile });
+  const judge = (marked) => heldReasons(card, checkout, { git }, undefined, { level, marked, herdr, greptile });
   const unmarked = judge(false);
   const { items } = await readItems(tracker, boardReads);
   const reasons = markerOf(card, items.map(normalizeItem)) ? judge(true) : unmarked;
@@ -157,15 +179,16 @@ async function waitsLine(card, herdr, tracker, boardReads) {
 }
 
 // The board line and the card summaries on stdout, the full card texts in the directory; the
-// scan and the details outcome on stderr, so a caller that captures stdout holds the summary alone.
-async function printIntake(items, args, { executor, start, linear, jira, azure, output, tracker, markdown, writeFile, observing }) {
+// scan and the details outcome on stderr, so a caller that captures stdout holds the summary alone. A listed project's
+// `board` heads the summary and its repository answers each detail read.
+async function printIntake(items, args, { executor, start, linear, jira, azure, output, tracker, markdown, writeFile, observing, board }) {
   const { candidates, claims, numberless, unplaced } = intakeCards(items);
   const numbers = [...candidates, ...claims].map((card) => card.number);
-  const started = tracker === 'github' ? await startTogether(start, cardDetailRequests(numbers)) : [];
-  const details = readDetails(tracker, { executor, linear, jira, azure, markdown, started }, numbers);
+  const started = tracker === 'github' ? await startTogether(start, cardDetailRequests(numbers, board)) : [];
+  const details = readDetails(tracker, { executor, linear, jira, azure, markdown, started, board }, numbers);
   const observations = await observeClaims({ claims, details, ...observing });
   const picks = pickable(items);
-  const listing = intakeListing(headerLine(PICKABLE_STATUSES.join('/'), picks, items, tracker), picks);
+  const listing = intakeListing(headerLine(PICKABLE_STATUSES.join('/'), picks, items, tracker, board), picks);
   const files = writeCardFiles(intakeCardFiles({ candidates, claims, details }), details, args.intake, writeFile);
   const document = intakeSummary({ listing, candidates, claims, numberless, details, directory: args.intake, files, readyOrder: tracker === 'github' ? { unplaced } : null });
   const { lines, exitCode } = intakeOutcome({ ...scanBoard(items, observations), details });
@@ -218,8 +241,20 @@ export async function main(args = process.argv.slice(2), dependencies = {}) {
 
   const boardReads = { executor, linear, jira, azure, start, pause: dependencies.pause, now: dependencies.now, onOmission: (advisory) => output.error(`board: ${advisory}`) };
   if (parsed.waits) {
+    let checkout = process.cwd();
+    let board;
+    if (parsed.project) {
+      try {
+        const project = listedProject(parsed.project, configuredTracker());
+        checkout = registeredWorktree(project.root, parsed.worktree);
+        board = project.readBoard(executor);
+      } catch (err) {
+        output.error(`board: ${/** @type {Error} */ (err).message}`);
+        return 1;
+      }
+    }
     try {
-      output.log(await waitsLine(parsed.waits, parsed.herdr, configuredTracker(), boardReads));
+      output.log(await waitsLine(parsed.waits, parsed.herdr, configuredTracker(), { ...boardReads, board }, checkout));
       return 0;
     } catch (err) {
       reportFailure(err, `unreadable ${parsed.waits}: `);
@@ -235,12 +270,25 @@ export async function main(args = process.argv.slice(2), dependencies = {}) {
     output.error(`board: ${/** @type {Error} */ (err).message}`);
     return readFailed;
   }
+  let board;
+  // The listed project's clone, whose worktrees the intake's claim observation reads; the working directory's otherwise.
+  let clone;
+  if (parsed.project) {
+    try {
+      const project = listedProject(parsed.project, tracker);
+      clone = project.root;
+      board = project.readBoard(executor);
+    } catch (err) {
+      output.error(`board: ${/** @type {Error} */ (err).message}`);
+      return readFailed;
+    }
+  }
   // A markdown install's cards and claims, read alongside its items; null on GitHub.
   /** @type {Awaited<ReturnType<typeof readItems>>['markdown']} */
   let markdown = null;
   let items;
   try {
-    ({ items, markdown } = await readItems(tracker, boardReads));
+    ({ items, markdown } = await readItems(tracker, { ...boardReads, board }));
   } catch (err) {
     const source = { markdown: 'markdown cards', linear: `Linear team ${linearTeamKey()}`, jira: 'Jira project', azure: 'Azure project', github: 'GitHub Projects board' }[tracker];
     reportFailure(err, `board: failed to read the ${source} — `);
@@ -254,16 +302,17 @@ export async function main(args = process.argv.slice(2), dependencies = {}) {
 
   if (parsed.intake) {
     const writeFile = dependencies.writeFile ?? writeFileSync;
+    const rungit = dependencies.rungit ?? ((gitArgs) => spawnSync(gitExecutable() ?? 'git.exe', gitArgs, { encoding: 'utf8' }));
     const observing = {
       hostname: dependencies.hostname ?? hostname(),
       now: new Date((dependencies.now ?? Date.now)()),
-      rungit: dependencies.rungit ?? ((gitArgs) => spawnSync(gitExecutable() ?? 'git.exe', gitArgs, { encoding: 'utf8' })),
+      rungit: clone === undefined ? rungit : (gitArgs) => rungit(['-C', clone, ...gitArgs]),
       hc: dependencies.hc ?? herdrCommand('hc', 5_000),
       readDir: dependencies.readDir ?? readdirSync,
       stat: dependencies.stat ?? lstatSync,
       readFile: dependencies.readFile ?? readFileSync,
     };
-    return printIntake(items, parsed, { executor, start, linear, jira, azure, output, tracker, markdown, writeFile, observing });
+    return printIntake(items, parsed, { executor, start, linear, jira, azure, output, tracker, markdown, writeFile, observing, board });
   }
 
   // Under --json stdout is a document a caller parses, so the scan goes to stderr rather
@@ -281,7 +330,7 @@ export async function main(args = process.argv.slice(2), dependencies = {}) {
     if (parsed.json) {
       output.log(JSON.stringify(selected.map(normalizeItem), null, 2));
     } else {
-      output.log(`${headerLine(label, selected, items, tracker)}\n`);
+      output.log(`${headerLine(label, selected, items, tracker, board)}\n`);
       output.log(formatGrouped(selected));
     }
     const parkedNote = parkedLine(items, parsed);

@@ -35,6 +35,8 @@ claude.ai as the owner, through tools no hook observes, so this section is the o
 sends a cloud session no text but its start message and what the owner gives, deletes no session, and changes no
 environment or setting and no session except by starting, messaging and archiving that card's sessions. This
 authorisation answers no permission prompt or safety check from the runtime: each still stands and goes to the owner.
+The built-in browser keeps sign-ins between sessions, so a later session there could read other cloud sessions without a prompt.
+The owner can sign out whenever no cloud build is running.
 
 1. **Start, locally.** The owner picks the card and asks for a cloud build. Where the card's outcome is a change the
    direct route admits, the session tells the owner the card is built locally. Otherwise a local session runs the claim command of "3. Start
@@ -84,9 +86,7 @@ authorisation answers no permission prompt or safety check from the runtime: eac
    same conditions and relies on the owner for what the steps below read from the cloud session's page. The card stays
    in `In progress` until a local session moves it, and the session that started the cloud build, itself or through the
    owner, stays with the card through steps 4 and 5.
-2. **In the cloud.** The check of "Before intake" passes here only when its refusal reads
-   `Blocked: git commit in the integration checkout`, because the clone is the root checkout; any other result stops the
-   build and is told to the owner, since no hook fix can be applied in the cloud. Fetch `origin/main` and load the
+2. **In the cloud.** Fetch `origin/main` and load the
    instructions as "Before intake" says; Update local main, the intake and work-pick do not apply. The clone's
    `git rev-parse HEAD` must equal the fetched `origin/main`, because the hooks the session runs come from the
    checked-out commit; otherwise the build stops, and its last message says that `main` moved and names both commits,
@@ -102,8 +102,9 @@ authorisation answers no permission prompt or safety check from the runtime: eac
    `npm ci` and check the hooks path as that section says. Then follow "4. Plan" to "6.
    Verify and review" with their cloud routes: every review runs in the cloud on this family's seats, the plan review
    and the review of the final tree included, declared as "Reviews in a cloud build" below says. Every commit made after
-   the review of the final tree gets the repair pass that "6. Verify and review" describes, on the
-   `reviewer` seat, before the draft opens, a repair that adds no factual claim included. The plan review settles before
+   the review of the final tree is settled before the draft opens as **Repair** under "6. Verify and review" says: by a
+   repair pass on the `reviewer` seat where that bullet requires one, otherwise by the session's recorded settlement at
+   that commit. The plan review settles before
    any builder starts, as "4. Plan" says. Where a review needs `plan-reviewer`, `reviewer` or `security-reviewer` and
    that seat cannot be dispatched in the cloud, the build stops and the owner is told: no review is left to the local
    session.
@@ -123,7 +124,8 @@ authorisation answers no permission prompt or safety check from the runtime: eac
    takes the draft up saves the folder at the head it kept before it shows the card.
    Write the body as "7. Push authorisation" says. Its evidence names, for the git guard, each hook, the seats and the
    review, whether it ran in the cloud, waits for local delivery, or did not run. Its Review section carries, on a line
-   of its own after the review line, `Reviewed commit: ` followed by the full commit the last review pass covered, as
+   of its own after the review line, `Reviewed commit: ` followed by the full commit the last review pass or the
+   session's recorded settlement covered, as
    `git rev-parse HEAD` printed it, and the draft opens only once that commit is the pushed head of `job/<issue>`. Its
    **Not done** leaves push
    authorisation and delivery to a local session, beside anything else unfinished. The receipts it quotes ran in the

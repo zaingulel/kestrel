@@ -4,7 +4,7 @@
 // Git directory under the shared common directory. The guard takes this context as an injected input.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { gitExecutable } from './posix-shell.mjs';
 import { kindOf } from './runtimes.mjs';
@@ -44,6 +44,32 @@ export function checkoutContext(cwd) {
     }
   };
   return { checkout: { cwd, isRootCheckout, platform: process.platform } };
+}
+
+/**
+ * Whether cleanup may be approved: the payload and process directories must both be the installed root, Git must
+ * identify it as a main working tree, and its cleanup helper must be a real file. Returns { trusted, cause }, where
+ * cause names the failed check when trusted is false.
+ */
+export function cleanupTrust(installedRoot, payloadCwd, processCwd) {
+  let trusted = false;
+  let cause = 'payload cwd is missing or is not a string';
+  try {
+    if (typeof payloadCwd === 'string' && payloadCwd.length > 0) {
+      const root = realpathSync(installedRoot);
+      const cwd = realpathSync(payloadCwd);
+      const resolvedProcessCwd = realpathSync(processCwd);
+      const context = checkoutContext(root);
+      const helper = join(root, 'scripts/closeout-cleanup.mjs');
+      if (cwd !== root || resolvedProcessCwd !== root) cause = 'payload and process cwd must both be the installed root';
+      else if (!context.checkout?.isRootCheckout(root)) cause = 'Git cannot identify the installed root as a main working tree';
+      else if (realpathSync(helper) !== helper || !statSync(helper).isFile()) cause = 'cleanup helper is redirected or is not a file';
+      else trusted = true;
+    }
+  } catch {
+    cause = 'installed root, cwd or cleanup helper could not be resolved';
+  }
+  return { trusted, cause };
 }
 
 export const CODEX_APP_RUN_UNAVAILABLE = 'a native app run connection is unavailable: ask the coordinator to inspect its designation and binding';

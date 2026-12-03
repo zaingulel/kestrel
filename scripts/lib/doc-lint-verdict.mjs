@@ -64,6 +64,13 @@ export function docLintVerdict({ files, read, settings, resolutionFiles = files,
     return headingsByManual;
   };
 
+  // A link target's text for the anchor check: only an exactly tracked file is read, once per verdict.
+  const targetTexts = new Map();
+  const readTarget = (p) => {
+    if (!targetTexts.has(p)) targetTexts.set(p, trackedSet.has(p) ? read(p) : null);
+    return targetTexts.get(p);
+  };
+
   // --- Dangling path refs, dead links, citations — the full scan set ---------
   for (const rel of pathRefScanFiles) {
     const text = read(rel);
@@ -73,7 +80,11 @@ export function docLintVerdict({ files, read, settings, resolutionFiles = files,
       errors.push(`${rel}:${d.line} — dangling path ref: \`${d.path}\` does not exist`);
     }
 
-    for (const d of checkMarkdownLinks(rel, text, exists)) {
+    for (const d of checkMarkdownLinks(rel, text, exists, readTarget)) {
+      if (d.anchor !== undefined) {
+        errors.push(`${rel}:${d.line} — broken Markdown anchor: \`${d.target}#${d.anchor}\` names no heading below the title in ${d.resolved}`);
+        continue;
+      }
       const reason = d.resolved === null ? 'escapes the repo root' : 'does not exist';
       errors.push(`${rel}:${d.line} — dead Markdown link: \`${d.target}\` ${reason}`);
     }

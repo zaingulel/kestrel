@@ -149,13 +149,13 @@ function world(t, { kit = routed, registered = ['own', 'other'] } = {}) {
     root, home, userHome, record, folder,
     origins: /** @type {Record<string, string>} */ ({ [folder('own')]: `https://github.com/${OWN}.git`, [folder('other')]: `git@github.com:${OTHER}.git` }),
     configs: /** @type {Record<string, object>} */ ({ [folder('other')]: OTHER_CONFIG }),
-    issues: /** @type {any[]} */ ([]),
+    issues: /** @type {{ number: number, title: string, state: string, html_url: string, body?: string, pull_request?: object }[]} */ ([]),
     board: /** @type {Map<number, Record<string, string | null>>} */ (new Map()),
     model: /** @type {(input: string, args: string[]) => string} */ (() => reply()),
     afterCreate: /** @type {(() => void) | null} */ (null),
     calls: /** @type {{ program: string, args: string[], cwd?: string, input?: string }[]} */ ([]),
     reads: /** @type {string[]} */ ([]),
-    created: /** @type {any[]} */ ([]),
+    created: /** @type {{ number: number, title: string, body: string, state: string, html_url: string, repo: string, args: string[] }[]} */ ([]),
     closed: /** @type {string[][]} */ ([]),
     writes: /** @type {string[]} */ ([]),
     claude: (name, lines) => jsonl(join(userHome, '.claude', 'projects', name), lines),
@@ -426,7 +426,7 @@ test('ANTI-REGRESSION: a retro card draft that quotes chat or holds a private fa
 test('ANTI-REGRESSION: a retro card draft holding a link, a card address or a long token is never offered', async (t) => {
   const w = world(t);
   w.claude('own/session.jsonl', [said(w.folder('own'), 'Keep the weekly summary short and plain')]);
-  const refused = [
+  const refused = /** @type {[string, object, string][]} */ ([
     ['Follow the old run', { problem: 'See the run at //ci.example.com/run/42 first.' }, '//ci.example.com'],
     ['Open the linked page', { build: 'Read [the page](notes.md) first.' }, 'notes.md'],
     ['Open the named page', { build: 'Read [the page][notes] first.' }, '[notes]'],
@@ -434,7 +434,7 @@ test('ANTI-REGRESSION: a retro card draft holding a link, a card address or a lo
     ['Read the plain address', { build: 'Read https:beta.invalid/x first.' }, 'beta.invalid'],
     ['Compare the other change', { problem: 'Compare acme/widgets/pull/7 with this.' }, 'acme/widgets'],
     ['Swap the stored key', { criteria: [`The key ${LONG_TOKEN} is gone.`] }, LONG_TOKEN],
-  ];
+  ]);
   w.model = (input) => {
     const evidence = [quoted(input, 'Keep the weekly summary short and plain')];
     return reply({

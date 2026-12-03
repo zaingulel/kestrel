@@ -44,3 +44,10 @@ each write the read-back could not confirm. It leaves terminal `<address>` and i
 resumes that job's recorded session, which claims again as [herdr-job.md](herdr-job.md) says; removing the record stays
 the owner's, as **A refused start** in [herdr-lead.md](herdr-lead.md) says. It runs `start` only where the read-back
 shows the card in `Ready` with no assignee.
+
+**A card of an enrolled project.** A home's coordinator repairs a card of a project its list marks coordinated, as
+[A project the home coordinates](herdr-home.md) says, from the home root with the
+entry's `<repository>` and board. Each `unfinished` read carries `--project <name>`. Each `gh issue view` and
+`gh issue edit` above carries `--repo <repository>`, and the board read is `claim-reads.md`'s form with the entry's
+board owner and `<repository>`. The move is `node scripts/board-move.mjs --project <name> <N> Ready`. Every
+verified-target and read-back check holds, and the home's own issue of the same number is never read or edited.

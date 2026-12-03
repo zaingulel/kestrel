@@ -30,27 +30,19 @@ A session whose first message is one of these fixed phase prompts, which are run
 A session whose first message is the job prompt `Run the resume skill for card #<N> as a Herdr job.`, with `<N>` the card number, reads [references/herdr-job.md](references/herdr-job.md) whole before any other action and follows it with the rest of this skill.
 
 A session whose first message asks it to build a card in the cloud reads
-[references/cloud-build.md](references/cloud-build.md) whole before any other action, this check included, as "Cloud
+[references/cloud-build.md](references/cloud-build.md) whole before any other action, as "Cloud
 build" below says.
 
-A Codex session reads [references/codex.md](references/codex.md) whole before any other action, this check included: it holds this skill's Codex-only forms under the headings of the steps they belong to.
+A Codex session reads [references/codex.md](references/codex.md) whole before any other action: it holds this skill's Codex-only forms under the headings of the steps they belong to.
 
-Check that this runtime is running the repository's hooks: one it has not loaded or trusted does nothing,
-and no notice from the runtime can be relied on to reach the owner. Run `git commit --no-verify --dry-run` as one
-command on its own; it commits nothing. Issue it in the same turn as the fetch and the local inventory below;
-every write, the local `main` update included, waits for its result. If its refusal cancels those calls, issue
-them again. The git guard is running only when the result is the guard's own refusal, carrying the words
-`Blocked: git commit`; then say nothing about hooks and continue. Any other result,
-whether git's output, a permission prompt or a refusal in other words, means it is not running. Read [references/exceptions.md](references/exceptions.md) whole before anything else. A refusal shows the git guard
-alone, because Codex trusts each hook separately: never report the handoff check or the turn-end check as
-verified.
+A session whose root's `.agents` holds `home-projects.json` reads [references/home-job.md](references/home-job.md) whole before the fetch.
 
-A Claude Code session whose `printenv CLAUDE_CODE_REMOTE` prints `true` is a cloud session: once this check is done it
+A Claude Code session whose `printenv CLAUDE_CODE_REMOTE` prints `true` is a cloud session: it
 continues at "Cloud build" below, not with the fetch, intake or work-pick.
 
 **One opening command.** A session that is no cloud session and whose first message is no run trigger issues the
 fetch, the inventory, section 1's intake reads and closeout's Deferred cleanup discovery as one command from the
-`main` checkout, in the same turn as the hook check:
+`main` checkout:
 `node scripts/resume-start.mjs <scratch> > <scratch>/resume-start.txt`. Exit 0, 3 for drift, 4 for an incomplete
 cleanup list or 5 for both means it found that checkout on `main`, clean and at the fetched commit before and after
 the reads, saved the intake summary unchanged as `<scratch>/board-intake.txt` and printed one document standing for
@@ -162,12 +154,13 @@ node scripts/board.mjs --intake <scratch>/intake > <scratch>/board-intake.txt
   `true`, the table alone decides. Where it applies, read [references/sweep-intake.md](references/sweep-intake.md) whole
   before issuing the intake reads.
 
-After the current verifier and all intake reads are settled, reconsider pending cleanup under
-[closeout's Deferred cleanup](../closeout/SKILL.md#deferred-cleanup) before work-pick. Where the opening command
-succeeded, its `deferred cleanup` lines are that section's discovery read and its reading of each hit's comments: make
-neither again, read only the comments of the cards they list as pending, together, and settle their targets; an
-incomplete list is incomplete discovery there. Reuse the fetched inventory and investigate discovered targets under
-that procedure without changing work selection or claims.
+After the verifier and intake reads settle, the opening command's `cleanup held` and `cleanup retry` lines report
+the automatic retry of each open record under
+[closeout's Deferred cleanup](../closeout/SKILL.md#deferred-cleanup); its `deferred cleanup` lines are that section's
+discovery read: make neither again; read only the comments of the cards listed as pending, together, and settle
+the targets of those without a block. An incomplete list or retry stays so. Without that command, run
+`node scripts/closeout-cleanup.mjs --retry` from the verifier checkout, in the form closeout's
+[Cleanup command](../closeout/SKILL.md) gives for that verifier. Reuse the fetched inventory; selection and claims stay.
 
 ## 2. Work-pick (owner gate one)
 
@@ -270,6 +263,9 @@ startable cards build meanwhile.
 
 ## 4. Plan
 
+- Before any other step here, on every route into this step, run the
+  [reviewer preflight](references/review-routes.md#reviewer-preflight) and, where the repository's testing strategy
+  at the job's base holds a `Baseline:` line, the [baseline preflight](references/merge-on-evidence.md#baselined-checks).
 - Plan-first surfaces are the Surfaces table's `plan-first` row. They get an `architect` plan and one read-only
   plan review before any build. Any other card whose design comes from a mockup or whose design choices are still open
   after work-pick gets an `architect` plan. Everything else gets a short plan in the pull request body.
@@ -310,19 +306,19 @@ startable cards build meanwhile.
   session never narrows such a plan inline or merges slices to fit. A card that came out of a split is never split
   again on a session's own judgment; only the owner starts another split. A parser, state machine, or general
   framework the outcome did not name is a scope change and goes back to the owner before it is built.
-- Before implementation, every coherent claim has a fixed observer, independently grounded expectations and a
-  construction mode selected under the local `docs/TESTING-STRATEGY.md`. Resolve any absent runnable baseline or
-  unavailable observation through that authority's named alternative or stop; a model choice changes no admission.
-  Carry the acceptance examples, selected evidence and construction stage in the existing builder handoff fields.
-  Label each new test `new behaviour` (absent at the job base) or `existing behaviour` (present there, proven by its
-  executed mutation); the local `docs/TESTING-STRATEGY.md` says which construction mode each label admits.
-  Every plan, including the session's short plan, statically verifies its prescribed recipe by reading the test
-  source, runner selection options and fixture prerequisites, without executing tests. The architect retains its
-  existing live-path and fixture-affordance checklist. Carry verified commands and their source revision,
-  fixture/configuration and runtime context in existing handoff fields. Changed tests, fixtures, configuration or
-  runtime invalidate affected facts; label unknowns explicitly. The testing strategy owns exact selection and
-  actual-result validation at the first required execution. Static validity is not execution evidence; Receipt
-  reuse alone governs passing receipts.
+- Before implementation, fix each claim's observer, independent expectations and construction mode under
+  `docs/TESTING-STRATEGY.md`. If the runnable baseline or observation is unavailable, use its alternative or stop.
+  Model choice changes no admission. Label each new test `new behaviour` or
+  `existing behaviour`; the `tdd` skill defines both and sets each label's mode.
+  **Affected existing tests.** Each plan, including short plans, traces each slice through callers, settings,
+  fixtures and structural checks. For tests whose assertions or setup depend on the change, record file, full title
+  and protected behaviour in the plan and handoff evidence block. If none apply, record the search in the plan.
+  Put exact selections in the implementation `Focused verification command:` field.
+  Verify recipes from test source, runner options and fixture prerequisites without running tests. Keep the
+  architect's live-path and fixture checks. Use existing handoff fields for examples, evidence, stage, verified
+  commands, source revision, fixtures, configuration and runtime. Changed tests, fixtures, configuration or
+  runtime invalidate affected facts. Mark unknowns. Check selection and results on first run per the strategy.
+  Static validity is not execution evidence. Receipt reuse alone governs passing receipts.
 - **Machinery rule.** Read [references/machinery.md](references/machinery.md) whole before a plan that adds to, changes or removes the workflow's scripts, tools, hooks or tests, or rewrites a testing strategy, a coding standard or the workflow text of `AGENTS.md`, and before a workflow-health assessment the owner asks for.
 - **Owner ask.** Once the plan is complete and every plan review finding settled, the session lists from the card and
   the plan every owner action, as "Owner gates" in `AGENTS.md` defines one, that the work needs and the card does not
@@ -366,7 +362,7 @@ startable cards build meanwhile.
 - **Tester.** Read [references/tester.md](references/tester.md) whole before the first slice of a job that changes code.
 - Wrap every executed check in `node scripts/run-log.mjs <label words> -- <command>` (plain unquoted label,
   then a bare `--`) so the exit code is recorded by a script, not asserted: focused tests, the discrimination
-  evidence `docs/TESTING-STRATEGY.md` selects, lint,
+  evidence the `tdd` skill selects, lint,
   and the convergence checks `docs/TESTING-STRATEGY.md` names. The log lives at `.claude/worklog/<branch>.md`.
   On every agent-initiated rerun, supply a nonblank diagnosed reason through `RUN_LOG_RERUN_REASON`; for example,
   `RUN_LOG_RERUN_REASON='Changed the failing assertion' node scripts/run-log.mjs focused -- npm run lint`.
@@ -401,8 +397,8 @@ startable cards build meanwhile.
 
 ## 6. Verify and review
 
-Read [references/review-and-push.md](references/review-and-push.md) whole before the first review dispatch of the job, the plan review of "4. Plan" included. It holds this section and "7. Push authorisation". Before settling each
-review's findings, reread its **Repair** and **Repair stop** bullets.
+Read [references/review-and-push.md](references/review-and-push.md) whole before the first review dispatch of the job, the plan review of "4. Plan" included. It holds this section and "7. Push authorisation". Before
+settling each review's findings, reread its **Finding bar**, **Repair** and **Repair stop** bullets.
 
 ## 7. Push authorisation (owner gate two)
 

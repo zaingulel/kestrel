@@ -40,16 +40,32 @@ import * as boardConfig from './board-config.mjs';
 // The map from each kind to its native issue type where the configuration chooses types, else null.
 export const KIND_TYPES = kindTypesOf(boardConfig);
 
+/** @typedef {{ owner: string, ownerType: string, project: number, repository: string }} BoardIdentity */
+
+// The board board-config.mjs configures. Every board read and move defaults to it; a home passes an enrolled
+// project's identity instead, and only that identity varies: the columns, routing field and parked lane stay
+// this configuration's.
+/** @type {BoardIdentity} */
+export const CONFIGURED_BOARD = Object.freeze({
+  owner: BOARD_OWNER, ownerType: BOARD_OWNER_TYPE, project: BOARD_PROJECT_NUMBER, repository: BOARD_REPOSITORY,
+});
+
+// Whether a board identity is the configured one, whose fix lies in board-config.mjs; any other is an enrolled
+// project's, whose fix lies in the home's project list.
+const isConfigured = ({ owner, ownerType, project }) =>
+  owner === BOARD_OWNER && ownerType === BOARD_OWNER_TYPE && project === BOARD_PROJECT_NUMBER;
+const HOME_PROJECTS = '.agents/home-projects.json';
+
 // The one command's arguments, parsed before any gh call. A typo'd flag would otherwise
 // be discarded into the DEFAULT read — a metered board read answering a question the
 // operator never asked — and --closeout's exit code is a proof contract, so an
 // unrecognised argument stops the command here rather than certifying a board nobody
 // asked about (the #598 silent-substitution defect class).
-const BOARD_USAGE = 'usage: node scripts/board.mjs [--all | --status=<Column>] [--json] | --closeout | --intake <folder> | --waits <card> [--herdr] | --help';
+const BOARD_USAGE = 'usage: node scripts/board.mjs [--project <name>] [--all | --status=<Column>] [--json] | [--project <name>] --closeout | [--project <name>] --intake <folder> | --waits <card> [--herdr] [--project <name> --worktree <folder>] | --help';
 
 // Every flag the parser accepts, `--status=` as the prefix of its value form. The parser builds its
 // accepted-flag map from this list and BOARD_HELP must mention each one, which a test pins.
-export const BOARD_FLAGS = ['--all', '--json', '--closeout', '--intake', '--status=', '--waits', '--herdr', '--help'];
+export const BOARD_FLAGS = ['--all', '--json', '--closeout', '--intake', '--status=', '--waits', '--herdr', '--project', '--worktree', '--help'];
 
 // What `--help` prints: the usage line, then each mode or option. The exit codes stay in the head of
 // scripts/board.mjs.
@@ -64,6 +80,8 @@ export const BOARD_HELP = [
   '  --intake <folder>           the board line and one summary per card on stdout, each card\'s full text in <folder>, the outcome on stderr',
   "  --waits <card>              whether the card's saved write-up at HEAD and its marker on the board hold its merge for the owner",
   '  --herdr                     after --waits <card>, the verdict for a Herdr job, where only check, screenshot and the marker hold',
+  '  --project <name>            from a home, a listing, --closeout, --intake or --waits on the board of its listed project <name>; GitHub Projects only',
+  "  --worktree <folder>         after --waits <card> --project <name>, the listed project's job worktree whose fetched settings, HEAD and saved write-up are judged",
   '  --help                      this text, with no board read',
 ].join('\n');
 
@@ -73,6 +91,32 @@ export function parseBoardArgs(argv) {
     if (argv.length > 1) throw new Error(`--help takes no other argument — ${BOARD_USAGE}`);
     return { help: true };
   }
+  // --project reads a listed project's board in place of this repository's. --waits judges a job's own settings and
+  // write-up, which live in the project's job worktree and not in the home, so with --project it needs that worktree
+  // named by --worktree, which goes with nothing else. A missing or flag-like value names no project or folder.
+  const projectAt = argv.indexOf('--project');
+  if (projectAt !== -1) {
+    const name = argv[projectAt + 1];
+    if (name === undefined || name === '' || name.startsWith('-')) {
+      throw new Error(`--project takes one project name — ${BOARD_USAGE}`);
+    }
+    let rest = argv.filter((_, index) => index !== projectAt && index !== projectAt + 1);
+    if (rest.includes('--project')) throw new Error(`only one --project is allowed — ${BOARD_USAGE}`);
+    const worktreeAt = rest.indexOf('--worktree');
+    const worktree = worktreeAt === -1 ? null : rest[worktreeAt + 1];
+    if (worktree !== null) {
+      if (worktree === undefined || worktree === '' || worktree.startsWith('-')) {
+        throw new Error(`--worktree takes one folder — ${BOARD_USAGE}`);
+      }
+      rest = rest.filter((_, index) => index !== worktreeAt && index !== worktreeAt + 1);
+    }
+    const parsed = parseBoardArgs(rest);
+    if ((worktree !== null) !== ('waits' in parsed)) {
+      throw new Error(`--waits with --project takes one --worktree <folder>, which goes with nothing else — ${BOARD_USAGE}`);
+    }
+    return { ...parsed, project: name, ...(worktree === null ? {} : { worktree }) };
+  }
+  if (argv.includes('--worktree')) throw new Error(`--worktree goes only with --waits --project — ${BOARD_USAGE}`);
   // --waits prints one judgement and no listing, so it stands first and alone, followed only by --herdr: any other
   // shape would promise a listing it never prints, and a card that is neither a positive integer nor an identifier names
   // no card.
@@ -103,8 +147,9 @@ export function parseBoardArgs(argv) {
     throw new Error(`only one --status= filter is allowed, got ${statusFlags.join(' ')} — ${BOARD_USAGE}`);
   }
   rejectUnknownArgs(argv, {
-    // --status= is the positional below, --waits, --intake and --help were handled above, and --herdr goes only with --waits.
-    flags: new Map(BOARD_FLAGS.filter((flag) => !['--status=', '--waits', '--herdr', '--intake', '--help'].includes(flag)).map((flag) => [flag, 0])),
+    // --status= is the positional below, --waits, --intake, --project, --worktree and --help were handled above, and
+    // --herdr goes only with --waits.
+    flags: new Map(BOARD_FLAGS.filter((flag) => !['--status=', '--waits', '--herdr', '--intake', '--project', '--worktree', '--help'].includes(flag)).map((flag) => [flag, 0])),
     // An empty `--status=` names no column, so it is rejected here rather than degrading
     // into the default selection.
     positionals: [(arg) => /^--status=.+$/.test(arg)],
@@ -172,14 +217,20 @@ export const BOARD_CARD_FIELDS = `content { __typename ... on Issue { number tit
 // legitimately numberless (a draft, a pull request) from one whose content did not
 // resolve on this read. Without it both arrive as `number: null` and a just-added card
 // reads as never added (#572).
-export function boardQuery() {
-  return `query($endCursor: String) { ${BOARD_OWNER_TYPE}(login:"${BOARD_OWNER}") { login projectV2(number:${BOARD_PROJECT_NUMBER}) { id number closed fields(first:50) { totalCount nodes { ... on ProjectV2FieldCommon { name dataType } ... on ProjectV2SingleSelectField { options { name } } } } items(first:100, after:$endCursor, orderBy:{field:POSITION, direction:ASC}) { totalCount pageInfo { hasNextPage endCursor } nodes { id ${BOARD_CARD_FIELDS} } } } } }`;
+export function boardQuery(board = CONFIGURED_BOARD) {
+  return `query($endCursor: String) { ${board.ownerType}(login:"${board.owner}") { login projectV2(number:${board.project}) { id number closed fields(first:50) { totalCount nodes { ... on ProjectV2FieldCommon { name dataType } ... on ProjectV2SingleSelectField { options { name } } } } items(first:100, after:$endCursor, orderBy:{field:POSITION, direction:ASC}) { totalCount pageInfo { hasNextPage endCursor } nodes { id ${BOARD_CARD_FIELDS} } } } } }`;
 }
 
 const RERUN = 'rerun the board read, and if it repeats inspect the GitHub Projects API response';
 
-// The one repository this board's cards may belong to, spelled the way GitHub does.
-const BOARD_NAME_WITH_OWNER = `${BOARD_OWNER}/${BOARD_REPOSITORY}`;
+// The one repository a board's cards may belong to, as the board names it.
+const nameWithOwner = (board) => `${board.owner}/${board.repository}`;
+// Whether GitHub's `<owner>/<name>` is the board's repository: GitHub names are case-insensitive, and an enrolled board's
+// repository is spelled as the home's list writes it.
+const isBoardRepository = (repository, board) => typeof repository === 'string'
+  && repository.toLowerCase() === nameWithOwner(board).toLowerCase();
+// Whether GitHub's owner login is the board's owner: logins are case-insensitive too.
+const isBoardOwner = (login, owner) => typeof login === 'string' && login.toLowerCase() === owner.toLowerCase();
 
 // Every connection in the response either came back whole or the read stops here:
 // `totalCount` is the ONLY evidence of that, so a missing or non-integer one is a
@@ -236,12 +287,12 @@ function fieldValue(fieldValues, name, cardId) {
 // own facts off content. A draft card keeps its `DraftIssue` typename with no number, and a
 // content that did not resolve arrives as `{}` — that is the distinction normalizeItem and
 // isContentUnresolved read.
-export function parseNode(node) {
+export function parseNode(node, board = CONFIGURED_BOARD) {
   assertWholeConnection(node.fieldValues, 'fieldValues', `board item ${node.id}`);
   const fieldValues = node.fieldValues.nodes;
   const content = node.content ?? {};
   const issue = content.__typename === 'Issue' ? content : null;
-  if (issue) assertIssueContent(issue, node.id);
+  if (issue) assertIssueContent(issue, node.id, board);
   const connectionNodes = (connection) => connection?.nodes ?? [];
   return {
     id: node.id ?? null,
@@ -258,7 +309,7 @@ export function parseNode(node) {
       number: b.number,
       state: b.state,
       stateReason: b.stateReason ?? null,
-      ...(b.repository.nameWithOwner === BOARD_NAME_WITH_OWNER ? {} : { repository: b.repository.nameWithOwner }),
+      ...(isBoardRepository(b.repository.nameWithOwner, board) ? {} : { repository: b.repository.nameWithOwner }),
     })),
     closingPullRequests: connectionNodes(issue?.closedByPullRequestsReferences)
       .map((pr) => ({ number: pr.number })),
@@ -277,7 +328,7 @@ export function parseNode(node) {
 // a closing reference without a number would make an in-flight claim read as stalled,
 // and an assignee without a usable login would print as an account on the intake
 // document.
-function assertIssueContent(issue, cardId) {
+function assertIssueContent(issue, cardId, board) {
   const where = `board item ${cardId}`;
   assertWholeConnection(issue.labels, 'labels', where);
   assertWholeConnection(issue.assignees, 'assignees', where);
@@ -298,9 +349,10 @@ function assertIssueContent(issue, cardId) {
     throw new Error(`${card} carried no usable issue type — expected null or a named type; ${RERUN}`);
   }
   const repository = issue.repository?.nameWithOwner ?? 'no repository';
-  if (repository !== BOARD_NAME_WITH_OWNER) {
+  if (!isBoardRepository(repository, board)) {
     throw new Error(
-      `${card} belongs to ${repository}, not ${BOARD_NAME_WITH_OWNER} — this reader judges only ${BOARD_NAME_WITH_OWNER} cards; check BOARD_REPOSITORY in scripts/lib/board-config.mjs`,
+      `${card} belongs to ${repository}, not ${nameWithOwner(board)} — this reader judges only ${nameWithOwner(board)} cards; `
+        + (isConfigured(board) ? 'check BOARD_REPOSITORY in scripts/lib/board-config.mjs' : `check the project's repository in ${HOME_PROJECTS}`),
     );
   }
   const numbered = (node) => Number.isInteger(node?.number) && node.number > 0;
@@ -333,15 +385,16 @@ export function assertProject(data, boardOwner = BOARD_OWNER, projectNumber = BO
   if (!project) {
     throw new Error(`board page carried no ${ownerType} data; ${RERUN}`);
   }
-  if (owner.login !== boardOwner) {
-    throw new Error(
-      `board page answered for ${ownerType} "${owner.login}" but BOARD_OWNER is "${boardOwner}" — point the read at the configured owner in scripts/lib/board-config.mjs`,
-    );
+  const configured = isConfigured({ owner: boardOwner, ownerType, project: projectNumber });
+  if (!isBoardOwner(owner.login, boardOwner)) {
+    throw new Error(configured
+      ? `board page answered for ${ownerType} "${owner.login}" but BOARD_OWNER is "${boardOwner}" — point the read at the configured owner in scripts/lib/board-config.mjs`
+      : `board page answered for ${ownerType} "${owner.login}" but the enrolled board's owner is "${boardOwner}" — correct the project's board owner in ${HOME_PROJECTS}`);
   }
   if (project.number !== projectNumber) {
-    throw new Error(
-      `board page answered for project ${project.number} but BOARD_PROJECT_NUMBER is ${projectNumber} — point the read at the configured project in scripts/lib/board-config.mjs`,
-    );
+    throw new Error(configured
+      ? `board page answered for project ${project.number} but BOARD_PROJECT_NUMBER is ${projectNumber} — point the read at the configured project in scripts/lib/board-config.mjs`
+      : `board page answered for project ${project.number} but the enrolled board's project is ${projectNumber} — correct the project's board number in ${HOME_PROJECTS}`);
   }
   if (typeof project.id !== 'string' || project.id.trim() === '') {
     throw new Error(`board page carried no project id; ${RERUN}`);
@@ -350,9 +403,9 @@ export function assertProject(data, boardOwner = BOARD_OWNER, projectNumber = BO
     throw new Error(`board page carried no boolean closed flag; ${RERUN}`);
   }
   if (project.closed) {
-    throw new Error(
-      `board project ${projectNumber} is closed — reopen it, or point BOARD_PROJECT_NUMBER at the live board in scripts/lib/board-config.mjs`,
-    );
+    throw new Error(configured
+      ? `board project ${projectNumber} is closed — reopen it, or point BOARD_PROJECT_NUMBER at the live board in scripts/lib/board-config.mjs`
+      : `board project ${projectNumber} is closed — reopen it, or point the project's board at the live one in ${HOME_PROJECTS}`);
   }
   return { project, identity: `${owner.login} project ${project.number} (${project.id})` };
 }
@@ -447,7 +500,7 @@ function assertNoDuplicateCards(items) {
 // value are NOT malformed: this board legitimately holds all four, and they are
 // reported as drift rows downstream. A parser that threw on them would strand every
 // session instead.
-export function parseBoardPage(json) {
+export function parseBoardPage(json, board = CONFIGURED_BOARD) {
   let data;
   try {
     data = typeof json === 'string' ? JSON.parse(json) : json;
@@ -466,11 +519,11 @@ export function parseBoardPage(json) {
     );
   }
 
-  const { project, identity } = assertProject(data);
+  const { project, identity } = assertProject(data, board.owner, board.project, board.ownerType);
   const fieldSignature = assertFieldSchema(project.fields);
   const itemsNode = project.items;
   assertConnectionShape(itemsNode, 'items', 'board page');
-  const items = itemsNode.nodes.map(parseNode);
+  const items = itemsNode.nodes.map((node) => parseNode(node, board));
   assertNoDuplicateCards(items);
   const { hasNextPage, endCursor } = assertPageInfo(itemsNode.pageInfo);
   return {
@@ -555,9 +608,9 @@ function readPages(exec, query, pageInfoOf, what) {
 // item count at the end. `readListing` returns that process's reply or throws its
 // failure, so the transport stays at the CLI edge and the walk checks are testable
 // without `gh`.
-function fetchListedBoard(readListing) {
+function fetchListedBoard(readListing, board) {
   const out = readListing();
-  const pages = parseSlurpedBoardPages(out).map(parseBoardPage);
+  const pages = parseSlurpedBoardPages(out).map((page) => parseBoardPage(page, board));
   const items = [];
   let expected;
   const usedCursors = new Set();
@@ -631,12 +684,12 @@ const RECENTLY_CLOSED_WINDOW_DAYS = 28;
 // The repository's issues the `filter` selects, each with its project memberships, archived ones included so an
 // archived card is told apart from an absent one. Only the issues connection carries a pageInfo: gh pages on the
 // first one it finds.
-function issueWalkQuery(filter) {
-  return `query($endCursor: String) { repository(owner:"${BOARD_OWNER}", name:"${BOARD_REPOSITORY}") { issues(first:100, after:$endCursor, ${filter}) { totalCount pageInfo { hasNextPage endCursor } nodes { number projectItems(first:${MEMBERSHIP_PAGE_SIZE}, includeArchived:true) { totalCount nodes { ${MEMBERSHIP_FIELDS} } } } } } }`;
+function issueWalkQuery(filter, board) {
+  return `query($endCursor: String) { repository(owner:"${board.owner}", name:"${board.repository}") { issues(first:100, after:$endCursor, ${filter}) { totalCount pageInfo { hasNextPage endCursor } nodes { number projectItems(first:${MEMBERSHIP_PAGE_SIZE}, includeArchived:true) { totalCount nodes { ${MEMBERSHIP_FIELDS} } } } } } }`;
 }
 
-function membershipWalkQuery(number) {
-  return `query($endCursor: String) { repository(owner:"${BOARD_OWNER}", name:"${BOARD_REPOSITORY}") { issue(number:${number}) { number projectItems(first:${MEMBERSHIP_PAGE_SIZE}, after:$endCursor, includeArchived:true) { totalCount pageInfo { hasNextPage endCursor } nodes { ${MEMBERSHIP_FIELDS} } } } } }`;
+function membershipWalkQuery(number, board) {
+  return `query($endCursor: String) { repository(owner:"${board.owner}", name:"${board.repository}") { issue(number:${number}) { number projectItems(first:${MEMBERSHIP_PAGE_SIZE}, after:$endCursor, includeArchived:true) { totalCount pageInfo { hasNextPage endCursor } nodes { ${MEMBERSHIP_FIELDS} } } } } }`;
 }
 
 // Item ids are GitHub's own opaque strings; JSON quoting is valid GraphQL string syntax.
@@ -710,14 +763,14 @@ function assertMembership(membership, where) {
   }
 }
 
-const isOnBoard = (membership) =>
-  membership.project.number === BOARD_PROJECT_NUMBER && membership.project.owner.login === BOARD_OWNER;
+const isOnBoard = (membership, board) =>
+  membership.project.number === board.project && isBoardOwner(membership.project.owner.login, board.owner);
 
 const membershipKey = (m) => JSON.stringify([m.id, m.isArchived, m.project.number, m.project.owner.login]);
 
 // One walked issue's memberships, whole. Past the first page they are walked on their own, and
 // that walk must still hold every membership the first page showed, unchanged.
-function issueMemberships(exec, issue) {
+function issueMemberships(exec, issue, board) {
   const where = `issue #${issue.number}`;
   const firstPage = issue.projectItems;
   assertConnectionShape(firstPage, 'projectItems', where);
@@ -745,7 +798,7 @@ function issueMemberships(exec, issue) {
     }
     return walked.projectItems;
   };
-  const out = readPages(exec, membershipWalkQuery(issue.number), (page) => connectionOf(page)?.pageInfo, walkOf);
+  const out = readPages(exec, membershipWalkQuery(issue.number, board), (page) => connectionOf(page)?.pageInfo, walkOf);
   const memberships = walkConnection(out, walkOf, connectionOf);
   memberships.forEach((membership) => assertMembership(membership, where));
   const walkedKeys = new Set(memberships.map(membershipKey));
@@ -774,13 +827,13 @@ function walkIssues(out, what) {
 // walked twice; an unresolved listed card has no number to disagree with. One issue twice within a
 // walk is refused by walkIssues. An issue in both walks, as one that closes or reopens between the two reads is, is
 // compared and its open observation stands.
-function omittedMemberships(exec, listed, readOpenIssues, readRecentIssues) {
+function omittedMemberships(exec, listed, readOpenIssues, readRecentIssues, board) {
   const listedNumbers = new Map(listed.map((item) => [item.id, item.content?.number ?? null]));
   const openIssues = walkIssues(readOpenIssues(), 'open issue walk');
   const recentIssues = walkIssues(readRecentIssues(), 'recently updated issue walk');
   const openMemberships = new Map();
   const membershipsOfOpen = (issue) => {
-    if (!openMemberships.has(issue.number)) openMemberships.set(issue.number, issueMemberships(exec, issue));
+    if (!openMemberships.has(issue.number)) openMemberships.set(issue.number, issueMemberships(exec, issue, board));
     return openMemberships.get(issue.number);
   };
   const openByNumber = new Map(openIssues.map((issue) => [issue.number, issue]));
@@ -792,7 +845,7 @@ function omittedMemberships(exec, listed, readOpenIssues, readRecentIssues) {
       continue;
     }
     const openKeys = new Set(membershipsOfOpen(opened).map(membershipKey));
-    const recent = issueMemberships(exec, issue);
+    const recent = issueMemberships(exec, issue, board);
     const recentKeys = new Set(recent.map(membershipKey));
     if (recentKeys.size !== recent.length) {
       throw new Error(recoveryError(`issue #${issue.number}'s recently updated walk observation repeats a project item`));
@@ -804,20 +857,20 @@ function omittedMemberships(exec, listed, readOpenIssues, readRecentIssues) {
   const seenIds = new Set();
   const omitted = [];
   for (const issue of issues) {
-    for (const membership of openByNumber.get(issue.number) === issue ? membershipsOfOpen(issue) : issueMemberships(exec, issue)) {
+    for (const membership of openByNumber.get(issue.number) === issue ? membershipsOfOpen(issue) : issueMemberships(exec, issue, board)) {
       if (seenIds.has(membership.id)) {
         throw new Error(recoveryError(`project item ${membership.id} was walked twice`));
       }
       seenIds.add(membership.id);
       if (listedNumbers.has(membership.id)) {
-        if (!isOnBoard(membership)) {
+        if (!isOnBoard(membership, board)) {
           throw new Error(recoveryError(`listed board item ${membership.id} is walked on project ${membership.project.number} of ${membership.project.owner.login} on issue #${issue.number}`));
         }
         const number = listedNumbers.get(membership.id);
         if (membership.isArchived || (number !== null && number !== issue.number)) {
           throw new Error(recoveryError(`listed board item ${membership.id} is ${membership.isArchived ? 'archived' : `#${number}`} on issue #${issue.number}`));
         }
-      } else if (isOnBoard(membership) && !membership.isArchived) {
+      } else if (isOnBoard(membership, board) && !membership.isArchived) {
         omitted.push({ id: membership.id, number: issue.number });
       }
     }
@@ -827,7 +880,7 @@ function omittedMemberships(exec, listed, readOpenIssues, readRecentIssues) {
 
 // Each omitted item read by its own id, in batches, and parsed as a listed card is, once its
 // id, archive flag, board and issue agree with what the walk saw.
-function readOmittedItems(exec, omitted) {
+function readOmittedItems(exec, omitted, board) {
   const items = [];
   for (let start = 0; start < omitted.length; start += OMITTED_ITEM_BATCH_SIZE) {
     const batch = omitted.slice(start, start + OMITTED_ITEM_BATCH_SIZE);
@@ -839,10 +892,10 @@ function readOmittedItems(exec, omitted) {
     batch.forEach(({ id, number }, index) => {
       const node = nodes[index];
       assertMembership(node, `omitted item ${id}`);
-      if (node.id !== id || node.isArchived || !isOnBoard(node) || node.content?.__typename !== 'Issue' || node.content.number !== number) {
+      if (node.id !== id || node.isArchived || !isOnBoard(node, board) || node.content?.__typename !== 'Issue' || node.content.number !== number) {
         throw new Error(recoveryError(`omitted item ${id} did not read back as the unarchived board card of issue #${number}`));
       }
-      items.push(parseNode(node));
+      items.push(parseNode(node, board));
     });
   }
   return items;
@@ -859,10 +912,10 @@ const recentIssuesFilter = (now) =>
 // issue walk. Neither needs the other's reply, so a caller may start both together. The recently updated issue walk is left to
 // fetchBoard, which starts it after the open walk has answered, so an issue that closes or reopens between the two
 // reads is in it.
-export function boardOpeningRequests() {
+export function boardOpeningRequests(board = CONFIGURED_BOARD) {
   return {
-    listing: ['api', 'graphql', '--paginate', '--slurp', '-f', `query=${boardQuery()}`],
-    openIssues: ['api', 'graphql', '--paginate', '--slurp', '-f', `query=${issueWalkQuery(OPEN_ISSUES_FILTER)}`],
+    listing: ['api', 'graphql', '--paginate', '--slurp', '-f', `query=${boardQuery(board)}`],
+    openIssues: ['api', 'graphql', '--paginate', '--slurp', '-f', `query=${issueWalkQuery(OPEN_ISSUES_FILTER, board)}`],
   };
 }
 
@@ -884,23 +937,23 @@ export function boardOpeningRequests() {
 
 /**
  * @param {GhExecutor} exec
- * @param {{ onOmission?: (advisory: string) => void, opening?: { listing?: () => string, openIssues?: () => string }, now?: number, pause?: (ms: number) => void, budget?: ReturnType<typeof retryBudget> }} [options]
+ * @param {{ onOmission?: (advisory: string) => void, opening?: { listing?: () => string, openIssues?: () => string }, now?: number, pause?: (ms: number) => void, budget?: ReturnType<typeof retryBudget>, board?: BoardIdentity }} [options]
  */
-export function fetchBoard(exec, { onOmission = () => {}, opening = {}, now = Date.now(), pause = sleepSync, budget = retryBudget() } = {}) {
+export function fetchBoard(exec, { onOmission = () => {}, opening = {}, now = Date.now(), pause = sleepSync, budget = retryBudget(), board = CONFIGURED_BOARD } = {}) {
   const pageInfoOf = (page) => issueConnectionOf(page)?.pageInfo;
   const retrying = Object.assign((args) => retryTransient(() => exec(args), pause, undefined, budget), { onePagePerRequest: exec.onePagePerRequest });
   const reads = {
-    listing: (run) => () => readPages(run, boardQuery(), parseBoardPage, 'project listing'),
-    openIssues: (run) => () => readPages(run, issueWalkQuery(OPEN_ISSUES_FILTER), pageInfoOf, 'open issue walk'),
-    recentIssues: (run) => () => readPages(run, issueWalkQuery(recentIssuesFilter(now)), pageInfoOf, 'recently updated issue walk'),
+    listing: (run) => () => readPages(run, boardQuery(board), (page) => parseBoardPage(page, board), 'project listing'),
+    openIssues: (run) => () => readPages(run, issueWalkQuery(OPEN_ISSUES_FILTER, board), pageInfoOf, 'open issue walk'),
+    recentIssues: (run) => () => readPages(run, issueWalkQuery(recentIssuesFilter(now), board), pageInfoOf, 'recently updated issue walk'),
   };
   const opened = (name) => {
     const started = opening[name];
     return started === undefined ? reads[name](retrying) : () => retryTransient(started, pause, reads[name](exec), budget, budget.startedAt);
   };
   // Each listed card keeps its place in the order the listing asks for; a recovered card has none.
-  const listed = fetchListedBoard(opened('listing')).map((item, boardPosition) => ({ ...item, boardPosition }));
-  const recovered = readOmittedItems(retrying, omittedMemberships(retrying, listed, opened('openIssues'), reads.recentIssues(retrying)));
+  const listed = fetchListedBoard(opened('listing'), board).map((item, boardPosition) => ({ ...item, boardPosition }));
+  const recovered = readOmittedItems(retrying, omittedMemberships(retrying, listed, opened('openIssues'), reads.recentIssues(retrying), board), board);
   if (recovered.length === 0) return listed;
   const items = [...listed, ...recovered];
   assertNoDuplicateCards(items);
@@ -920,16 +973,16 @@ const COMMENT_PAGE_FIELDS = 'totalCount pageInfo { hasPreviousPage startCursor }
 
 // One aliased issue per card, so one call reads a whole batch. It declares no
 // `$endCursor`: comments page backward, which `gh --paginate` cannot follow.
-export function cardDetailsQuery(numbers) {
+export function cardDetailsQuery(numbers, board = CONFIGURED_BOARD) {
   if (numbers.length === 0 || !numbers.every(Number.isInteger)) {
     throw new Error('cardDetailsQuery needs at least one card number, each an integer');
   }
   const aliases = numbers.map((n) => `i${n}: issue(number:${n}) { ...CardDetails }`).join(' ');
-  return `query { repository(owner:"${BOARD_OWNER}" name:"${BOARD_REPOSITORY}") { ${aliases} } } fragment CardDetails on Issue { number body parent { number } comments(last:100) { ${COMMENT_PAGE_FIELDS} } }`;
+  return `query { repository(owner:"${board.owner}" name:"${board.repository}") { ${aliases} } } fragment CardDetails on Issue { number body parent { number } comments(last:100) { ${COMMENT_PAGE_FIELDS} } }`;
 }
 
-function commentPageQuery() {
-  return `query($number: Int!, $before: String!) { repository(owner:"${BOARD_OWNER}" name:"${BOARD_REPOSITORY}") { issue(number:$number) { number comments(last:100, before:$before) { ${COMMENT_PAGE_FIELDS} } } } }`;
+function commentPageQuery(board) {
+  return `query($number: Int!, $before: String!) { repository(owner:"${board.owner}" name:"${board.repository}") { issue(number:$number) { number comments(last:100, before:$before) { ${COMMENT_PAGE_FIELDS} } } } }`;
 }
 
 const firstLine = (text) => (text.split(/\r\n|\n|\r/).find((line) => line.trim() !== '') ?? '').slice(0, 300);
@@ -990,7 +1043,7 @@ function isCommentPage(page) {
 // accumulated, and the comments already read are returned as an incomplete read. Each
 // comment's text is in `comments` and, at the same index of `commentSources`, the login
 // of the account that posted it (null where the account is gone) and its address.
-function readOlderComments(exec, number, firstPage) {
+function readOlderComments(exec, number, firstPage, board) {
   const commentCount = firstPage.totalCount;
   let nodes = firstPage.nodes;
   let { hasPreviousPage, startCursor } = firstPage.pageInfo;
@@ -1005,7 +1058,7 @@ function readOlderComments(exec, number, firstPage) {
     usedCursors.add(startCursor);
     // The cursor travels as -f, a raw string: -F would read one starting `@` as a file name.
     const { repository, reason } = readDetailCall(
-      () => exec(['api', 'graphql', '-F', `number=${number}`, '-f', `before=${startCursor}`, '-f', `query=${commentPageQuery()}`]),
+      () => exec(['api', 'graphql', '-F', `number=${number}`, '-f', `before=${startCursor}`, '-f', `query=${commentPageQuery(board)}`]),
       'malformed comment page',
     );
     if (!repository) return read(reason);
@@ -1026,7 +1079,7 @@ function readOlderComments(exec, number, firstPage) {
   return read(nodes.length < commentCount ? `GitHub reported ${commentCount} comment(s) but ${nodes.length} were read` : null);
 }
 
-function cardDetail(exec, number, issue) {
+function cardDetail(exec, number, issue, board) {
   const unavailable = (reason) => ({ number, unavailable: reason });
   if (!isObject(issue)) return unavailable('GitHub returned no issue for this card');
   if (issue.number !== number) {
@@ -1043,7 +1096,7 @@ function cardDetail(exec, number, issue) {
   ) {
     return unavailable('malformed detail: comments');
   }
-  return { number, body: issue.body, parent: parent?.number ?? null, ...readOlderComments(exec, number, firstPage) };
+  return { number, body: issue.body, parent: parent?.number ?? null, ...readOlderComments(exec, number, firstPage, board) };
 }
 
 // The cards of a detail read in the batches it is made in, in card order.
@@ -1055,25 +1108,25 @@ function detailBatches(numbers) {
   return batches;
 }
 
-const detailRequest = (batch) => ['api', 'graphql', '-f', `query=${cardDetailsQuery(batch)}`];
+const detailRequest = (batch, board) => ['api', 'graphql', '-f', `query=${cardDetailsQuery(batch, board)}`];
 
 // The first call of each batch `fetchCardDetails` reads these cards in, as `gh` arguments and in
 // batch order. No batch needs another's reply, so a caller may start them together.
-export const cardDetailRequests = (numbers) => detailBatches(numbers).map(detailRequest);
+export const cardDetailRequests = (numbers, board = CONFIGURED_BOARD) => detailBatches(numbers).map((batch) => detailRequest(batch, board));
 
 // Writes one entry per card of the batch, in card order. `read` returns the reply of the batch's
 // call or throws its failure. A batch whose reply was too large to read is read again as two halves.
-function readDetailBatch(exec, batch, details, read = () => exec(detailRequest(batch))) {
+function readDetailBatch(exec, batch, details, board, read = () => exec(detailRequest(batch, board))) {
   const { repository, reason, tooLarge } = readDetailCall(read, 'malformed detail response');
   if (tooLarge && batch.length > 1) {
     const half = Math.ceil(batch.length / 2);
-    readDetailBatch(exec, batch.slice(0, half), details);
-    readDetailBatch(exec, batch.slice(half), details);
+    readDetailBatch(exec, batch.slice(0, half), details, board);
+    readDetailBatch(exec, batch.slice(half), details, board);
     return;
   }
   for (const number of batch) {
     details.set(number, repository
-      ? cardDetail(exec, number, repository[`i${number}`])
+      ? cardDetail(exec, number, repository[`i${number}`], board)
       : { number, unavailable: reason });
   }
 }
@@ -1085,9 +1138,9 @@ function readDetailBatch(exec, batch, details, read = () => exec(detailRequest(b
 // the injected executor, so the transport stays at the CLI edge, except a batch's first call
 // that the caller started itself: `started` holds those outcomes in `cardDetailRequests` order,
 // each a function that returns the reply or throws the read's failure.
-export function fetchCardDetails(exec, numbers, started = []) {
+export function fetchCardDetails(exec, numbers, started = [], board = CONFIGURED_BOARD) {
   const details = new Map();
-  detailBatches(numbers).forEach((batch, index) => readDetailBatch(exec, batch, details, started[index]));
+  detailBatches(numbers).forEach((batch, index) => readDetailBatch(exec, batch, details, board, started[index]));
   return details;
 }
 

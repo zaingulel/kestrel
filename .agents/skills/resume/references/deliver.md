@@ -30,7 +30,7 @@ commands, required checks and confirmation.
 
 ### The direct route
 
-**Eligibility.** After the rebase in step 1, the session checks eligibility for the direct route: record `git rev-parse origin/main` as
+**Eligibility.** A job under a home has no direct route: it runs no gate and takes the pull request route below, as [home-job.md](home-job.md) item 7 says. For any other job, after the rebase in step 1, the session checks eligibility for the direct route: record `git rev-parse origin/main` as
 `<origin-main>` and `git rev-parse HEAD` as `<head>`, then check the gate with `test -x scripts/gates/pre-push-main`. A
 repository where that gate is missing or not executable has no direct route: the gate is not run and the job takes the
 pull request route below. Otherwise run `scripts/gates/pre-push-main <origin-main> <head>`; exit 0 means the whole
@@ -74,7 +74,7 @@ so nothing that moves `ORIG_HEAD` or fetches `main` again runs between the squas
 `core.hooksPath` is `.githooks`, HEAD's `.githooks` is fetched `main`'s and the working tree's `.githooks` has no
 uncommitted change and the session user may execute its `pre-push`, so the pre-push hook that judges the push is the
 remote `main`'s, and no ref named `ORIG_HEAD` exists; and only where the card carries no `show-me-first` marker and
-the saved write-up at `<head>` holds no `check` or `screenshot` reason, the only holds a Herdr job has.
+the saved write-up at `<head>` names `<head>` on its `Reviewed commit:` line.
 
 ### Receipt reuse
 
@@ -84,7 +84,8 @@ check's latest worklog receipt for the same command, and it counts only while
 `git status --porcelain --untracked-files=normal` prints nothing. Which checks run again follows **Find out first** under "6. Verify and review": here the heavier course that rule names is running every check
 again. A check runs again unless one of the three cases below keeps its receipt, and no case keeps a receipt whose
 run or inputs the session knows were invalidated after it was written, such as an upgraded tool or dependencies
-installed again: that check runs again.
+installed again: that check runs again. A mutation a tester run discharged has its reuse check run again on a moved
+head, as the testing strategy says, and is executed and logged before the push where that check fails.
 
 - **Its own receipt.** The receipt reads `exit 0` and `tree=clean`, and its `head=` is exactly the current head. A
   no-op rebase leaves `HEAD` unchanged and keeps the evidence.
@@ -160,11 +161,11 @@ whenever a path the testing strategy does not cover was investigated.
    reviewed again at the change's tier before the push.
    Then settle each convergence check the
    testing strategy names under the Receipt reuse rule above. Use ordinary `git push`; the pre-push hook remains
-   active. For a push containing no main ref, it reuses qualified successful `scope=root` receipts for the current
-   clean head only when every nondeleted pushed ref names that head, and runs each check without applicable evidence.
+   active, except under a home, where [home-job.md](home-job.md) item 6 has the session run each check itself. For a push containing no main ref, it reuses qualified successful `scope=root` receipts for the current
+   clean head only when every nondeleted pushed ref names that head, and runs lint without applicable evidence.
    Legacy unscoped, nested or unknown-scope evidence cannot qualify. Main-containing pushes, mixed pushes included,
-   retain their local checks outside the setting-only case defined in the repository's `docs/TESTING-STRATEGY.md`.
-   `RUN_TESTS=1` adds `npm test` in either case. Rerun an affected check after known tool or dependency invalidation;
+   retain lint outside the setting-only case the hook's header defines; a push runs lint only,
+   never the script suite. Rerun an affected check after known tool or dependency invalidation;
    the receipt reader does not observe those changes. Use neither `--no-verify` nor a hook-path override: runtime
    guards refuse them. A writable worklog cannot authenticate execution; a session able to write it can forge receipts.
    Then push; `gh pr create --draft --title '<title>' --body-file <body>` with
@@ -203,7 +204,7 @@ whenever a path the testing strategy does not cover was investigated.
    **Reserve for the final rebase.** Only once the job's review is settled, every finding is closed and nothing waits on
    the owner, since a held reservation keeps every other ready job from delivering, run `node scripts/merge-watch.mjs --hold-delivery`; a Claude Code job runs it as
    `node "$FABRAIK_WORKFLOW_ROOT/scripts/merge-watch.mjs" --hold-delivery`, and every later merge-watch command here
-   takes the same pinned spelling, whole and with plain arguments, because its guard admits no other. Start it in
+   takes the same pinned spelling. Start it in
    Claude Code with a background Bash task and keep its task ID. In Codex, start it with unified execution,
    `tty: true` and `yield_time_ms: 1000`, then keep the yielded holder session ID. A job that learns while its holder is
    still queued that it is no longer ready, a new finding, the marker or an owner question, ends that holder as

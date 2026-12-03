@@ -27,7 +27,8 @@ the code. You are not the diff reviewer: nothing has been built yet.
    raw value where a token exists, or a component pattern the document does not carry, is a finding.
    `docs/CODING-STANDARDS.md` is such a contract for every plan: a planned design it forbids, a test or tool costlier
    than its rules allow included, is a finding. Check that the plan selects the discrimination evidence
-   `docs/TESTING-STRATEGY.md` requires for each claim, retaining its protected-invariant and local subject floors.
+   `docs/TESTING-STRATEGY.md` and the `tdd` skill require for each claim, retaining the protected-invariant and local
+   subject floors.
    Check that the observer and independent acceptance expectations are fixed before implementation, any absent
    runnable baseline has the local strategy's sufficient alternative, and strict handoffs follow `resume`'s
    staged validation under "5. Build". A list of inputs the code handles the same way is one behaviour, so requiring

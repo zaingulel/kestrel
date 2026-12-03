@@ -119,7 +119,7 @@ const REPLACED_LINE = "This question changed; your draft was cleared.";
 // its pane, after the muted label "Coordinator"; null is an agent that reports none yet.
 const COORDINATOR_TAB = "Coordinator";
 const COORDINATOR_OPEN = "Coordinator is already open.";
-const COORDINATOR_RUNTIMES = new Map([["claude", "Claude Code"], ["codex", "Codex"]]);
+const COORDINATOR_RUNTIMES = new Map([["claude", "Claude Code"], ["codex", "Codex"], ["antigravity", "Antigravity"]]);
 const coordinatorUnread = (cause) => `Coordinator state unread: ${cause}`;
 const COORDINATOR_LINES = new Map([
   ["working", { word: "working" }], ["blocked", { word: "waiting on you", blocked: true }],
@@ -532,7 +532,8 @@ function coordinatorChoice(board) {
   }
   if (choice && Object.keys(choice).length === 2 && COORDINATOR_RUNTIMES.has(choice.runtime) && Array.isArray(choice.installed)
     && choice.installed.length > 0 && choice.installed.every((runtime) => COORDINATOR_RUNTIMES.has(runtime))
-    && new Set(choice.installed).size === choice.installed.length) return choice;
+    && new Set(choice.installed).size === choice.installed.length
+    && choice.installed.includes("antigravity") === (choice.runtime === "antigravity")) return choice;
   return { unread: "Saved default unavailable: the queue returned invalid coordinator settings" };
 }
 
@@ -956,10 +957,10 @@ const offersShowFirst = (board, card) => board.moves === true && card.showFirst 
 // be dragged to, is `{ marked, move, release }`: whether a dragged card would land in it, which draws its outline and its
 // list's fill in `accent`, and the handlers that follow the pointer over it and take the release.
 /**
- * @param {any} t
+ * @param {Handle} t
  * @param {{ id: string, label: string, role: string, note?: string, empty: string }} column
- * @param {any} entries
- * @param {{ marked: boolean, move: any, release: any } | null} [drop]
+ * @param {{ count: number | null, list: Handle[], notice?: Handle | null, empty?: string | null, action?: Handle | null }} entries
+ * @param {{ marked: boolean, move: unknown, release: unknown } | null} [drop]
  */
 function kanbanColumn(t, { id, label, role, note, empty: columnEmpty }, { count, list, notice, empty = columnEmpty, action = null }, drop = null) {
   return v_flex().id(`${BOARD_ID}column-${id}`).w(280).flex_none().min_h(0).rounded(10).bg(t.canvas).border_1().border_color(drop?.marked ? t.accent : t.border)
@@ -988,10 +989,10 @@ function openView(view, repository) {
   openOverlay({ mod: PANEL_MOD, props: { view, repository }, kind: "window", key: "fabraik-queue-view", width: 0.94, height: 0.9 });
 }
 
-/** @typedef {{ checking?: boolean, reading?: boolean, failure?: string, report?: any }} ReportState What a merge sheet's report read gave. */
-/** @typedef {any} Handle A focus handle, task or other object Herdr's kit hands the panel, which ships no declarations. */
-/** @typedef {{ key: string, board: any, card: any, from: string | null, rank: any, count: number, moves: any, places: boolean, at: any, pointer: any,
- *   over: { column: any, bounds: any } | null, near: { rank: any, bounds: any } | null, target: any }} Drag The Board card being dragged. */
+/** @typedef {{ checking?: boolean, reading?: boolean, failure?: string, report?: any }} ReportState What a merge sheet's report read gave; any because the report is parsed JSON that `isReport` checks field by field. */
+/** @typedef {any} Handle A focus handle, task or other object Herdr's kit hands the panel, which ships no declarations; any because Herdr's kit has no types. */
+/** @typedef {{ key: string, board: { repository: string }, card: { card: unknown }, from: string | null, rank: unknown, count: number, moves: unknown, places: boolean, at: { x: number, y: number }, pointer: unknown,
+ *   over: { column: unknown, bounds: unknown } | null, near: { rank: unknown, bounds: unknown } | null, target: { column: string, before?: unknown, move: unknown } | null }} Drag The Board card being dragged. */
 
 export default class Queue extends View {
   init(_props, cx) {
@@ -1002,7 +1003,7 @@ export default class Queue extends View {
     this.repository = props()?.repository;
     // The overlay this copy is drawn in, or null for the panel in its place in the layout.
     this.overlay = props()?.overlay ?? null;
-    /** @type {{ kind: string, cache?: any, error?: string }} */
+    /** @type {{ kind: string, cache?: any, error?: string }} any because the cache is the collector document, parsed JSON read field by field. */
     this.state = { kind: "loading" };
     this.refreshing = false;
     this.refreshAgain = false;
@@ -1017,7 +1018,7 @@ export default class Queue extends View {
     /** @type {Map<string, { text: string, pending?: boolean, problem?: boolean }>} */
     this.coordinatorOpens = new Map();
     // `<key>@<version>` to the receipt of an item the owner handled, and whether only this panel knows it (so Undo).
-    /** @type {Map<string, any>} */
+    /** @type {Map<string, unknown>} */
     this.marks = new Map();
     // `<key>@<version>` to the local date the owner handled the item: the Decisions view's count of the day, kept after
     // the read confirms the item so the count never falls back.
@@ -1074,7 +1075,7 @@ export default class Queue extends View {
     // The queue's report runs going, by `<repository>@<sha>`, each a promise of `{ failure }` or `{ report }` that every
     // read of that merge joins, removed once it settles; and the outcome each merge's kept or read report gave, "direct"
     // or its outcome, kept while a board of the latest read lists the merge.
-    /** @type {Map<string, Promise<any>>} */
+    /** @type {Map<string, Promise<any>>} any because each promise holds a `{ failure }` or `{ report }` read that its callers narrow. */
     this.reading = new Map();
     /** @type {Map<string, string>} */
     this.outcomes = new Map();
@@ -1090,7 +1091,7 @@ export default class Queue extends View {
     this.boardMove = null;
     /** @type {Map<string, string>} */
     this.boardFailures = new Map();
-    /** @type {{ key: string, line: string, at: number, showFirst?: any } | null} */
+    /** @type {{ key: string, line: string, at: number, showFirst?: unknown } | null} */
     this.boardMoved = null;
     /** @type {{ key: string, handle: Handle } | null} */
     this.boardReturn = null;
@@ -1106,7 +1107,7 @@ export default class Queue extends View {
     // The inbox's waiting menus: what the latest `queue.mjs menus` read printed (null before one lands or where it failed),
     // why the latest read or a watch failed, the eligible sessions the latest read was given (null before the first), whether
     // a read runs and whether a change during it asks for one more; and the watches it keeps, which `close` cancels.
-    /** @type {{ items: any[], problems: any[] } | null} */
+    /** @type {{ items: any[], problems: unknown[] } | null} any because the items and problems are parsed collector JSON read field by field. */
     this.menus = null;
     /** @type {string | null} */
     this.menusFailure = null;
@@ -1414,10 +1415,10 @@ export default class Queue extends View {
   // that follows every press, or, for a press in the side sheet, stays in the sheet; a press while a refresh runs asks for
   // one more, since that one began before the write ended.
   /**
-   * @param {any} board
-   * @param {any} card
-   * @param {{ args: any[], label: string, done: string, showFirst?: any }} write
-   * @param {any} cx
+   * @param {{ repository: string }} board
+   * @param {{ card: unknown }} card
+   * @param {{ args: unknown[], label: string, done: string, showFirst?: unknown }} write
+   * @param {Handle} cx
    * @param {boolean} [fromSheet]
    */
   writeCard(board, card, { args, label, done, showFirst }, cx, fromSheet = false) {
@@ -1482,6 +1483,7 @@ export default class Queue extends View {
   }
 
   // A release over `column` ends the drag and runs the move it would land by, where it lands in that column.
+  /** @param {string} column */
   dropCard(column, cx) {
     if (this.drag === null) return;
     const { key, board, card, target } = this.drag;
@@ -2094,12 +2096,21 @@ export default class Queue extends View {
     const { runtime, installed } = choice;
     const blocked = coordinatorOpenBlock(board);
     const opened = this.coordinatorOpens.get(repository);
-    const choices = [...COORDINATOR_RUNTIMES].filter(([value]) => installed.includes(value));
+    // Antigravity is offered only where the saved setting opts in and Herdr lists it installed.
+    const listed = this.programs?.list?.filter((program) => program.key === "antigravity");
+    const listedCause = listed?.length > 1 ? "Herdr lists Antigravity more than once"
+      : listed?.length === 1 && typeof listed[0].installed !== "boolean" ? "Herdr's Antigravity entry has no installed state" : null;
+    const antigravityNote = !installed.includes("antigravity") ? null
+      : this.programs?.list === undefined ? `Antigravity availability not read: ${this.programs?.unread ?? "the program list was not read"}`
+      : listedCause !== null ? `Antigravity availability not read: ${listedCause}`
+      : listed[0]?.installed === true ? null : "Antigravity is not installed on this machine.";
+    const choices = [...COORDINATOR_RUNTIMES].filter(([value]) => installed.includes(value) && (value !== "antigravity" || antigravityNote === null));
     const controls = choices.map(([value, name]) => controlButton(t, `fabraik-queue-open-${value}-${repository}`, `Open ${name} once`,
       this.beneathSheet() ? null : (_event, cx) => this.openCoordinator(board, value, cx), blocked !== null || opened?.pending === true));
     return [
       mutedLine(t, `Saved default: ${COORDINATOR_RUNTIMES.get(runtime)}`).text_size(12),
       ...(!installed.includes(runtime) ? [mutedLine(t, "The saved default is unavailable because it is not installed.").text_size(12)] : []),
+      ...(antigravityNote === null ? [] : [mutedLine(t, antigravityNote).text_size(12)]),
       div().child("Choose for this session"),
       h_flex().flex_wrap().gap(6).children(controls),
       ...(blocked && blocked !== line.text ? [mutedLine(t, blocked).text_size(12)] : []),
@@ -2152,7 +2163,7 @@ export default class Queue extends View {
   floorAgents(projects) {
     /** @type {string | null} */
     let terminalsUnread = null;
-    /** @type {Map<any, any> | null} */
+    /** @type {Map<unknown, unknown> | null} */
     let ties = null;
     try {
       const list = terminals();

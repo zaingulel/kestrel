@@ -63,13 +63,13 @@ const CODEX_QUESTION = 'request_user_input';
 
 // Claude Code returns a hook decision. Codex writes it through the supplied seam before recording the handoff.
 /**
- * @param {any} input
+ * @param {any} input any because it is the hook's parsed JSON, checked below
  * @param {{ env: NodeJS.ProcessEnv, git: (args: string[]) => string, hc: HerdrCommand, herdrApp?: HerdrCommand,
  *   now: () => number, sleep: (ms: number) => Promise<unknown>, codexEntryTime?: number,
- *   identifyCodex?: (input: any, scope: { root: string, terminal: string }) => Promise<CodexQuestionIdentity | undefined>,
+ *   identifyCodex?: (input: unknown, scope: { root: string, terminal: string }) => Promise<CodexQuestionIdentity | undefined>,
  *   wakeJobQuestion?: (root: string, signal: AbortSignal) => Promise<unknown>,
- *   writeCodexDecision?: (output: any) => Promise<unknown> }} seams
- * @returns {Promise<any>}
+ *   writeCodexDecision?: (output: unknown) => Promise<unknown> }} seams
+ * @returns {Promise<any>} any because it is the hook decision JSON written back
  */
 export async function ownerMenu(input, { env, git, hc, herdrApp, now, sleep, codexEntryTime, identifyCodex, wakeJobQuestion, writeCodexDecision }) {
   const terminal = env.HC_TERMINAL_ID;

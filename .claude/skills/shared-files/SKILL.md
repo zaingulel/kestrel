@@ -26,7 +26,7 @@ rule. A git hook's run permission is its committed file mode. For upstream pins 
 
 Some skills come whole from other repositories. Each upstream repository has its own folder under `.agents/upstream/`,
 a verbatim copy kept with its licence. The canonical repository copies each installed skill whole from that folder. So
-you invoke a vendored skill by the same name, and reach it by the same path, as a first-party one. Seventeen skills
+you invoke a vendored skill by the same name, and reach it by the same path, as a first-party one. Fifteen skills
 come from upstream this way.
 
 | Upstream repository | Commit | What it supplies | Kept in |
@@ -34,7 +34,6 @@ come from upstream this way.
 | mattpocock/skills | 24fe0ef7737efae15c87225755e9f6f5965e4888 | Thirteen skills | `.agents/upstream/mattpocock-skills/` |
 | anthropics/claude-plugins-official | 44490cccaf6d9f82fdeec9416fbf7c9bd72575dc | `frontend-design`, from its `plugins/frontend-design/skills/frontend-design/` folder | `.agents/upstream/anthropics-claude-plugins-official/` |
 | anthropics/knowledge-work-plugins | 2d6f7e22dd25593f0f748010430ef86f19659735 | `accessibility-review`, from its `design/skills/accessibility-review/` folder, with the licence from that repository's root `LICENSE` | `.agents/upstream/anthropics-knowledge-work-plugins/` |
-| `supabase/agent-skills` | c9be0e931b7930f7d02126d04774d904c381e7d7 | `supabase` and `supabase-postgres-best-practices`, from its `skills/` folder, the complete skill trees with the repository's root MIT `LICENSE` | `.agents/upstream/supabase-agent-skills/` |
 | squirrelchat/smol-toml, version 1.9.1 from its npm package | None: taken from the package | The TOML parser's CommonJS build, `dist/index.cjs`, with its BSD-3-Clause `LICENSE`. The closeout cleanup helper loads it to read Codex's settings | `.agents/upstream/squirrelchat-smol-toml/` |
 
 Nobody edits a vendored copy. An upgrade replaces the upstream folder and every copy of it whole.
@@ -105,9 +104,10 @@ model for a seat replaces the configured model wherever a skill says to dispatch
 effort stays as configured. When the owner asks for a named seat's or model's opinion, the session obtains it: it
 dispatches that seat, or for a named model the read-only seat that best fits the question at that model, with the
 question and the statement that the owner asked for it, and a seat answers such a question whatever its usual trigger.
-The handoff check admits a builder or the architect only on its handoff form, so the session puts the question on
-that form: the architect's as its Decision, and a builder's as its Claim, with no file to edit and a verification
-command that changes nothing. Each seat's charter says how it answers.
+The handoff check admits a builder only with a working directory, a real focused verification command and a construction
+mode, so the session puts a builder's question on its handoff form, as its Claim, with no file to edit and a
+verification command that changes nothing. The architect takes it as its Decision. Each seat's charter says how it
+answers.
 
 **How a repository names its runtimes.** The same settings file may carry `runtimes`, a list naming `claude`, `codex` or
 both; without it the repository runs both. Everything shared under `.claude/`, and `CLAUDE.md`, belongs to Claude Code;
@@ -174,11 +174,10 @@ scheduled. The sweep is chosen at install, by the `docSweep` answer of
 key does, and changed later the same way as the runtimes; the update writes or removes the sweep's shared files to
 match, while the two manuals and the format pages are the repository's own files, which no update writes or removes.
 
-**How a repository chooses workflow guides.** The same settings file may carry `workflowGuides`. Omission and
-`true` keep the seven workflow explanation guides. `false` leaves them out. The manifest retains all seven entries.
-The workflow instructions stay installed. At install, use the `workflowGuides` key in an answers file.
-To change the selection after install, use “Change the workflow guide selection” in the destination distribution's
-update guide before editing settings. That procedure covers the customer links and the release update.
+**Workflow guides.** The explanation guides and reference pages belong to Fabraik’s site, while its documentation
+tooling can be installed in a repository. A legacy `workflowGuides` Boolean remains valid for verifying older releases;
+current installs do not write it. Follow the destination distribution’s update guide to retire verified old copies and
+prepare customer links. Older distributions retain their historical selection behavior.
 
 **How a repository turns the docs site on.** The same settings file may carry `docsSite`, `off`, `local` or
 `online`; without it, as with `off`, the docs site is off, and the settings check refuses any other value. The docs
@@ -196,17 +195,17 @@ where the setting leaves it out and refuses anything found there. The setting is
 writes or removes the files to match, removing a file only where it still matches the trusted release and refusing
 an edited one. Before turning it `online`, read [the docs site reference](references/docs-site.md).
 
-**How Herdr selects a coordinator runtime.** Set `coordinator.runtime` to `claude` or `codex` in the project's
-settings on `main`. Install and update validate this setting. If omitted, it defaults to `claude` even on a
-Codex-only install. The opener refuses a runtime absent from the installed list. A Codex-only project can set
+**How Herdr selects a coordinator runtime.** Set `coordinator.runtime` to `claude`, `codex` or `antigravity` in the
+project's settings on `main`. Install and update validate this setting. If omitted, it defaults to `claude` even on a
+Codex-only install. The opener refuses a runtime absent from the installed list; Antigravity opens only where the setting is saved. A Codex-only project can set
 `codex` as the default or choose it for one open. The one-off choice leaves the saved setting intact. The
 [Herdr coordinator reference](../resume/references/herdr-lead.md#coordinator) gives the launch commands and controls.
 
 **What else the settings file may hold.** A consumer's settings file may hold `planApproval`, `true` or `false`,
 which the settings check then admits: no script acts on the value, so it changes no byte an update writes, no seat
 and no runtime a repository runs. It may not hold `productManager`: the product manager run is retired, and the settings check refuses the key by name and says to remove it. It may hold `waitForOwner`,
-`when-needed`, `on-screen` or `always`, without changing update bytes, seats or runtimes; the launcher, the `--waits`
-judgement and the publication guard read it on fetched `main`, as
+`when-needed`, `on-screen` or `always`, without changing update bytes, seats or runtimes; the launcher and the `--waits`
+judgement read it on fetched `main`, as
 [resume](../resume/references/merge-on-evidence.md) says. A consumer's settings file may hold `"crossFamilyReview": true` where both runtimes run, which the settings check then admits, any
 other value and a file naming one runtime still refused: no update, check or hook acts on the value, so it changes no
 byte an update writes, no seat and no runtime; `fabraik init` writes it only on a yes to its cross-family disclosure,
@@ -218,7 +217,7 @@ the two branch rulesets [Branch rulesets](#branch-rulesets) gives, the board,
 dependencies installed at the repository root for the hooks, and each runtime having trusted the repository's
 hooks, since a hook file a runtime has not trusted does not run. For a first install without a lockfile,
 run `npm install` and commit that lockfile; use `npm ci` with an existing lockfile. The pre-push hook refuses a missing
-installed ESLint before lint or tests and names both recovery paths. A repository that runs one runtime removes its own files of the other runtime and leaves the
+installed ESLint before lint and names both recovery paths. A repository that runs one runtime removes its own files of the other runtime and leaves the
 other runtime's hook folder out of the `lint` script in its `package.json`; no release update carries those
 project-owned changes. The shared `docLintVerdict` in `scripts/lib/doc-lint-verdict.mjs`, delivered with the shared
 files, accepts a path reference, link or `CLAUDE.md` citation for whose target `needNotResolveCause` in
@@ -307,9 +306,25 @@ incomplete update, stale root or unavailable activation keeps expanded use unava
 the update's existing recovery, preserving intentional edits and restoring the trusted baseline before retrying an
 incomplete update. An intentional adopter exception needs owner agreement and lives outside the shared files.
 
+A home, the repository whose operating root's `.agents` folder holds `home-projects.json`, keeps project clones under `projects/`
+and Claude Code job worktrees under `worktrees/`. Its settings are: that file, which lists each project as
+`{ "projects": [ { "name": "<project>", "path": "<absolute path of the clone>", "repository": "<owner>/<name>", "board":
+{ "tracker": "github", "owner": "<board owner>", "project": <project number> }, "coordinated": true } ] }` for finding
+its clone and reading its cards. `coordinated` is optional and a boolean; `true` makes the home's coordinator
+start and follow that project's jobs, as [the Herdr coordinator reference](../resume/references/herdr-home.md)
+says. Names are unique, clone paths are unique, and each coordinated entry's key, its clone's folder name lowercased with
+each character other than a letter, digit, `_` or `-` as `-`, cut to 16 characters, is unique among coordinated entries; in the home's Claude Code `settings.local.json`, `permissions.additionalDirectories` naming `projects/`,
+`worktrees/` and any sibling clone, and `disableSkillShellExecution: true`; and `.gitignore` entries `projects/` and
+`worktrees/`. The home's settings file sets the seat models for every project its sessions work in, since a home
+session loads only the home's seats; a project's own `seats` key applies only to a session started in that project. A
+session reaches
+a clone through `permissions.additionalDirectories`, never `--add-dir`, which loads the project's own skills into the
+home session. A job under a home starts as
+[home-job.md](../resume/references/home-job.md) says.
+
 A coordinated Claude Code Herdr job is pinned to the workflow version recorded when it started: its hook definitions
-run that version's copy, as `$FABRAIK_WORKFLOW_ROOT/.claude/hooks/<x>`, and its publication and merge-watch commands
-run only from that copy, as [Deliver](../resume/references/deliver.md#delivery) spells them. The pin covers the
+run that version's copy, as `$FABRAIK_WORKFLOW_ROOT/.claude/hooks/<x>`, and its merge-watch commands run from that
+copy, as [Deliver](../resume/references/deliver.md#delivery) spells them; no guard checks that spelling. The pin covers the
 `hooks` of `.claude/settings.json`, `scripts/lib/workflow-pin.mjs` and the delivery-lane contract, the blob of
 its test file. Before applying an update that changes any of them, defer and report while any live or retained Herdr
 job record, `ready.json` reservation or watcher record for the repository exists. For a named release update that replaces

@@ -65,8 +65,7 @@ activation](../../shared-files/SKILL.md#guard-and-capability-activation) says. I
 2. While the pull request is still open, the job withdraws it with `gh pr ready <number> --undo`.
 3. It runs `node "$FABRAIK_WORKFLOW_ROOT/scripts/merge-watch.mjs" <number>` until no watcher record is retained.
    That one-argument run only clears a retained watcher record and opens no new watch, whether or not a contract has
-   moved. Its guard admits the merge watch only in that spelling, and with a moved contract only this one-argument
-   cleanup.
+   moved.
 4. Only then are the job's records removed and a new job started.
 
 Only when the job's commit cannot be read, take the owner route instead:
@@ -131,7 +130,7 @@ verdict.
    checks as [Deliver a pull request](#deliver-a-pull-request) says.
 5. **Merge the pinned head.** Revalidate any recorded skip for this head. Run
    `gh pr merge --squash --delete-branch --match-head-commit <head> <number>` with the literal full head and the pull
-   request number, and no `--auto`. The guard reads the marker and the checks at
+   request number, and no `--auto`. The guard reads the marker at
    submission, and GitHub refuses any other head.
 6. **Confirm.** Run `node "$FABRAIK_WORKFLOW_ROOT/scripts/merge-watch.mjs" --delivery-pr <number> <head>` (Codex, the
    same command without the pinned path), which reports **Merged** only on GitHub's merged state, then release the
@@ -184,8 +183,8 @@ provider error holds.
 4. Revalidate the head, base, `Reviewed commit:` line, published review, saved decision, the scope of any recorded
    skip, the verdict and absence of queue and auto-merge. Run the standalone
    `gh pr merge --squash --delete-branch --match-head-commit <head> <number>` with the literal full head and pull
-   request number. GitHub checks the pinned head at merge. The guard checks the remaining evidence immediately
-   before submission.
+   request number. GitHub checks the pinned head at merge. The guard checks the marker and both `Reviewed commit:`
+   lines immediately before submission.
 5. Read the exact pull request again as [Deliver step 4](deliver.md#delivery) says, including after an error during
    branch cleanup. If GitHub confirms the merge, release the reservation, follow the repository's runner stop
    rule and run `closeout`. If the result is uncertain, report the observed state and hold. Follow the runner stop
@@ -220,8 +219,7 @@ A Claude Code session whose first message is the job prompt, which names `resume
 job. It is a plain, kept session, run-marked and bound to card N, and follows `resume` for that card with these changes.
 
 - **Its card.** Card N is its pick: it claims a new card as "3. Start the job" says, and carries on an unfinished one
-  from its branch and worklog. Where the card's newest claim predates `printenv PRE_APPROVED_RUN_SESSION`, it claims
-  again first, because the guard needs a claim made during the run. Resumed after a restart with no branch for card N,
+  from its branch and worklog. Resumed after a restart with no branch for card N,
   it claims card N again before any other step, as "3. Start the job" says from a fresh intake: where that intake does
   not show the card in `Ready` with no assignee it claims nothing, and otherwise it handles each `board-claim` exit as
   that step and [exceptions.md](exceptions.md) say, withdrawing its own claim after exit 4 and never running the command

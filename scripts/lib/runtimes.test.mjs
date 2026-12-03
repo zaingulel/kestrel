@@ -13,7 +13,7 @@ import { EFFORT_LEVELS, installs, isGreptilePath, isHerdrPath, leftOutCause, nee
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const RECOVERY = 'if a newer copy of the shared workflow admits this, undo the edit, apply the release update that installs that copy, then make the edit again';
-const KEY_LIST = 'version, runtimes, seats, planApproval, greptile, herdr, docSweep, workflowGuides, docsSite, crossFamilyReview, waitForOwner, coordinator and externalReviewUnavailable';
+const KEY_LIST = 'version, runtimes, seats, planApproval, greptile, herdr, docSweep, workflowGuides, docsSite, crossFamilyReview, waitForOwner, coordinator, externalReviewUnavailable and supplementalReviewer';
 
 const header = (extra) => readSettingsHeader(JSON.stringify({ version: 1, ...extra }), 'settings.json');
 // Both runtimes, both add-ons and the docs site on and the sweep off: a tree with these settings leaves out the sweep's files and no other.
@@ -239,9 +239,9 @@ test('ANTI-REGRESSION: waitForOwner is admitted as always, on-screen or when-nee
 
 test('the settings keys are exactly the keys the settings reader admits', async () => {
   const { SETTINGS_KEYS } = await import('./runtimes.mjs');
-  assert.deepEqual(SETTINGS_KEYS, ['version', 'runtimes', 'seats', 'planApproval', 'greptile', 'herdr', 'docSweep', 'workflowGuides', 'docsSite', 'crossFamilyReview', 'waitForOwner', 'coordinator', 'externalReviewUnavailable']);
+  assert.deepEqual(SETTINGS_KEYS, ['version', 'runtimes', 'seats', 'planApproval', 'greptile', 'herdr', 'docSweep', 'workflowGuides', 'docsSite', 'crossFamilyReview', 'waitForOwner', 'coordinator', 'externalReviewUnavailable', 'supplementalReviewer']);
   assert.equal(Object.isFrozen(SETTINGS_KEYS), true);
-  const valid = { version: 1, runtimes: ['claude', 'codex'], seats: {}, planApproval: true, greptile: true, herdr: true, docSweep: true, workflowGuides: false, docsSite: 'local', crossFamilyReview: true, waitForOwner: 'always', coordinator: { model: 'opus', effort: 'medium' }, externalReviewUnavailable: '2026-12-01' };
+  const valid = { version: 1, runtimes: ['claude', 'codex'], seats: {}, planApproval: true, greptile: true, herdr: true, docSweep: true, workflowGuides: false, docsSite: 'local', crossFamilyReview: true, waitForOwner: 'always', coordinator: { model: 'opus', effort: 'medium' }, externalReviewUnavailable: '2026-12-01', supplementalReviewer: { runtime: 'antigravity', model: 'gemini-4-neon-high' } };
   for (const key of SETTINGS_KEYS) {
     assert.doesNotThrow(() => readSettingsHeader(JSON.stringify({ version: 1, [key]: valid[key] }), 'settings.json'), key);
   }
@@ -279,6 +279,16 @@ test('929 validates the coordinator runtime setting', () => {
     runtime: 'codex', model: 'opus', effort: 'medium',
   });
   assert.throws(() => header({ coordinator: { runtime: 'unknown' } }), /^Error: settings\.json: coordinator\.runtime:/);
+});
+
+test('1211 an Antigravity coordinator setting validates with gemini-4-neon-high at medium by default and keeps a named model and effort', () => {
+  assert.deepEqual(header({ coordinator: { runtime: 'antigravity' } }).coordinator, {
+    runtime: 'antigravity', model: 'gemini-4-neon-high', effort: 'medium',
+  });
+  assert.deepEqual(
+    header({ coordinator: { runtime: 'antigravity', model: 'gemini-4-neon-low', effort: 'high' } }).coordinator,
+    { runtime: 'antigravity', model: 'gemini-4-neon-low', effort: 'high' },
+  );
 });
 
 test('a path belongs to the Greptile add-on only under its skill folders and its configuration folder, and the add-on is on only where the settings file holds true', (t) => {
@@ -564,4 +574,20 @@ test('1159 readJobChoice names the runtime of a Claude Code or Codex model and r
   assert.throws(() => readJobChoice('opsu', 'low'), { message: `unknown model opsu (known: ${known})` });
   assert.throws(() => readJobChoice('claude-opus-4-1', 'low'), { message: `unknown model claude-opus-4-1 (known: ${known})` });
   assert.throws(() => readJobChoice('fable', 'extreme'), { message: 'unknown effort extreme (known: low, medium, high, xhigh, max)' });
+});
+
+test('1202 supplementalReviewer is opt-in, defaults to gemini-4-neon-high for antigravity, and refuses invalid shapes', () => {
+  assert.equal(header({}).supplementalReviewer, null);
+  assert.deepEqual(header({ supplementalReviewer: { runtime: 'antigravity' } }).supplementalReviewer, {
+    runtime: 'antigravity', model: 'gemini-4-neon-high',
+  });
+  assert.deepEqual(header({ supplementalReviewer: { runtime: 'antigravity', model: 'gemini-4-neon-medium' } }).supplementalReviewer, {
+    runtime: 'antigravity', model: 'gemini-4-neon-medium',
+  });
+  for (const bad of [true, 'antigravity', null, [], {}]) {
+    assert.throws(() => header({ supplementalReviewer: bad }), /supplementalReviewer/);
+  }
+  assert.throws(() => header({ supplementalReviewer: { runtime: 'codex' } }), /supplementalReviewer\.runtime/);
+  assert.throws(() => header({ supplementalReviewer: { runtime: 'antigravity', model: 'bad model!' } }), /supplementalReviewer\.model/);
+  assert.throws(() => header({ supplementalReviewer: { runtime: 'antigravity', extra: 1 } }), /supplementalReviewer/);
 });

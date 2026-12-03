@@ -3,9 +3,10 @@
 // reads the details of the cards a listing names. Each branch calls its tracker's own reader and passes
 // its result through unchanged. On GitHub a caller may hand either read the outcomes of the reads it
 // started itself, `opening` as fetchBoard takes it and `started` as fetchCardDetails does, and the board read the
-// `pause` fetchBoard waits through between retries.
+// `pause` fetchBoard waits through between retries. Both reads take the `board` identity they read, the configured
+// board unless a home passes that of a project the home lists, whose repository answers the detail reads.
 
-import { fetchBoard, fetchCardDetails } from './board.mjs';
+import { CONFIGURED_BOARD, fetchBoard, fetchCardDetails } from './board.mjs';
 import { linearCardDetails, readLinearBoard } from './board-linear.mjs';
 import { jiraCardDetails, readJiraBoard } from './board-jira.mjs';
 import { azureCardDetails, readAzureBoard } from './board-azure.mjs';
@@ -24,9 +25,9 @@ import { markdownCardDetails, readMarkdownBoard } from './board-markdown.mjs';
 
 /**
  * @param {string} tracker
- * @param {{ executor: GhExecutor, linear?: LinearExecutor, jira?: RequestExecutor, azure?: RequestExecutor, onOmission?: (advisory: string) => void, opening?: FetchOptions['opening'], pause?: FetchOptions['pause'], budget?: FetchOptions['budget'] }} readers
+ * @param {{ executor: GhExecutor, linear?: LinearExecutor, jira?: RequestExecutor, azure?: RequestExecutor, onOmission?: (advisory: string) => void, opening?: FetchOptions['opening'], pause?: FetchOptions['pause'], budget?: FetchOptions['budget'], board?: FetchOptions['board'] }} readers
  */
-export function readBoard(tracker, { executor, linear, jira, azure, onOmission, opening, pause, budget }) {
+export function readBoard(tracker, { executor, linear, jira, azure, onOmission, opening, pause, budget, board = CONFIGURED_BOARD }) {
   /** @type {ReturnType<typeof readMarkdownBoard> | null} */
   let markdown = null;
   let items;
@@ -40,7 +41,7 @@ export function readBoard(tracker, { executor, linear, jira, azure, onOmission, 
   } else if (tracker === 'azure') {
     ({ items } = readAzureBoard(azure, executor));
   } else {
-    items = fetchBoard(executor, { onOmission, opening, pause, budget });
+    items = fetchBoard(executor, { onOmission, opening, pause, budget, board });
   }
   return { items, markdown };
 }
@@ -48,10 +49,10 @@ export function readBoard(tracker, { executor, linear, jira, azure, onOmission, 
 /**
  * @template {keyof IdentifierByTracker} T
  * @param {T} tracker
- * @param {{ executor: GhExecutor, linear?: LinearExecutor, jira?: RequestExecutor, azure?: RequestExecutor, markdown?: ReturnType<typeof readMarkdownBoard> | null, started?: StartedDetails }} readers
+ * @param {{ executor: GhExecutor, linear?: LinearExecutor, jira?: RequestExecutor, azure?: RequestExecutor, markdown?: ReturnType<typeof readMarkdownBoard> | null, started?: StartedDetails, board?: FetchOptions['board'] }} readers
  * @param {IdentifiersFor<T>} numbers
  */
-export function readDetails(tracker, { executor, linear, jira, azure, markdown, started }, numbers) {
+export function readDetails(tracker, { executor, linear, jira, azure, markdown, started, board = CONFIGURED_BOARD }, numbers) {
   return {
     markdown: () => {
       if (markdown == null) throw new Error('readDetails: a markdown details read needs the board snapshot readBoard returned');
@@ -60,7 +61,7 @@ export function readDetails(tracker, { executor, linear, jira, azure, markdown, 
     linear: () => linearCardDetails(linear, numbers),
     jira: () => jiraCardDetails(jira, numbers),
     azure: () => azureCardDetails(azure, numbers),
-    github: () => fetchCardDetails(executor, numbers, started),
+    github: () => fetchCardDetails(executor, numbers, started, board),
   }[tracker]();
 }
 

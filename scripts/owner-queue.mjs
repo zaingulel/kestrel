@@ -46,6 +46,7 @@ import { linearExec } from './lib/linear-api.mjs';
 import { readCoordinator } from './lib/merge-evidence.mjs';
 import { ACTIONS, MOVES, SHOW_FIRST_STATES, UNDOABLE, act, collect, markShowFirst, moveOnBoard, relayAnswer, report, undo } from './lib/owner-queue.mjs';
 import { gitExecutable } from './lib/posix-shell.mjs';
+import { coordinatorRuntimesOf } from './lib/runtimes.mjs';
 import { JIRA_IDENTIFIER, LINEAR_IDENTIFIER, isAzureIdentifier } from './lib/tracker.mjs';
 
 const USAGE = 'usage: node scripts/owner-queue.mjs [act --card=<n> --action=<park|answer|keep|drop|pick> --version=<v> [--reply=<text>] [--proposal=<k>] | relay --card=<key> --version=<v> --reply=<text> | undo --card=<n> --action=<park|keep|drop> --record=<json> | move --card=<n> --move=<ready|backlog|up|place> --version=<v> [--to=<k>] | show-first --card=<n> --state=<on|off>]';
@@ -202,8 +203,8 @@ export function main(args = process.argv.slice(2), output = console, relay = und
       const document = collect(readers);
       if (tracker === 'github' && document.board !== null) {
         try {
-          const { runtime, installed } = readCoordinator({ git: run, herdr: true, includeInstalled: true });
-          document.board.coordinator = { runtime, installed };
+          const coordinator = readCoordinator({ git: run, herdr: true, includeInstalled: true });
+          document.board.coordinator = { runtime: coordinator.runtime, installed: coordinatorRuntimesOf(coordinator, coordinator.installed) };
         } catch (error) {
           document.board.coordinator = { unread: /** @type {Error} */ (error).message };
         }

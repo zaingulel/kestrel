@@ -122,7 +122,8 @@ refuses a state folder outside the profile.
 
 Ask the running coordinator, for example, “Start card N in Codex” or “Start card N in Claude Code.” It uses `node
 scripts/coordinator.mjs start <N> --login <login> [--runtime <claude|codex>] [--model <model> --effort <effort>]` and
-opens the job in the same project's `job N` tab. Without a choice, a fresh job uses the live coordinator's runtime. A
+opens the job in the same project's `job N` tab. Without a choice, a fresh job uses the live coordinator's runtime, except under an Antigravity coordinator, where it
+runs Claude Code, or Codex where Claude Code is not installed. A
 retained job keeps its recorded runtime and refuses a conflicting `--runtime`. Ask it to start a card on a named model and
 effort, such as “Start card N on Fable at medium” or “Start card N in Codex on gpt-6.1-terra at high,” and it starts the
 job requesting them and records the request in the job's Herdr labels; Claude Code lowers an effort the model does not
@@ -132,7 +133,7 @@ completion.
 In Herdr, open Fabraik Queue's **Decisions** view. The project's tile shows its saved default. Under **Choose for
 this session**, pick an installed runtime once. Close an open Coordinator before choosing again. To change the
 default, set `coordinator.runtime` in `.agents/factory-settings.json` on `main` to `claude` or `codex` from the
-project's installed runtimes. The login opener uses the saved default without a prompt.
+project's installed runtimes, or to `antigravity`. The login opener uses the saved default without a prompt.
 
 On Windows, [references/windows.md](references/windows.md) says how the coordinator comes back at each logon, in place of the unit below. To bring the coordinator back at each login, save a per-project user unit as
 `~/.config/systemd/user/<project>-coordinator.service`, with full paths to `herdr-app` and `node`:

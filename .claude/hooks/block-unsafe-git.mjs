@@ -1,23 +1,18 @@
 #!/usr/bin/env node
 // PreToolUse(Bash) guard: apply Git refusals, then grant cleanup-specific permission only
 // from this installed root. The classifier documents the accident-catcher's wider limits.
-// The run's mark reaches the publishing rule here: PRE_APPROVED_RUN_SESSION=<run start> admits only the delivery forms of its own card,
-// claimed by its GitHub account since the run start, while fetched-main waitForOwner is on-screen or when-needed,
-// for a push while no own pull request from its branch is ready or queued and, for a ready or merge,
-// while no wait reason holds for HEAD or the published body and its card does not carry show-me-first.
-// Under PRE_APPROVED_RUN_SESSION an unreadable call is refused, not passed. PRE_APPROVED_RUN_CARD, which the coordinator sets on each job session it starts, binds that session to
-// the one card it names. FABRAIK_COORDINATED_JOB=1, which a Herdr coordinator sets on the job it starts, makes the
-// guard take the Herdr exact path, where no comment or note ever admits a held head, and makes every publish and
-// merge watch first verify the job's workflow version, FABRAIK_WORKFLOW_ROOT, whole.
+// The run's mark reaches the publishing rule here: under PRE_APPROVED_RUN_SESSION a session publishes in its own
+// checkout and origin, pushes only its own branch, and readies or merges nothing while its card carries show-me-first;
+// an unreadable call is refused, not passed. PRE_APPROVED_RUN_CARD, which the coordinator sets on each job session it
+// starts, binds that session to the one card it names. FABRAIK_COORDINATED_JOB=1, which a Herdr coordinator sets on the
+// job it starts, makes the guard take the Herdr path, which also needs the head its review named.
 // A session the desktop app started in its sidebar has no such environment, so with no mark in the
 // environment the first is read as a whole line of the first message of the transcript the payload
 // names. In the desktop app a first message that cannot be read refuses every publish.
-import { realpathSync, statSync } from "node:fs";
-import { join } from "node:path";
 import { blockReason, cleanupPermission } from "../../scripts/lib/unsafe-git.mjs";
-import { checkoutContext } from "../../scripts/lib/checkout-context.mjs";
+import { checkoutContext, cleanupTrust } from "../../scripts/lib/checkout-context.mjs";
 import { fileRunMarks } from "../../scripts/lib/run-marks.mjs";
-import { verifyJobPin, workflowRoots } from "../../scripts/lib/workflow-pin.mjs";
+import { workflowRoots } from "../../scripts/lib/workflow-pin.mjs";
 
 const installedRoot = workflowRoots(import.meta.url).operating;
 
@@ -48,17 +43,6 @@ function sessionMarks(payload) {
 function publishingSession(marks) {
   if (marks.preApprovedStart !== undefined) return "a pre-approved run session";
   return marks.unreadable ? "a desktop app session whose run mark cannot be read" : null;
-}
-
-// Only a pre-approved session needs the tracker, so only it loads the board configuration.
-async function preApprovedOptions(start, boundCard, coordinated, verifyPin) {
-  if (start === undefined) return null;
-  try {
-    const { TRACKER } = /** @type {{ TRACKER?: string }} */ (await import("../../scripts/lib/board-config.mjs"));
-    return { start, tracker: TRACKER ?? "github", boundCard, coordinated, verifyJobPin: verifyPin };
-  } catch {
-    return refusePublishing("a pre-approved run session", "publishes nothing: the board configuration could not be loaded to name this repository's tracker");
-  }
 }
 
 let raw = "";
@@ -94,8 +78,7 @@ process.stdin.on("end", async () => {
     console.error(`block-unsafe-git: ${unresolved.slice(0, 400)}; the integration-checkout rule is NOT applied to this call.`);
   }
   const reason = blockReason(cmd, checkout, {
-    preApproved: await preApprovedOptions(marks.preApprovedStart, marks.boundCard, marks.coordinated === true,
-      environmentMarks.coordinated ? ({ drift }) => verifyJobPin({ env: process.env, cwd: sessionCwd, drift }) : undefined),
+    preApproved: marks.preApprovedStart === undefined ? null : { boundCard: marks.boundCard, coordinated: marks.coordinated === true },
     runMarkUnreadable: marks.unreadable ?? "",
   });
   if (reason) {
@@ -103,23 +86,7 @@ process.stdin.on("end", async () => {
     process.exit(2);
   }
   if (cleanupPermission(cmd, false) === "deny") {
-    let trusted = false;
-    let cause = "payload cwd is missing or is not a string";
-    try {
-      if (hasCwd) {
-        const root = realpathSync(installedRoot);
-        const cwd = realpathSync(payload.cwd);
-        const processCwd = realpathSync(process.cwd());
-        const context = checkoutContext(root);
-        const helper = join(root, "scripts/closeout-cleanup.mjs");
-        if (cwd !== root || processCwd !== root) cause = "payload and process cwd must both be the installed root";
-        else if (!context.checkout?.isRootCheckout(root)) cause = "Git cannot identify the installed root as a main working tree";
-        else if (realpathSync(helper) !== helper || !statSync(helper).isFile()) cause = "cleanup helper is redirected or is not a file";
-        else trusted = true;
-      }
-    } catch {
-      cause = "installed root, cwd or cleanup helper could not be resolved";
-    }
+    const { trusted, cause } = cleanupTrust(installedRoot, payload.cwd, process.cwd());
     const permission = cleanupPermission(cmd, trusted);
     if (permission === "deny") {
       console.error(`Blocked: cleanup requires the current trusted root ${installedRoot}: ${cause}. Run a current verified helper from that root, or, if the root is not current, invoke the current verified helper by absolute path under ordinary runtime review.`);

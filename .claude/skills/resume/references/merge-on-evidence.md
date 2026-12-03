@@ -54,7 +54,7 @@ marker cannot be read is not judged clear.
 **A Herdr job.** A coordinated Herdr job on either runtime merges a card taken from `Ready` with no owner question,
 including after a repair. Only `check` (a failed or missing required check), `screenshot` and `show-me-first` hold it:
 `waitForOwner`, the review tier (`sign-off` included), `hard-to-undo`, `beyond-card` and `on-screen` hold nothing.
-`node scripts/board.mjs --waits <card> --herdr` prints that verdict, and the guard reads the same three at the job's
+`node scripts/board.mjs --waits <card> --herdr` prints that verdict, and the guard reads the marker at the job's
 ready and at its pinned merge. The marker waits for one yes, which is the owner removing the label, himself or
 through the Herdr coordinator on his own message, and that yes carries through every later repair; no note, comment or
 menu answer is an approval, as [A Herdr job](owner-answer.md#a-herdr-job) says. The route is
@@ -65,7 +65,8 @@ merge report and the queue say where only a merge's route decides: a Herdr job m
 **The `check` contract.** A valid review line is one line in the base or the add-on form the Review section of
 [the pull request template](../../../../.github/pull_request_template.md) defines, with `rounds` at least 1 and counts
 with no leading zeros. It is settled when `raised` equals `fixed` plus `dismissed` plus `deferred` and `deferred` is 0,
-so a true finding left unfixed waits; the add-on's counts must also nest as the template says, or the work waits.
+so a true finding left unfixed waits, except an upstream finding as **Repair** under "6. Verify and review" defines
+it, which no count includes; the add-on's counts must also nest as the template says, or the work waits.
 A declaration of how the review ran holds `check` except for a valid
 [Codex primary fallback](review-routes.md#codex-primary-fallback). For the `code` tier, the saved declaration suffices
 for the review part of `check` before publication. When judging an open pull request, a fallback in either copy
@@ -75,10 +76,7 @@ fallback declaration holds `check`.
 For the `sign-off` fallback, the board judgement and owner queue use the saved write-up, the job worktree's
 current `HEAD` and validated fetched `main` settings. Those settings determine which form applies. Use the
 [owner-skip form](review-routes.md#sign-off-fallback-with-an-owner-skip) with the add-on enabled and the
-[six-field form](review-routes.md#sign-off-fallback-with-the-add-on-off) with the add-on off. At ready and merge, both the
-ordinary and pinned pull request routes require matching visible declarations and the full current reviewed commit
-in both copies. With the add-on off, the visible six-field review line must also match. The guard refuses unreadable
-encoding in otherwise qualifying evidence. A missing, stale, malformed or mismatched claim holds delivery. The
+[six-field form](review-routes.md#sign-off-fallback-with-the-add-on-off) with the add-on off. Before ready and merge, the judgement requires matching visible declarations and the full current reviewed commit in both copies. With the add-on off, the visible six-field review line must also match. A missing, stale, malformed or mismatched claim holds delivery. The
 exception clears only the reviewer part of `check` on the pull request route. Direct squash delivery keeps the
 ordinary `check` hold, and all independent holds still apply.
 
@@ -98,15 +96,9 @@ card's marker, and no pull request. It prints `merges <card>` where nothing hold
 held reasons in that order and, at `always`, the line `every card waits for you: waitForOwner is always`, joined by a
 semicolon and a space. It exits 0 for a judgement, 1 with its usage for a rejected argument, and 2 for a level,
 write-up or board it cannot read, or a card the board does not hold, naming it on stderr as `unreadable <card>:
-<cause>`. It is the judgement the git guard makes of a pre-approved run session's `gh pr ready` and `gh pr merge`, which
-the guard also makes of the pull request's published body, refusing while either holds a reason, while the pull
-request's head is not `HEAD` or while its body lacks a screenshot's image. The guard reads the marker from the card's
-labels at each of them and refuses when it cannot read all of them; at `on-screen` it refuses work on screen when
-either the write-up or the published body does not say "no visual change". A held reason stops a pre-approved run's card session for good: the guard admits no merge
-on any card record, so the owner answers in the run session, which shows and delivers the work as **Batch review** under
-"7. Push authorisation" says. The guard also refuses a pre-approved run session's push while its pull request is ready or has a merge
-queued, and publishes a run's card only when the card's newest claim was made during that run by the GitHub account the
-session publishes as.
+<cause>`. The session runs it; the git guard does not. A held reason stops a pre-approved run's card session for good: no
+card record clears it, so the owner answers in the run session, which shows and delivers the work as **Batch review**
+under "7. Push authorisation" says.
 
 **At push.** Once the review folder is saved at `HEAD` as Saved write-up says, run the judgement.
 
@@ -136,5 +128,32 @@ direct start, the owner holds delivery by marking it
 not read, so the owner stops that merge with the Disable auto-merge button on the pull request page. A held card with
 no visual change shows `no visual change` in place of a screenshot, as its decision card already does.
 
-**What the guard checks.** For a run session the evidence is a write-up the session declares itself: the guard checks
-that it holds no wait reason, and only the fresh review and the published body show that the write-up is true.
+**What the guard checks.** At a run session's `gh pr ready` and `gh pr merge` the guard reads only the card's
+`show-me-first` marker, refusing while the card carries it or its labels cannot be read. For a Herdr job it also
+refuses unless the pull request's head is `HEAD` and the saved write-up and the published body each name `HEAD` on
+their one `Reviewed commit:` line. It reads no wait reason: the session judges those, and only the fresh review and
+the published body show that the write-up is true.
+
+## Baselined checks
+
+A local check that already fails on `main` may compare itself with a baseline file its repository commits, through
+the tool's own baseline or suppression feature or a small wrapper the repository owns. The repository's testing
+strategy declares each such check on one line, `Baseline: <command> reads <path>`, with the path relative to the
+repository root. Every Git command here, base selection included, runs with `GIT_NO_REPLACE_OBJECTS=1`, so a
+replacement ref cannot stand in for a commit or its contents. The job's base is the commit `git merge-base HEAD <main>` prints, where `<main>` is the commit
+`git rev-parse --verify --quiet refs/remotes/origin/main^{commit}` prints after a fetch. The declaration and the
+baseline count only as they stand at that base, never in the working copy, so a job's edit, repoint or removal of
+either decides nothing until it merges, and a job that adds a diagnostic to the baseline fails its own check. The
+comparison requires `git ls-tree --full-tree --format='%(objectmode)' <base> -- <path>` to print `100644` or
+`100755`, so a link or a folder is refused, and takes the bytes from `git show <base>:<path>`. The command exits 0
+only when the underlying checker completed with a valid result by its own exit and output contract and found no
+diagnostic beyond that baseline, each occurrence counted on its own. It exits non-zero on any new diagnostic, on a
+checker that fails to start, crashes or gives output it cannot read, and on a baseline that is missing, not a
+regular file or cannot be read. Before the plan, the job reads the declarations from the testing strategy at the
+base with `git show` and runs the same `git ls-tree` at the base for each declared path. Anything but `100644` or
+`100755` stops the job, because the check would otherwise fail at delivery for a reason the job did not cause: the
+session tells the owner which declared baseline failed and what the command printed. At delivery every check declared at the base runs, whether or not the job's copy still declares it, as an ordinary
+convergence check: its receipt's exit code puts it on `Passed:` or `Failed:`, and Receipt reuse
+in [deliver.md](deliver.md) decides when it runs again. A `Passed:` entry for it names its baseline path in the
+repository, never a local log. A failing check with no declaration at the base stays on `Failed:`. A required check
+keeps its authority whatever a baseline holds.

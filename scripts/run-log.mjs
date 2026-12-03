@@ -46,11 +46,20 @@
 // Importing the module runs nothing: `main` returns `{ exitCode, signal }`, and only the command line exits or
 // re-raises the signal, so a caller in the same process is never killed. A signal Node ignores, such as SIGPIPE,
 // survives the re-raise, so the command line then exits with 128 plus the signal number instead.
+// A plain `node --test` command (Node named `node`, `node.exe` on Windows, or this Node's own path, then `--test`, and no
+// reporter of its own on the command line or in NODE_OPTIONS) also gets this module as a second reporter, writing one
+// outcome report into the run folder. After the run, `tests=` before scope records `unread`, or a backticked JSON object
+// of the totals and each test that did not pass as `[file, name, nesting, outcome]`, percent-encoded with no backslash,
+// whitespace or brace so no handoff scan can match inside it and a paste cannot decode it. An injected run whose report
+// fails a read or consistency check, or that ended without an exit code, reads `unread` with one stderr line; its exit
+// result is unchanged. Each failure's code and first message line go only to an indented `  reasons:` line after the
+// receipt, written only into a single-link regular log inside the checkout's own real worklog folder; otherwise the
+// receipt is written alone.
 
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { appendFileSync, closeSync, constants as fsConstants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { constants, tmpdir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { basename, delimiter, dirname, join, relative, resolve, sep, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { processesUsing, runFolderPrefix, stopProcesses } from './lib/run-folder.mjs';
 
@@ -122,17 +131,100 @@ function worklogLocation(run, cwd) {
   return { logFile: join(root || cwd, '.claude', 'worklog', worklogFileName(branch)), root };
 }
 
+const MAX_REPORT_BYTES = 1048576;
+const REPORT_NAME = 'run-log-tests.json';
+const OUTCOME_COUNTS = ['pass', 'skip', 'todo', 'cancelled', 'fail', 'nested'];
+const ROW_OUTCOMES = ['skip', 'todo', 'cancelled', 'fail', 'unloaded'];
+
+// The `node --test` reporter run-log injects: sums test:pass and test:fail events into one JSON line, `{"broken":true}`
+// for an event it cannot read or a report that would pass MAX_REPORT_BYTES. It writes that line itself, new and
+// exclusive, to the path its own URL's `report` query names and yields nothing, so a report that cannot be written
+// leaves the run's output and exit result alone.
+// eslint-disable-next-line require-yield -- Node requires a generator reporter; this one writes its own report file
+export default async function* testOutcomes(source) {
+  /** @type {{ pass: number, skip: number, todo: number, cancelled: number, fail: number, nested: number, notPassed: unknown[][] } | null} */
+  let summary = { pass: 0, skip: 0, todo: 0, cancelled: 0, fail: 0, nested: 0, notPassed: [] };
+  // Charged up front for the largest envelope, so the final line never passes the cap.
+  let budget = MAX_REPORT_BYTES - 1 - Buffer.byteLength(JSON.stringify({ ...Object.fromEntries(OUTCOME_COUNTS.map((key) => [key, Number.MAX_SAFE_INTEGER])), notPassed: [] }));
+  for await (const event of source) {
+    if (!summary) continue;
+    try {
+      if (event.type !== 'test:pass' && event.type !== 'test:fail') continue;
+      const { data } = event;
+      const { name, nesting, file } = data;
+      if (typeof name !== 'string' || typeof file !== 'string' || !Number.isSafeInteger(nesting) || nesting < 0) throw new Error('unreadable event');
+      const error = event.type === 'test:fail' ? data.details.error : undefined;
+      let outcome = 'fail';
+      if (data.skip !== undefined) outcome = 'skip';
+      else if (data.todo !== undefined) outcome = 'todo';
+      else if (event.type === 'test:pass') outcome = 'pass';
+      else if (['cancelledByParent', 'testAborted', 'testTimeoutFailure'].includes(error?.failureType)) outcome = 'cancelled';
+      // A file that failed to load: its wrapper carries the child's own exit code and no entry file.
+      else if (nesting === 0 && typeof error?.exitCode === 'number' && Object.hasOwn(error, 'exitCode') && !Object.hasOwn(data, 'entryFile')) outcome = 'unloaded';
+      if (nesting > 0) summary.nested += 1;
+      summary[outcome === 'unloaded' ? 'fail' : outcome] += 1;
+      if (outcome === 'pass') continue;
+      const cause = error?.cause;
+      const code = typeof cause?.code === 'string' ? cause.code : error?.code ?? '';
+      const text = typeof cause?.message === 'string' ? cause.message : error?.message ?? '';
+      if (typeof code !== 'string') throw new Error('unreadable code');
+      const firstLine = text.split(/\r?\n/)[0];
+      const message = firstLine.length > 160 ? `${firstLine.slice(0, 160)}...` : firstLine;
+      const row = [file, outcome === 'unloaded' ? file : name, nesting, outcome, code, message];
+      // Raw bytes first, so an oversized row is never serialised.
+      if ([file, row[1], code, message].reduce((sum, value) => sum + Buffer.byteLength(value), 0) > budget) throw new Error('over budget');
+      budget -= Buffer.byteLength(JSON.stringify(row)) + 1;
+      if (budget < 0) throw new Error('over budget');
+      summary.notPassed.push(row);
+    } catch {
+      summary = null;
+    }
+  }
+  try {
+    writeFileSync(new URL(import.meta.url).searchParams.get('report') ?? '', `${summary ? JSON.stringify(summary) : '{"broken":true}'}\n`, { flag: 'wx' });
+  } catch {
+    // An unwritable report reads as unread; the run keeps its own result.
+  }
+}
+
+// Why an outcome summary is not one the reporter could have written, or null when it is: shared by the report, whose
+// rows add the code and message (`columns` 6), and the receipt field (`columns` 4).
+function outcomeSummaryProblem(summary, columns) {
+  if (summary === null || typeof summary !== 'object' || Array.isArray(summary)) return 'the outcomes are not an object';
+  const keys = Object.keys(summary);
+  if (keys.length !== OUTCOME_COUNTS.length + 1 || ![...OUTCOME_COUNTS, 'notPassed'].every((key) => keys.includes(key))) return 'the outcomes do not have exactly the expected keys';
+  if (!OUTCOME_COUNTS.every((key) => Number.isSafeInteger(summary[key]) && summary[key] >= 0)) return 'an outcome count is not a non-negative integer';
+  const rows = summary.notPassed;
+  if (!Array.isArray(rows) || !rows.every((row) => Array.isArray(row) && row.length === columns && typeof row[0] === 'string' &&
+      typeof row[1] === 'string' && Number.isSafeInteger(row[2]) && row[2] >= 0 && ROW_OUTCOMES.includes(row[3]) &&
+      row.slice(4).every((value) => typeof value === 'string'))) return 'an outcome row has the wrong shape';
+  if (rows.some(([, , nesting, outcome]) => outcome === 'unloaded' && nesting > 0)) return 'an unloaded row is nested';
+  const rowsOf = (outcome) => rows.filter((row) => row[3] === outcome).length;
+  if (['skip', 'todo', 'cancelled'].some((outcome) => summary[outcome] !== rowsOf(outcome)) ||
+      summary.fail !== rowsOf('fail') + rowsOf('unloaded')) return 'an outcome count disagrees with its rows';
+  const nestedRows = rows.filter((row) => row[2] > 0).length;
+  if (summary.nested < nestedRows || summary.nested > nestedRows + summary.pass) return 'the nested count disagrees with the rows and passes';
+  return null;
+}
+
 // A receipt line's decoded fields, or null when it is not a whole valid receipt of this writer. The command is decoded
 // from the writer's final fixed fields, so permitted label delimiters cannot supply it; the label is what lies before them.
+// `tests` is null for a receipt without the field, `"unread"`, or the decoded outcomes.
 export function parseReceipt(line) {
-  const receipt = /^- \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z \| (.*) \| `([^`]*)` \| (exit -?\d+|spawn failed \([^)]*\)|killed by [A-Z0-9]+) \| completed=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z) \| elapsedMs=([0-9]+(?:\.[0-9]+)?(?:e[+-]?\d+)?) \| rerunReason=`([^`]*)` \| (?:temp=[A-Za-z0-9_-]+ \| )?scope=root \| head=(\S+) tree=(\S+) diff=(\S+)$/.exec(line);
+  const receipt = /^- \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z \| (.*) \| `([^`]*)` \| (exit -?\d+|spawn failed \([^)]*\)|killed by [A-Z0-9]+) \| completed=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z) \| elapsedMs=([0-9]+(?:\.[0-9]+)?(?:e[+-]?\d+)?) \| rerunReason=`([^`]*)` \| (?:temp=[A-Za-z0-9_-]+ \| )?(?:tests=(unread|`[A-Za-z0-9\-_.!~*'()":,[\]%]*`) \| )?scope=root \| head=(\S+) tree=(\S+) diff=(\S+)$/.exec(line);
   if (!receipt) return null;
   try {
     const command = JSON.parse(receipt[2]);
     const reason = JSON.parse(receipt[6]);
     if (!Array.isArray(command) || !command.every((arg) => typeof arg === 'string') ||
         !(reason === null || typeof reason === 'string') || !Number.isFinite(Number(receipt[5]))) return null;
-    return { label: receipt[1], command, outcome: receipt[3], completed: receipt[4], head: receipt[7], tree: receipt[8], diff: receipt[9] };
+    let tests = receipt[7] ?? null;
+    if (tests?.startsWith('`')) {
+      if (Buffer.byteLength(tests) > 8192) return null;
+      tests = JSON.parse(decodeURIComponent(tests.slice(1, -1)));
+      if (outcomeSummaryProblem(tests, 4)) return null;
+    }
+    return { label: receipt[1], command, outcome: receipt[3], completed: receipt[4], tests, head: receipt[8], tree: receipt[9], diff: receipt[10] };
   } catch {
     return null;
   }
@@ -223,15 +315,16 @@ function runFolderEnv(env, folder, strict) {
 const LEFTOVERS_SHOWN = 20;
 
 // Stops the processes still carrying `folder`, then removes it. Returns the receipt state and, when anything was
-// left or kept, what to name.
-function clearRunFolder(folder, platform) {
+// left or kept, what to name. `owned`, the verified outcome report, is not a leftover while it is still that
+// single-link regular file.
+function clearRunFolder(folder, platform, owned) {
   const scan = () => processesUsing(folder, { platform });
   const carriers = scan();
   const unchecked = carriers === 'unchecked';
   const { stopped, survivors } = unchecked || !carriers.length ? { stopped: [], survivors: [] } : stopProcesses(carriers, { processesUsing: scan });
   let names = [];
   try {
-    names = readdirSync(folder);
+    names = readdirSync(folder).filter((name) => name !== owned?.name || !sameFile(lstatSync(join(folder, name)), owned));
     if (survivors.length) return { state: 'failed-RUNNING', names, survivors };
     rmSync(folder, { recursive: true, force: true });
   } catch (error) {
@@ -239,6 +332,41 @@ function clearRunFolder(folder, platform) {
   }
   const state = `${names.length ? `cleared-${names.length}` : 'empty'}${stopped.length ? `-stopped-${stopped.length}` : ''}${unchecked ? '-unchecked' : ''}`;
   return { state, names, survivors };
+}
+
+// Whether a `node --test` command already chooses its own reporter or runs its tests in this process (isolation
+// `none`), by a whole command argument or whole NODE_OPTIONS token, with `_` read as `-`. NODE_OPTIONS is split as Node
+// does: only a literal space outside double quotes ends a token, a double quote opens or closes a quoted span and is
+// dropped, inside quotes a backslash makes the next character literal, and a token begins only when a character is
+// appended, so an empty quoted pair adds none.
+function splitNodeOptions(nodeOptions) {
+  const tokens = [];
+  let token = '';
+  let quoted = false;
+  for (let index = 0; index < nodeOptions.length; index++) {
+    const character = nodeOptions[index];
+    if (quoted && character === '\\' && index + 1 < nodeOptions.length) {
+      token += nodeOptions[++index];
+    } else if (character === '"') {
+      quoted = !quoted;
+    } else if (!quoted && character === ' ') {
+      if (token) tokens.push(token);
+      token = '';
+    } else {
+      token += character;
+    }
+  }
+  if (token) tokens.push(token);
+  return tokens;
+}
+
+function choosesOwnReporting(command, nodeOptions) {
+  return [command, splitNodeOptions(nodeOptions)].some((words) => {
+    const tokens = words.map((word) => word.replaceAll('_', '-'));
+    return tokens.some((token, index) => token.startsWith('--test-reporter') ||
+      ['--test-isolation=none', '--experimental-test-isolation=none'].includes(token) ||
+      (['--test-isolation', '--experimental-test-isolation'].includes(token) && tokens[index + 1] === 'none'));
+  });
 }
 
 // Everything before the command starts: arguments, receipt location, the snapshot before, the run folder and the
@@ -318,7 +446,16 @@ function prepare(args = process.argv.slice(2), dependencies = {}) {
     return { finished: { exitCode: 128 + constants.signals[interrupt], signal: interrupt } };
   }
   const commandEnv = folder ? runFolderEnv(env, folder, tempMode === 'strict') : env;
-  return { run, env, platform, now, hrtime, output, label, command, rerunReason, tempMode, logFile, scope, file, fileArgs, before, folder, unavailable, commandEnv };
+  let reportFolder;
+  const nodeName = platform === 'win32' ? /^node(\.exe)?$/i.test(win32.basename(command[0])) : basename(command[0]) === 'node';
+  if (folder && (nodeName || command[0] === process.execPath) && command[1] === '--test' &&
+      !choosesOwnReporting(command, env.NODE_OPTIONS ?? '')) {
+    const { dev, ino } = lstatSync(folder);
+    reportFolder = { path: folder, dev, ino };
+    fileArgs.unshift('--test-reporter=spec', '--test-reporter-destination=stdout', `--test-reporter=${import.meta.url}?report=${encodeURIComponent(join(folder, REPORT_NAME))}`,
+      '--test-reporter-destination=stdout');
+  }
+  return { run, env, cwd, platform, now, hrtime, output, label, command, rerunReason, tempMode, logFile, scope, file, fileArgs, before, folder, reportFolder, unavailable, commandEnv };
 }
 
 // Removes the run folder `prepare` made, if any; writes nothing.
@@ -326,15 +463,117 @@ function abandon({ folder }) {
   if (folder) rmSync(folder, { recursive: true, force: true });
 }
 
+const sameFile = (stats, { dev, ino }) => stats.isFile() && stats.nlink === 1 && stats.dev === dev && stats.ino === ino;
+
+// The outcome report in the run folder `prepare` recorded: `{ owned, content }` when the folder is still that real
+// directory and the report a single-link regular file within MAX_REPORT_BYTES, opened as the entry checked, else
+// `{ cause }`. Built-ins only: run-log's local import closure is pinned by the toolkit copy list and its fixtures.
+function readReport({ path: folder, dev, ino }) {
+  const sameFolder = () => {
+    const stats = lstatSync(folder);
+    return stats.isDirectory() && stats.dev === dev && stats.ino === ino;
+  };
+  const report = join(folder, REPORT_NAME);
+  try {
+    if (!sameFolder()) return { cause: 'the run folder was replaced' };
+    const named = lstatSync(report);
+    if (!named.isFile() || named.nlink !== 1) return { cause: 'the report is not a single-link regular file' };
+    if (named.size > MAX_REPORT_BYTES) return { cause: `the report is over ${MAX_REPORT_BYTES} bytes` };
+    const fd = openSync(report, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+    let content;
+    try {
+      const opened = fstatSync(fd);
+      if (!sameFile(opened, named) || opened.size > MAX_REPORT_BYTES) return { cause: 'the report changed as it was opened' };
+      const buffer = Buffer.alloc(opened.size + 1);
+      const length = readSync(fd, buffer, 0, buffer.length, 0);
+      if (length !== opened.size) return { cause: 'the report changed as it was read' };
+      content = buffer.toString('utf8', 0, length);
+    } finally {
+      closeSync(fd);
+    }
+    if (!sameFolder()) return { cause: 'the run folder was replaced' };
+    return { owned: { name: REPORT_NAME, dev: named.dev, ino: named.ino }, content };
+  } catch (error) {
+    return { cause: `the report could not be read (${/** @type {NodeJS.ErrnoException} */ (error)?.code ?? /** @type {Error} */ (error)?.message})` };
+  }
+}
+
+// Percent-encoded JSON with `" , : [ ]` kept readable: no backslash, whitespace or brace to scan or decode on paste.
+const encodeTestsField = (summary) => encodeURIComponent(JSON.stringify(summary)).replace(/%(22|2C|3A|5B|5D)/g, (sequence) => decodeURIComponent(sequence));
+
+// The `tests=` value and the reasons to write for a read report, or `{ cause }` when the outcomes stay unread.
+function recordedOutcomes(read, result, cwd) {
+  if (result.error || result.status === null) return { cause: 'the command ended without an exit code' };
+  if (read.cause) return read;
+  let summary;
+  try {
+    summary = JSON.parse(read.content);
+  } catch {
+    return { cause: 'the report is not JSON' };
+  }
+  if (summary?.broken === true) return { cause: 'the reporter could not summarise the run' };
+  const problem = outcomeSummaryProblem(summary, 6);
+  if (problem) return { cause: problem };
+  const written = (file) => relative(cwd, resolve(cwd, file)).split(sep).join('/');
+  const notPassed = summary.notPassed.map(([file, name, nesting, outcome]) => [written(file), outcome === 'unloaded' ? written(file) : name, nesting, outcome]);
+  const field = `\`${encodeTestsField({ ...Object.fromEntries(OUTCOME_COUNTS.map((key) => [key, summary[key]])), notPassed })}\``;
+  if (Buffer.byteLength(field) > 8192) return { cause: 'the recorded outcomes are over 8192 bytes' };
+  return { field, reasons: notPassed.length ? summary.notPassed.map((row) => row.slice(4)) : null };
+}
+
+// Appends `text` to the log, writing every byte, only into a single-link regular log inside the checkout's own real worklog
+// folder, each checked before and after the open; throws otherwise, an error after any byte was written marked `partial`.
+function appendContained(logFile, text) {
+  const worklog = dirname(logFile);
+  const claude = dirname(worklog);
+  const realDirectory = (path) => {
+    const stats = lstatSync(path);
+    if (!stats.isDirectory()) throw new Error(`${path} is not a real directory`);
+    return stats;
+  };
+  realDirectory(claude);
+  const folder = realDirectory(worklog);
+  if (realpathSync(worklog) !== join(realpathSync(dirname(claude)), '.claude', 'worklog')) throw new Error(`${worklog} is outside the checkout`);
+  const named = lstatSync(logFile, { throwIfNoEntry: false });
+  if (named && (!named.isFile() || named.nlink !== 1)) throw new Error(`${logFile} is not a single-link regular file`);
+  const { O_WRONLY, O_APPEND, O_CREAT, O_EXCL, O_NOFOLLOW } = fsConstants;
+  const fd = openSync(logFile, named ? O_WRONLY | O_APPEND | (O_NOFOLLOW ?? 0) : O_WRONLY | O_APPEND | O_CREAT | O_EXCL);
+  let written = 0;
+  try {
+    const opened = fstatSync(fd);
+    if (!sameFile(opened, named ?? opened) || !sameFile(lstatSync(logFile), opened)) throw new Error(`${logFile} changed as it was opened`);
+    realDirectory(claude);
+    const after = realDirectory(worklog);
+    if (after.dev !== folder.dev || after.ino !== folder.ino) throw new Error(`${worklog} was replaced`);
+    const bytes = Buffer.from(text);
+    try {
+      while (written < bytes.length) written += writeSync(fd, bytes, written);
+    } catch (error) {
+      if (written) /** @type {Error & { partial?: boolean }} */ (error).partial = true;
+      throw error;
+    }
+  } catch (error) {
+    try { closeSync(fd); } catch { /* the error already thrown stands */ }
+    throw error;
+  }
+  try {
+    closeSync(fd);
+  } catch (error) {
+    if (written) /** @type {Error & { partial?: boolean }} */ (error).partial = true;
+    throw error;
+  }
+}
+
 // Runs the command, clears its run folder and appends the receipt; returns `{ exitCode, signal }`.
 function launch(prepared) {
-  const { run, env, platform, now, hrtime, output, label, command, rerunReason, tempMode, logFile, scope, file, fileArgs, before, folder, unavailable, commandEnv } = prepared;
+  const { run, env, cwd, platform, now, hrtime, output, label, command, rerunReason, tempMode, logFile, scope, file, fileArgs, before, folder, reportFolder, unavailable, commandEnv } = prepared;
   const started = now().toISOString();
   const startedTick = hrtime();
   const result = run(file, fileArgs, { stdio: 'inherit', shell: false, env: commandEnv });
   const elapsedMs = Number(hrtime() - startedTick) / 1e6;
   const completed = now().toISOString();
-  const cleared = folder ? clearRunFolder(folder, platform) : { state: /** @type {string} */ (unavailable), names: [], survivors: [] };
+  const read = reportFolder && readReport(reportFolder);
+  const cleared = folder ? clearRunFolder(folder, platform, read?.owned) : { state: /** @type {string} */ (unavailable), names: [], survivors: [] };
   let outcome;
   let exitCode;
   let signal;
@@ -359,13 +598,25 @@ function launch(prepared) {
       outcome = 'exit 1';
     }
   }
+  const outcomes = read ? recordedOutcomes(read, result, cwd) : {};
+  if (outcomes.cause) output.error(`run-log: test outcomes unread: ${outcomes.cause}`);
   const state = renderState(before, snapshot(run, env));
   const recordedCommand = escapeReceiptField(command);
   const recordedReason = escapeReceiptField(rerunReason);
-  const line = `- ${started} | ${label} | \`${recordedCommand}\` | ${outcome} | completed=${completed} | elapsedMs=${elapsedMs} | rerunReason=\`${recordedReason}\` | temp=${cleared.state} | scope=${scope} | ${state}`;
+  const line = `- ${started} | ${label} | \`${recordedCommand}\` | ${outcome} | completed=${completed} | elapsedMs=${elapsedMs} | rerunReason=\`${recordedReason}\` | temp=${cleared.state} | tests=${outcomes.field ?? 'unread'} | scope=${scope} | ${state}`;
   try {
     mkdirSync(dirname(logFile), { recursive: true });
-    appendFileSync(logFile, `${line}\n`);
+    if (outcomes.reasons) {
+      try {
+        const gitEnv = Object.fromEntries(Object.entries(commandEnv).filter(([key]) => key.toUpperCase() !== 'GIT_INDEX_FILE'));
+        if (run('git', ['check-ignore', '--', logFile], { encoding: 'utf8', env: gitEnv })?.status !== 0) throw new Error('the log is not a Git-ignored file');
+        appendContained(logFile, `${line}\n  reasons: \`${escapeReceiptField(outcomes.reasons)}\`\n`);
+      } catch (refusal) {
+        if (/** @type {{ partial?: boolean }} */ (refusal)?.partial) throw refusal;
+        output.error(`run-log: reasons line not written (${/** @type {NodeJS.ErrnoException} */ (refusal)?.code ?? /** @type {Error} */ (refusal)?.message})`);
+        appendFileSync(logFile, `${line}\n`);
+      }
+    } else appendFileSync(logFile, `${line}\n`);
     output.log(line);
   } catch (error) {
     output.error(`run-log: could not write receipt (${/** @type {NodeJS.ErrnoException} */ (error)?.code ?? /** @type {NodeJS.ErrnoException} */ (error)?.message ?? error})`);

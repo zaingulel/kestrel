@@ -8,8 +8,7 @@ This file is part of the `resume` skill: a section number or quoted heading in i
 **Batch review.** The owner's own message asking to see what is waiting starts this, in a session at the repository
 root, the run session included, never a card session; on Claude Code, so does a job whose named session still runs
 reporting `Awaiting push` to the coordinator that started it or took it over from the owner, for that job alone. Neither
-approves anything. The hook check under "Before intake" must show the guard's refusal; any other result refuses
-delivery.
+approves anything.
 
 1. **Read.** Read the waiting jobs with `node scripts/board.mjs --status="Awaiting push"`: the first line it prints
    gives their number. No such line is a stop, because they could not be counted, whatever the exit status says; a read

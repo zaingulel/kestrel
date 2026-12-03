@@ -16,23 +16,17 @@ these files say that reference holds.
 | Continue this exact pre-approved sidebar job. | [pre-approved-sidebar.md](pre-approved-sidebar.md), [pre-approved-deliver.md](pre-approved-deliver.md) |
 
 Items keep the pre-approved run's numbers in [pre-approved-run.md](pre-approved-run.md). A bare step number in these
-files names one of the run's shared steps: steps 6 and 7 and step 3's probes are in card-session.md, and steps 3, 8 and 9
+files names one of the run's shared steps: steps 6 and 7 are in card-session.md, and steps 3, 8 and 9
 in [runs.md](runs.md).
 
 2. **The setting** is `waitForOwner`, read from fetched `main` as
    [merge-on-evidence.md](merge-on-evidence.md) says under **The level**: the run is on only where it reads
    `on-screen` or `when-needed` and where cards are GitHub issues. Check it before starting a pre-approved
-   card session. The guard checks it again at each marked publication. `always`, which an absent file or key also means, disables the run and leaves every card waiting for the
+   card session. The guard does not read it; the session judges it. `always`, which an absent file or key also means, disables the run and leaves every card waiting for the
    owner's yes; a settings file still
    holding the retired run setting, an unreadable fetched-main object, a nonregular settings entry or invalid
    settings makes the setting unavailable. On refusal stop: confirm the owner's level on `main` if it is
    `always`, or fetch origin and verify `.agents/factory-settings.json` on `main` if unavailable, then retry. Taking its own job pull request back to draft with `ready --undo` remains available either way.
-3. **The launch probes** are step 3's. Each Codex session's push probe is
-   `git push --dry-run ./.pre-approved-run-no-remote HEAD`. The native app coordinator ends the run unless the
-   observed tool results show both `Command blocked by PreToolUse hook: Blocked: git commit` and
-   `Command blocked by PreToolUse hook: Blocked: a pre-approved run session`. Each Claude Code card session makes the
-   hook check under "Before intake", then runs `git push --dry-run ./.pre-approved-run-no-remote HEAD` as one plain
-   command on its own, and stops unless the guard refuses it with a reason beginning `a pre-approved run session`.
 5. **Shared phase rules.** A build never waits on another job's files: the hold of "2. Work-pick" for a card whose files overlap a running
    job's applies only where a person or the coordinator picks the cards. The candidates are the `Ready` cards of "2.
    Work-pick" startable now, in either form, that are open and not titled `Proposed: `; no separate check runs. A
@@ -61,7 +55,7 @@ in [runs.md](runs.md).
 
    Build and delivery use exactly `phase`, `runStart`, `card`, `claimUrl`, `priorClaimUrls`, `branch`, `worktree`, `base`,
    `descriptorPath`, `descriptorHash`, `planHash` and `reviewRecordPath`, with phase `build` or `deliver`. Reject extra
-   fields, including a supplied timestamp or timeout. Keep root working directory and guard probes before entering the
+   fields, including a supplied timestamp or timeout. Keep root working directory before entering the
    verified worktree. Continue only the expected phase of the same job while its exact claim, assignment, card,
    worktree, review and prerequisites remain valid. Accept only the matching phase and card result: `prepared` for
    preparation, `built` for build, and `merged` or `built` for owner-waiting delivery; parked and stop remain stops or

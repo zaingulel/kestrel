@@ -1,11 +1,13 @@
-// doc-lint-links.mjs — pure detection logic for dead relative Markdown links.
+// doc-lint-links.mjs — pure detection logic for dead relative Markdown links and for
+// #anchor fragments that name no heading below the title of their Markdown target.
 //
 // The sibling backtick path-ref scan (scripts/lib/doc-lint.mjs) only sees
 // `docs/X.md`; a `[text](../docs/X.md)` link carries no backticks, so a moved
 // or deleted target stays silently linked. Resolution is relative to the
 // CONTAINING file, which is why this scan needs its own module rather than
 // another rule inside extractPathRefs. Pure by design: node:path only, no fs —
-// existence stays injectable exactly like checkPathRefs's existsFn.
+// existence and the target's text stay injectable, exactly like checkPathRefs's
+// existsFn.
 
 import path from 'node:path';
 
@@ -27,7 +29,8 @@ const LINK_RE = /!?\[[^\]]*\]\(\s*([^()\s]+)/g;
 // definition carries a target; the `[text][label]` use site names a label.
 const REF_DEF_RE = /^ {0,3}\[[^\]]+\]:\s+(\S+)/;
 
-// Markdown text → [{target, line}] (1-indexed) for every inline or
+// Markdown text → [{target, line}] (1-indexed, plus anchor when the link carries a
+// non-empty #fragment, raw and undecoded) for every inline or
 // reference-definition link target that could name a repo path. Deliberately
 // scans INSIDE fenced code blocks, same rationale as doc-lint.mjs's path-ref
 // scan: a fenced reference to a repo file is load-bearing prose and its rot is
@@ -49,10 +52,12 @@ export function extractMarkdownLinks(markdownText) {
       // `//cdn.example.com/x.md` is protocol-relative, so scheme-less but still
       // not a repo path.
       if (EXTERNAL_RE.test(unwrapped) || unwrapped.startsWith('//') || unwrapped.startsWith('#')) continue;
-      let target = unwrapped.replace(/#.*$/, ''); // strip a trailing #anchor fragment
+      const hash = unwrapped.indexOf('#');
+      const anchor = hash === -1 ? '' : unwrapped.slice(hash + 1);
+      let target = hash === -1 ? unwrapped : unwrapped.slice(0, hash); // strip a trailing #anchor fragment
       target = target.replace(/:\d+$/, ''); // strip a trailing :NNN line suffix
       if (!target) continue;
-      links.push({ target, line: i + 1 });
+      links.push(anchor ? { target, line: i + 1, anchor } : { target, line: i + 1 });
     }
   }
   return links;
@@ -67,13 +72,95 @@ export function resolveLinkTarget(containingRel, target) {
   return resolved;
 }
 
-// containingRel + its text → the dead subset as [{target, resolved, line}].
-// existsFn stays injectable so this module never touches the filesystem.
-export function checkMarkdownLinks(containingRel, markdownText, existsFn) {
-  const dead = [];
-  for (const { target, line } of extractMarkdownLinks(markdownText)) {
-    const resolved = resolveLinkTarget(containingRel, target);
-    if (resolved === null || !existsFn(resolved)) dead.push({ target, resolved, line });
+// ATX heading of level 2 to 6 (H1 is the page title and gives no anchor): up to
+// three leading spaces, the text, an optional closing run of #.
+const HEADING_RE = /^ {0,3}#{2,6}[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/;
+const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
+const EXPLICIT_ID_RE = /\s*\{#([^}\s]+)\}$/;
+
+// github-slugger, as Docusaurus uses it: lowercase, drop every character that is
+// not a letter, mark, number, connector punctuation, space or hyphen, then each
+// space becomes a hyphen.
+function slug(text) {
+  return text.toLowerCase().replace(/[^\p{L}\p{M}\p{N}\p{Pc} -]/gu, '').replace(/ /g, '-');
+}
+
+// Markdown text → Set of the anchors its level-2-to-6 headings give, outside
+// fenced code blocks (CommonMark: a backtick opener's info string holds no backtick,
+// a closer is a marker-only line). A trailing {#id} is the anchor; otherwise the
+// heading text, inline links reduced to their link text, is slugged, and a repeat
+// takes the next free -N as github-slugger does. Known limit: setext (underlined)
+// headings, HTML headings and headings inside HTML comments are not read; the
+// documentation build's broken-anchor check stays the boundary.
+function headingAnchors(markdownText) {
+  const anchors = new Set();
+  const occurrences = new Map();
+  /** @type {string | null} */
+  let fence = null;
+  for (const line of markdownText.replace(/\r\n?/g, '\n').split('\n')) {
+    if (fence) {
+      const close = FENCE_CLOSE_RE.exec(line);
+      if (close && close[1][0] === fence[0] && close[1].length >= fence.length) fence = null;
+      continue;
+    }
+    const open = FENCE_OPEN_RE.exec(line);
+    if (open && !(open[1][0] === '`' && open[2].includes('`'))) {
+      fence = open[1];
+      continue;
+    }
+    const h = HEADING_RE.exec(line);
+    if (!h) continue;
+    const explicit = EXPLICIT_ID_RE.exec(h[1]);
+    if (explicit) {
+      anchors.add(explicit[1]);
+      continue;
+    }
+    const base = slug(h[1].replace(/\[([^\]]*)\]\([^)]*\)/g, '$1'));
+    let candidate = base;
+    while (occurrences.has(candidate)) {
+      occurrences.set(base, occurrences.get(base) + 1);
+      candidate = `${base}-${occurrences.get(base)}`;
+    }
+    occurrences.set(candidate, 0);
+    anchors.add(candidate);
   }
-  return dead;
+  return anchors;
+}
+
+// A fragment names a heading anchor raw or percent-decoded, as Docusaurus accepts it;
+// one that fails to decode is compared raw only.
+function anchorFound(anchors, fragment) {
+  if (anchors.has(fragment)) return true;
+  try {
+    return anchors.has(decodeURIComponent(fragment));
+  } catch {
+    return false;
+  }
+}
+
+// containingRel + its text → the findings: [{target, resolved, line}] for a dead
+// link, [{target, resolved, line, anchor}] for a live link to a Markdown file whose
+// headings lack the anchor. existsFn and readFn stay injectable so this module
+// never touches the filesystem; readFn returns the target's text, or null when it
+// is unavailable, which skips the anchor check. Findings keep the raw anchor; each
+// target's headings are read once per call.
+export function checkMarkdownLinks(containingRel, markdownText, existsFn, readFn) {
+  const found = [];
+  const anchorsByTarget = new Map();
+  for (const { target, line, anchor } of extractMarkdownLinks(markdownText)) {
+    const resolved = resolveLinkTarget(containingRel, target);
+    if (resolved === null || !existsFn(resolved)) {
+      found.push({ target, resolved, line });
+      continue;
+    }
+    if (!anchor || !resolved.endsWith('.md')) continue;
+    if (!anchorsByTarget.has(resolved)) {
+      const text = readFn(resolved);
+      anchorsByTarget.set(resolved, typeof text === 'string' ? headingAnchors(text) : null);
+    }
+    const anchors = anchorsByTarget.get(resolved);
+    if (anchors && !anchorFound(anchors, anchor)) found.push({ target, resolved, line, anchor });
+  }
+  return found;
 }

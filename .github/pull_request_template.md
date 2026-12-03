@@ -31,7 +31,7 @@ Untested:
 
 <summary>Test receipts</summary>
 
-<!-- Then paste the lines `node scripts/run-log.mjs` wrote for this branch, as the script wrote them: focused tests, the discrimination proof selected by docs/TESTING-STRATEGY.md, lint, and the convergence checks the testing strategy names. Each line carries the real exit code and the `head=` and `tree=` state it ran against. Name the selected route in the table: qualifying ordinary pre-fix red/unchanged-test green, required mutation red/restored green, or the strategy's declared alternative. -->
+<!-- Then paste the lines `node scripts/run-log.mjs` wrote for this branch, as the script wrote them, never the indented `reasons:` line under a receipt, which stays in the run log: focused tests, the discrimination proof the `tdd` skill selects, lint, and the convergence checks the testing strategy names. Each line carries the real exit code and the `head=` and `tree=` state it ran against. Name the selected route in the table: qualifying ordinary pre-fix red/unchanged-test green, required mutation red/restored green, or a declared alternative. -->
 
 | Claim | Construction mode | Focused test | Discrimination proof | Result |
 |---|---|---|---|---|
@@ -59,7 +59,7 @@ deferred.
 |---|---|
 | `tier` | `document`, `code` or `sign-off`: the tier the `resume` skill chose from the two questions. `document` is the session's own review, `code` the required cross-family reviews, and `sign-off` those reviews followed by the external review where the repository has turned that add-on on. A change whose parts answer the two questions differently carries the tier of its heaviest part, and the required reviews cover the whole change at that tier. A pass keeps its tier when it runs on the writing family's seat because the other family was unavailable, because the repository's settings file names one runtime, or because the owner did not authorize cross-family review; the pull request body declares each such substitution |
 | `rounds` | Reviewer passes over the tree, at least 1. On the normal dual-runtime route the completed primary and supplemental initial passes count one round each; otherwise the fresh review counts one. Each scoped repair review, `security-reviewer` pass and external review of a commit also counts once. A pass counts once it records its verdict, zero findings included |
-| `raised` | Findings reported across every round, the external review's included, a finding reported more than once counted once. In a self-review, the findings the session records in the Review section. A candidate the reviewer discarded itself is not one |
+| `raised` | Findings reported across every round, the external review's included, a finding reported more than once counted once. In a self-review, the findings the session records in the Review section. A candidate the reviewer discarded itself is not one, nor is an upstream finding, as the `resume` skill defines it under "6. Verify and review", which no field of the line counts |
 | `fixed` | Raised findings repaired in this pull request |
 | `dismissed` | Raised findings judged false and dismissed with a reason |
 | `deferred` | True findings not fixed here, each carried to a follow-up card or set aside by the owner because every fix costs more than it is worth, as the Review section names |
@@ -117,7 +117,7 @@ Review: tier= rounds= raised= fixed= dismissed= deferred=
 
 <summary>Review findings</summary>
 
-<!-- The findings block gives each reviewing seat's verdict and every finding with its disposition. Dispositions are fixed, dismissed with reason, or deferred as the review line's `deferred` field defines it above. Then come the usage and plan-review lines the cross-review skill specifies. Where the external review add-on is on, its threads are resolved on the pull request itself. -->
+<!-- The findings block gives each reviewing seat's verdict and every finding with its disposition. Dispositions are fixed, dismissed with reason, deferred as the review line's `deferred` field defines it above, or, for an upstream finding, the link of its card in the canonical repository. Then come the usage and plan-review lines the cross-review skill specifies. Where the external review add-on is on, its threads are resolved on the pull request itself. -->
 
 </details>
 
